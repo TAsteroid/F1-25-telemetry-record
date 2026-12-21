@@ -1575,6 +1575,7 @@ fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
             panic!("expected LapData packet");
         }
         // Even if full grid is passed mid-lap, tracker keeps Lap 14's cached snapshot intact.
+        tracker.store_raw_lap_packet(&mid_lap_buf);
         tracker.ingest(decode_packet(&mid_lap_buf).unwrap(), &cfg);
         let rp_mid = tracker.build_race_position().unwrap();
         assert_eq!(rp_mid.current_lap_num, 14);
@@ -1583,8 +1584,20 @@ fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
             "mid-lap update must not recalculate cached Lap 14 deltas"
         );
 
-        // Scenario D: Crossing into Lap 15 refreshes all rival & teammate deltas once for Lap 15.
+        // Scenario D: On-demand refresh (triggered when contacting AI engineer via radio or MCP)
+        // immediately computes fresh mid-lap deltas from the cached raw LapData bytes.
+        let rp_radio = tracker
+            .refresh_race_position_now()
+            .expect("on-demand refresh should return updated race_position");
+        assert_eq!(rp_radio.current_lap_num, 14);
+        assert!(
+            (rp_radio.cars_ahead[0].delta_seconds - (-9.999)).abs() < 0.01,
+            "radio/MCP on-demand refresh should compute live mid-lap deltas"
+        );
+
+        // Scenario E: Crossing into Lap 15 refreshes all rival & teammate deltas automatically once.
         let mut lap15_buf = mid_lap_buf;
+        lap15_buf[pb + 14..pb + 16].copy_from_slice(&4_321u16.to_le_bytes());
         for (idx, ..) in grid_specs {
             let b = 29 + idx * 57;
             lap15_buf[b + 33] = 15; // advance to Lap 15
@@ -1593,11 +1606,12 @@ fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
             f1_ai_engineer::protocol::peek_lap_data_key(&lap15_buf),
             Some((777, 15))
         );
+        tracker.store_raw_lap_packet(&lap15_buf);
         tracker.ingest(decode_packet(&lap15_buf).unwrap(), &cfg);
         let rp15 = tracker.build_race_position().unwrap();
         assert_eq!(rp15.current_lap_num, 15);
         assert!(
-            (rp15.cars_ahead[0].delta_seconds - (-9.999)).abs() < 0.01,
+            (rp15.cars_ahead[0].delta_seconds - (-4.321)).abs() < 0.01,
             "crossing into Lap 15 should refresh cached deltas"
         );
     }

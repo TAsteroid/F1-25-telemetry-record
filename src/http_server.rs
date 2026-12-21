@@ -288,7 +288,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
             send_json(&mut stream, "200 OK", &payload);
         }
         ("GET", "/api/v1/summary") => {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.tracker.refresh_race_position_now();
             let summary = guard.tracker.build_summary(&guard.config, None);
             let body = serde_json::to_vec_pretty(&summary).unwrap_or_default();
             send_response(&mut stream, "200 OK", "application/json", &body);

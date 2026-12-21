@@ -354,7 +354,8 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 .get("recent_laps")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.tracker.refresh_race_position_now();
             let summary = guard.tracker.build_summary(&guard.config, recent_override);
             let text =
                 serde_json::to_string_pretty(&summary).map_err(|e| (-32603, e.to_string()))?;
@@ -728,9 +729,10 @@ fn handle_resource_read(
         .and_then(Value::as_str)
         .ok_or((-32602, "Missing resource uri".to_string()))?;
 
-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     match uri {
         "f1://telemetry/summary" => {
+            guard.tracker.refresh_race_position_now();
             let summary = guard.tracker.build_summary(&guard.config, None);
             let text =
                 serde_json::to_string_pretty(&summary).map_err(|e| (-32603, e.to_string()))?;

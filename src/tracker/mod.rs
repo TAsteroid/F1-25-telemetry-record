@@ -174,6 +174,8 @@ pub struct TelemetryTracker {
     last_race_pos_lap: Option<u8>,
     last_race_pos_player_lap: Option<LapDataSnapshot>,
     last_race_pos_grid_laps: Vec<GridCarLapSnapshot>,
+    last_raw_lap_packet: [u8; 1536],
+    last_raw_lap_len: usize,
     latest_grid_status: [GridCarStatusSnapshot; MAX_GRID_CARS],
     latest_grid_status_len: u8,
     grid_status_received: bool,
@@ -217,6 +219,8 @@ impl TelemetryTracker {
             last_race_pos_lap: None,
             last_race_pos_player_lap: None,
             last_race_pos_grid_laps: Vec::new(),
+            last_raw_lap_packet: [0u8; 1536],
+            last_raw_lap_len: 0,
             latest_grid_status: [GridCarStatusSnapshot::default(); MAX_GRID_CARS],
             latest_grid_status_len: 0,
             grid_status_received: false,
@@ -648,8 +652,41 @@ impl TelemetryTracker {
         self.last_race_pos_lap
     }
 
-    /// Return the cached per-lap race position, P-2..P+2 rival deltas, and teammate delta
-    /// (O(1) read — recomputed strictly once per lap when crossing the start/finish line).
+    /// Cache the latest raw `PacketLapData` bytes in a fixed stack buffer (zero heap alloc)
+    /// so team-radio or MCP calls can compute millisecond-fresh rival/teammate deltas on demand
+    /// without parsing all 22/24 cars at 60Hz during normal driving.
+    pub fn store_raw_lap_packet(&mut self, raw: &[u8]) {
+        if raw.len() <= self.last_raw_lap_packet.len() {
+            self.last_raw_lap_packet[..raw.len()].copy_from_slice(raw);
+            self.last_raw_lap_len = raw.len();
+        }
+    }
+
+    /// Recompute `cached_race_position` on demand from the latest raw `PacketLapData` bytes
+    /// (called when the driver contacts the AI engineer via radio or an MCP client reads summary).
+    pub fn refresh_race_position_now(&mut self) -> Option<RacePositionExport> {
+        if self.last_raw_lap_len > 0
+            && let Some(DecodedPacket::LapData(hdr, lap_pkt)) =
+                crate::protocol::decode_packet_with_options(
+                    &self.last_raw_lap_packet[..self.last_raw_lap_len],
+                    true,
+                )
+        {
+            if hdr.player_car_index < 24 {
+                self.player_car_index = hdr.player_car_index;
+            }
+            if lap_pkt.player.car_position > 0 && !lap_pkt.grid.is_empty() {
+                self.last_race_pos_lap = Some(lap_pkt.player.current_lap_num);
+                self.last_race_pos_player_lap = Some(lap_pkt.player);
+                self.last_race_pos_grid_laps = lap_pkt.grid;
+                self.cached_race_position = self.compute_race_position(lap_pkt.player);
+            }
+        }
+        self.cached_race_position.clone()
+    }
+
+    /// Return the cached race position, P-2..P+2 rival deltas, and teammate delta
+    /// (O(1) read — updated automatically once per lap, and on demand when calling radio/MCP).
     pub fn build_race_position(&self) -> Option<RacePositionExport> {
         self.cached_race_position.clone()
     }

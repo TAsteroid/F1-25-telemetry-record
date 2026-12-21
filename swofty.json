@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "tasteroid.ai-engineer-telemetry",
   "name": "F1 25 AI Engineer Telemetry",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "author": "TAsteroid",
   "description": "Exports downsampled F1 25 / F1 26 UDP telemetry (with weather forecast, P-2..P+2 rival & teammate time deltas), built-in MCP server, Antigravity CLI (`agy`) auto-wake, DeepSeek API engineer, and live MFD / pit-stop voice radio execution.",
   "license": "MIT",

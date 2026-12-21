@@ -104,6 +104,9 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
 
                 if let Some(decoded) = decode_packet_with_options(&buf[..len], include_lap_grid) {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if lap_key.is_some() {
+                        guard.tracker.store_raw_lap_packet(&buf[..len]);
+                    }
                     let trigger = {
                         let AppState {
                             tracker, config, ..

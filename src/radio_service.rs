@@ -56,6 +56,8 @@ pub fn submit_radio_question(
         );
         let cfg = guard.config.clone();
         let cache_dir = guard.cache_dir.clone();
+        // Compute fresh P-2..P+2 rival & teammate time deltas right now on radio call.
+        guard.tracker.refresh_race_position_now();
         let summary = guard.tracker.build_summary(&cfg, None);
         let hotlap_csv = guard.tracker.render_hotlap_csv(cfg.hotlap_selection);
         let player_idx = guard.tracker.player_car_index;
