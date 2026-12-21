@@ -56,7 +56,7 @@ SWOFTY_SETTING(bool, enable_live_mfd_control, true);
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.3.0";
+constexpr const char *DLL_VERSION = "0.3.1";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {

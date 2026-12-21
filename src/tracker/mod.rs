@@ -8,10 +8,10 @@ use crate::config::{AddonConfig, HotlapSelectionMode};
 use crate::protocol::DecodedPacket;
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot,
-    GridCarLapSnapshot, GridCarStatusSnapshot, LapDataSnapshot, MotionExSnapshot, MotionSnapshot,
-    SessionSnapshot, WeatherForecastSample, actual_tyre_compound_name, forecast_accuracy_name,
-    pit_status_name, safety_car_status_name, session_type_name, session_type_short, track_name,
-    visual_tyre_compound_name, weather_name,
+    GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataSnapshot,
+    MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, SessionSnapshot, WeatherForecastSample,
+    actual_tyre_compound_name, forecast_accuracy_name, pit_status_name, safety_car_status_name,
+    session_type_name, session_type_short, track_name, visual_tyre_compound_name, weather_name,
 };
 use crate::tracker::downsample::{LapTraceBuffer, TraceSample, render_trace_csv};
 use crate::tracker::stats::{ActiveLapAccumulator, CompletedLap, LapSummaryRecord};
@@ -23,13 +23,19 @@ pub struct PitStopWindowExport {
     pub rejoin_position: u8,
 }
 
-/// Strategy-relevant gap and tyre info for a nearby rival car (P-2, P-1, P+1, P+2).
+/// Strategy-relevant gap and tyre info for a nearby rival car (P-2, P-1, P+1, P+2) or teammate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RivalGapEntry {
-    /// Relative position to player: -1 (1st ahead), -2 (2nd ahead), +1 (1st behind), +2 (2nd behind).
+    /// Relative position to player: negative = ahead (e.g. -1, -2), positive = behind (e.g. +1, +2).
     pub relative_position: i8,
     pub position: u8,
     pub car_index: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race_number: Option<u8>,
+    #[serde(default)]
+    pub is_teammate: bool,
     /// Signed time delta relative to player in seconds (negative = ahead, positive = behind).
     pub delta_seconds: f32,
     pub delta_ms: i64,
@@ -43,7 +49,7 @@ pub struct RivalGapEntry {
     pub tyres_age_laps: Option<u8>,
 }
 
-/// Real-time race position and surrounding rival gaps (2 cars ahead + 2 cars behind).
+/// Real-time race position, surrounding rival gaps (2 cars ahead + 2 cars behind), and teammate gap.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RacePositionExport {
     pub current_position: u8,
@@ -59,6 +65,9 @@ pub struct RacePositionExport {
     pub cars_ahead: Vec<RivalGapEntry>,
     /// Up to 2 cars behind: `[P+1, P+2]`.
     pub cars_behind: Vec<RivalGapEntry>,
+    /// Teammate's live position, signed time delta, tyre state, and pit status (for double-stack & team strategy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teammate: Option<RivalGapEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +152,7 @@ pub struct TelemetryTracker {
 
     pub latest_lap: Option<LapDataSnapshot>,
     pub latest_grid_laps: Vec<GridCarLapSnapshot>,
+    pub latest_participants: Vec<GridParticipantSnapshot>,
     pub latest_telemetry: Option<CarTelemetrySnapshot>,
     pub latest_motion: Option<MotionSnapshot>,
     pub latest_motion_ex: Option<MotionExSnapshot>,
@@ -182,6 +192,7 @@ impl TelemetryTracker {
             selected_hotlap_override: None,
             latest_lap: None,
             latest_grid_laps: Vec::new(),
+            latest_participants: Vec::new(),
             latest_telemetry: None,
             latest_motion: None,
             latest_motion_ex: None,
@@ -242,6 +253,7 @@ impl TelemetryTracker {
             DecodedPacket::Motion(h, _)
             | DecodedPacket::Session(h, _)
             | DecodedPacket::LapData(h, _)
+            | DecodedPacket::Participants(h, _)
             | DecodedPacket::CarSetup(h, _)
             | DecodedPacket::CarTelemetry(h, _)
             | DecodedPacket::CarStatus(h, _)
@@ -275,6 +287,9 @@ impl TelemetryTracker {
                 if !t.track_key.is_empty() {
                     self.swofty_track_key = Some(t.track_key);
                 }
+            }
+            DecodedPacket::Participants(_, p) => {
+                self.latest_participants = p.participants;
             }
             DecodedPacket::Session(_, s) => {
                 let first_session = self.session.is_none();
@@ -586,8 +601,9 @@ impl TelemetryTracker {
         self.trace_buf.len()
     }
 
-    /// Compute current race position and signed time deltas to the 2 cars ahead (P-1, P-2)
-    /// and 2 cars behind (P+1, P+2), enriched with each rival's tyre compound, age, and pit status.
+    /// Compute current race position, signed time deltas to the 2 cars ahead (P-1, P-2),
+    /// 2 cars behind (P+1, P+2), and the player's teammate (at any grid position),
+    /// enriched with driver name, tyre compound, age, and pit status.
     pub fn build_race_position(&self) -> Option<RacePositionExport> {
         let player = self.latest_lap?;
         if player.car_position == 0 {
@@ -601,15 +617,107 @@ impl TelemetryTracker {
             sorted.iter().copied().find(|c| c.car_position == pos)
         };
 
+        let find_participant = |car_idx: u8| -> Option<&GridParticipantSnapshot> {
+            self.latest_participants
+                .iter()
+                .find(|p| p.car_index == car_idx)
+        };
+
+        // Identify the active teammate among cars actually running in `sorted` (avoids matching
+        // zero-filled inactive participant slots when the player is on team_id 0).
+        let teammate_car: Option<GridCarLapSnapshot> = find_participant(self.player_car_index)
+            .and_then(|player_p| {
+                sorted.iter().copied().find(|car| {
+                    if car.car_index == self.player_car_index {
+                        return false;
+                    }
+                    let Some(p) = find_participant(car.car_index) else {
+                        return false;
+                    };
+                    (player_p.my_team && p.my_team)
+                        || (player_p.team_id != NO_TEAM_ID && p.team_id == player_p.team_id)
+                })
+            });
+        let teammate_car_idx = teammate_car.map(|c| c.car_index);
+
+        let compute_signed_delta_ms = |target: GridCarLapSnapshot| -> i64 {
+            if target.car_position == player.car_position {
+                return 0;
+            }
+            if target.car_position < player.car_position {
+                // Target is ahead (negative delta). Prefer chaining delta_to_car_in_front_ms across
+                // intermediate positions when all cars are present; fallback to leader delta diff.
+                let mut sum: u32 = 0;
+                let mut all_present = true;
+                for pos in (target.car_position + 1)..=player.car_position {
+                    let step = if pos == player.car_position {
+                        player.delta_to_car_in_front_ms
+                    } else if let Some(c) = find_by_pos(pos) {
+                        c.delta_to_car_in_front_ms
+                    } else {
+                        all_present = false;
+                        break;
+                    };
+                    if step == 0 {
+                        all_present = false;
+                        break;
+                    }
+                    sum = sum.saturating_add(step);
+                }
+                let gap = if all_present && sum > 0 {
+                    sum
+                } else {
+                    player
+                        .delta_to_race_leader_ms
+                        .saturating_sub(target.delta_to_race_leader_ms)
+                };
+                -(gap as i64)
+            } else {
+                // Target is behind (positive delta).
+                let mut sum: u32 = 0;
+                let mut all_present = true;
+                for pos in (player.car_position + 1)..=target.car_position {
+                    if let Some(c) = find_by_pos(pos) {
+                        if c.delta_to_car_in_front_ms == 0 {
+                            all_present = false;
+                            break;
+                        }
+                        sum = sum.saturating_add(c.delta_to_car_in_front_ms);
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                let gap = if all_present && sum > 0 {
+                    sum
+                } else {
+                    target
+                        .delta_to_race_leader_ms
+                        .saturating_sub(player.delta_to_race_leader_ms)
+                };
+                gap as i64
+            }
+        };
+
         let make_rival = |rel: i8, car: GridCarLapSnapshot, signed_ms: i64| -> RivalGapEntry {
             let st = self
                 .latest_grid_status
                 .iter()
                 .find(|s| s.car_index == car.car_index);
+            let part = find_participant(car.car_index);
             RivalGapEntry {
                 relative_position: rel,
                 position: car.car_position,
                 car_index: car.car_index,
+                driver_name: part.and_then(|p| {
+                    if p.name.is_empty() {
+                        None
+                    } else {
+                        Some(p.name.clone())
+                    }
+                }),
+                race_number: part.map(|p| p.race_number),
+                is_teammate: teammate_car_idx == Some(car.car_index),
                 delta_seconds: ((signed_ms as f64 / 1000.0) * 1000.0).round() as f32 / 1000.0,
                 delta_ms: signed_ms,
                 current_lap_num: car.current_lap_num,
@@ -629,49 +737,28 @@ impl TelemetryTracker {
         if player.car_position > 1
             && let Some(p1) = find_by_pos(player.car_position - 1)
         {
-            let gap = if player.delta_to_car_in_front_ms > 0 {
-                player.delta_to_car_in_front_ms
-            } else {
-                player
-                    .delta_to_race_leader_ms
-                    .saturating_sub(p1.delta_to_race_leader_ms)
-            };
-            cars_ahead.push(make_rival(-1, p1, -(gap as i64)));
+            cars_ahead.push(make_rival(-1, p1, compute_signed_delta_ms(p1)));
 
             if player.car_position > 2
                 && let Some(p2) = find_by_pos(player.car_position - 2)
             {
-                let gap2 = if gap > 0 && p1.delta_to_car_in_front_ms > 0 {
-                    gap.saturating_add(p1.delta_to_car_in_front_ms)
-                } else {
-                    player
-                        .delta_to_race_leader_ms
-                        .saturating_sub(p2.delta_to_race_leader_ms)
-                };
-                cars_ahead.push(make_rival(-2, p2, -(gap2 as i64)));
+                cars_ahead.push(make_rival(-2, p2, compute_signed_delta_ms(p2)));
             }
         }
 
         let mut cars_behind = Vec::with_capacity(2);
         if let Some(b1) = find_by_pos(player.car_position.saturating_add(1)) {
-            let gap1 = if b1.delta_to_car_in_front_ms > 0 {
-                b1.delta_to_car_in_front_ms
-            } else {
-                b1.delta_to_race_leader_ms
-                    .saturating_sub(player.delta_to_race_leader_ms)
-            };
-            cars_behind.push(make_rival(1, b1, gap1 as i64));
+            cars_behind.push(make_rival(1, b1, compute_signed_delta_ms(b1)));
 
             if let Some(b2) = find_by_pos(player.car_position.saturating_add(2)) {
-                let gap2 = if gap1 > 0 && b2.delta_to_car_in_front_ms > 0 {
-                    gap1.saturating_add(b2.delta_to_car_in_front_ms)
-                } else {
-                    b2.delta_to_race_leader_ms
-                        .saturating_sub(player.delta_to_race_leader_ms)
-                };
-                cars_behind.push(make_rival(2, b2, gap2 as i64));
+                cars_behind.push(make_rival(2, b2, compute_signed_delta_ms(b2)));
             }
         }
+
+        let teammate = teammate_car.map(|tm| {
+            let rel = (tm.car_position as i16 - player.car_position as i16).clamp(-127, 127) as i8;
+            make_rival(rel, tm, compute_signed_delta_ms(tm))
+        });
 
         let total_active = sorted.len().max(player.car_position as usize) as u8;
         Some(RacePositionExport {
@@ -686,6 +773,7 @@ impl TelemetryTracker {
             num_pit_stops: player.num_pit_stops,
             cars_ahead,
             cars_behind,
+            teammate,
         })
     }
 

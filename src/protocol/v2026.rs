@@ -1,12 +1,14 @@
-use crate::protocol::header::{HEADER_SIZE, read_i16};
+use crate::protocol::header::{HEADER_SIZE, read_i16, read_u8, read_u16};
 use crate::protocol::types::{
-    CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot, LapDataPacket,
-    MotionExSnapshot, MotionSnapshot, SessionSnapshot,
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot,
+    GridParticipantSnapshot, LapDataPacket, MotionExSnapshot, MotionSnapshot, ParticipantsPacket,
+    SessionSnapshot,
 };
 use crate::protocol::v2025;
 
 pub const MAX_CARS_2026: usize = 24;
 pub const MOTION_CAR_SIZE_2026: usize = 54;
+pub const PARTICIPANT_SIZE_2026: usize = 60;
 pub const TELEMETRY_CAR_SIZE_2026: usize = 59;
 pub const STATUS_CAR_SIZE_2026: usize = 59;
 
@@ -33,6 +35,39 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
 
 pub fn parse_lap_data(buf: &[u8], player_idx: usize) -> Option<LapDataPacket> {
     v2025::parse_lap_data(buf, player_idx, MAX_CARS_2026)
+}
+
+/// F1 25 2026 Season Pack `PacketParticipantsData` (Packet ID 4, 24 cars * 60B):
+/// `+0` aiControlled(u8), `+1..3` driverId(u16), `+3..5` networkId(u16),
+/// `+5..7` teamId(u16, 65535 = none), `+7` myTeam(u8), `+8` raceNumber(u8),
+/// `+9` nationality(u8), `+10..42` name[32].
+pub fn parse_participants(buf: &[u8]) -> Option<ParticipantsPacket> {
+    let min_len = HEADER_SIZE + 1 + MAX_CARS_2026 * PARTICIPANT_SIZE_2026;
+    if buf.len() < min_len {
+        return None;
+    }
+    let num_active_cars = read_u8(buf, HEADER_SIZE)?;
+    let mut participants = Vec::with_capacity(MAX_CARS_2026);
+    for idx in 0..MAX_CARS_2026 {
+        let base = HEADER_SIZE + 1 + idx * PARTICIPANT_SIZE_2026;
+        let ai_controlled = read_u8(buf, base)? != 0;
+        let team_id = read_u16(buf, base + 5)?;
+        let my_team = read_u8(buf, base + 7)? != 0;
+        let race_number = read_u8(buf, base + 8)?;
+        let name = v2025::read_cstr(&buf[base + 10..base + 42]);
+        participants.push(GridParticipantSnapshot {
+            car_index: idx as u8,
+            ai_controlled,
+            team_id,
+            my_team,
+            race_number,
+            name,
+        });
+    }
+    Some(ParticipantsPacket {
+        num_active_cars,
+        participants,
+    })
 }
 
 pub fn parse_car_setup(buf: &[u8], player_idx: usize) -> Option<CarSetupSnapshot> {

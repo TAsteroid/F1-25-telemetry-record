@@ -431,6 +431,27 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     let mut out = vec![tiles, grid];
 
     if let Some(rp) = guard.tracker.build_race_position() {
+        let format_rival_value = |rival: &crate::tracker::RivalGapEntry| -> String {
+            let name_prefix = rival
+                .driver_name
+                .as_deref()
+                .map(|n| format!("{n} · "))
+                .unwrap_or_default();
+            format!(
+                "{}{:+.3}s · {} (age {}L) · {} · {} stops{}",
+                name_prefix,
+                rival.delta_seconds,
+                rival.visual_tyre_compound.as_deref().unwrap_or("?"),
+                rival.tyres_age_laps.unwrap_or(0),
+                rival.pit_status,
+                rival.num_pit_stops,
+                if rival.penalties_s > 0 {
+                    format!(" · +{}s pen", rival.penalties_s)
+                } else {
+                    String::new()
+                }
+            )
+        };
         let mut gap_facts = vec![json!({
             "label": "Current Position",
             "value": format!(
@@ -443,36 +464,41 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
             )
         })];
         for rival in rp.cars_ahead.iter().rev() {
+            let tm_tag = if rival.is_teammate {
+                " ★ Teammate"
+            } else {
+                ""
+            };
             gap_facts.push(json!({
-                "label": format!("Ahead P{} ({})", rival.position, rival.relative_position),
-                "value": format!(
-                    "{:+.3}s · {} (age {}L) · {} · {} stops{}",
-                    rival.delta_seconds,
-                    rival.visual_tyre_compound.as_deref().unwrap_or("?"),
-                    rival.tyres_age_laps.unwrap_or(0),
-                    rival.pit_status,
-                    rival.num_pit_stops,
-                    if rival.penalties_s > 0 { format!(" · +{}s pen", rival.penalties_s) } else { String::new() }
-                )
+                "label": format!("Ahead P{} ({}){}", rival.position, rival.relative_position, tm_tag),
+                "value": format_rival_value(rival)
             }));
         }
         for rival in &rp.cars_behind {
+            let tm_tag = if rival.is_teammate {
+                " ★ Teammate"
+            } else {
+                ""
+            };
             gap_facts.push(json!({
-                "label": format!("Behind P{} (+{})", rival.position, rival.relative_position),
-                "value": format!(
-                    "{:+.3}s · {} (age {}L) · {} · {} stops{}",
-                    rival.delta_seconds,
-                    rival.visual_tyre_compound.as_deref().unwrap_or("?"),
-                    rival.tyres_age_laps.unwrap_or(0),
-                    rival.pit_status,
-                    rival.num_pit_stops,
-                    if rival.penalties_s > 0 { format!(" · +{}s pen", rival.penalties_s) } else { String::new() }
-                )
+                "label": format!("Behind P{} (+{}){}", rival.position, rival.relative_position, tm_tag),
+                "value": format_rival_value(rival)
+            }));
+        }
+        if let Some(tm) = &rp.teammate {
+            let rel_str = if tm.relative_position > 0 {
+                format!("+{}", tm.relative_position)
+            } else {
+                format!("{}", tm.relative_position)
+            };
+            gap_facts.push(json!({
+                "label": format!("Teammate P{} ({})", tm.position, rel_str),
+                "value": format_rival_value(tm)
             }));
         }
         out.push(json!({
             "card": {
-                "title": "Race Position & Rival Gaps (P-2 .. P+2)",
+                "title": "Race Position, Rival Gaps (P-2 .. P+2) & Teammate",
                 "blocks": [{ "facts": gap_facts }]
             }
         }));

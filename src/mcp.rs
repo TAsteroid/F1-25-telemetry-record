@@ -82,7 +82,7 @@ pub fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "get_telemetry_summary",
-                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, game pit stop window, temperatures), live race_position (current position, delta to leader, and signed time deltas + tyre compound/age/pit status for the 2 cars ahead P-1/P-2 and 2 cars behind P+1/P+2), full CarSetupData, pit/setup change events, and recent 3-5 laps summary (lap times, S1/S2/S3, position/deltas, four-wheel wear & wear delta, max/avg tyre inner temp, fuel, ERS).",
+                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, game pit stop window, temperatures), live race_position (current position, delta to leader, signed time deltas + driver name/tyre compound/age/pit status for the 2 cars ahead P-1/P-2, 2 cars behind P+1/P+2, AND your teammate at any grid position for double-stack/team strategy), full CarSetupData, pit/setup change events, and recent 3-5 laps summary (lap times, S1/S2/S3, position/deltas, four-wheel wear & wear delta, max/avg tyre inner temp, fuel, ERS).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

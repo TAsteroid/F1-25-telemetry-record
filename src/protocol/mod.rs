@@ -6,12 +6,13 @@ pub mod v2026;
 use header::{HEADER_SIZE, PacketHeader, read_u8, read_u32};
 use types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot, LapDataPacket,
-    MotionExSnapshot, MotionSnapshot, SessionSnapshot, SwoftyTrackSnapshot,
+    MotionExSnapshot, MotionSnapshot, ParticipantsPacket, SessionSnapshot, SwoftyTrackSnapshot,
 };
 
 pub const PACKET_ID_MOTION: u8 = 0;
 pub const PACKET_ID_SESSION: u8 = 1;
 pub const PACKET_ID_LAP_DATA: u8 = 2;
+pub const PACKET_ID_PARTICIPANTS: u8 = 4;
 pub const PACKET_ID_CAR_SETUPS: u8 = 5;
 pub const PACKET_ID_CAR_TELEMETRY: u8 = 6;
 pub const PACKET_ID_CAR_STATUS: u8 = 7;
@@ -19,12 +20,13 @@ pub const PACKET_ID_CAR_DAMAGE: u8 = 10;
 pub const PACKET_ID_MOTION_EX: u8 = 13;
 pub const PACKET_ID_SWOFTY_TRACK: u8 = 200;
 
-/// Parsed player-relevant telemetry packet (plus grid standings/tyres for strategy).
+/// Parsed player-relevant telemetry packet (plus grid standings/tyres/participants for strategy).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedPacket {
     Motion(PacketHeader, MotionSnapshot),
     Session(PacketHeader, SessionSnapshot),
     LapData(PacketHeader, LapDataPacket),
+    Participants(PacketHeader, ParticipantsPacket),
     CarSetup(PacketHeader, CarSetupSnapshot),
     CarTelemetry(PacketHeader, CarTelemetrySnapshot),
     CarStatus(PacketHeader, CarStatusPacket),
@@ -51,6 +53,9 @@ pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
             PACKET_ID_SESSION => v2025::parse_session(buf).map(|s| DecodedPacket::Session(hdr, s)),
             PACKET_ID_LAP_DATA => v2025::parse_lap_data(buf, player_idx, v2025::MAX_CARS_2025)
                 .map(|l| DecodedPacket::LapData(hdr, l)),
+            PACKET_ID_PARTICIPANTS => {
+                v2025::parse_participants(buf).map(|p| DecodedPacket::Participants(hdr, p))
+            }
             PACKET_ID_CAR_SETUPS => v2025::parse_car_setup(buf, player_idx, v2025::MAX_CARS_2025)
                 .map(|s| DecodedPacket::CarSetup(hdr, s)),
             PACKET_ID_CAR_TELEMETRY => v2025::parse_car_telemetry(buf, player_idx)
@@ -72,6 +77,9 @@ pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
             PACKET_ID_SESSION => v2026::parse_session(buf).map(|s| DecodedPacket::Session(hdr, s)),
             PACKET_ID_LAP_DATA => {
                 v2026::parse_lap_data(buf, player_idx).map(|l| DecodedPacket::LapData(hdr, l))
+            }
+            PACKET_ID_PARTICIPANTS => {
+                v2026::parse_participants(buf).map(|p| DecodedPacket::Participants(hdr, p))
             }
             PACKET_ID_CAR_SETUPS => {
                 v2026::parse_car_setup(buf, player_idx).map(|s| DecodedPacket::CarSetup(hdr, s))

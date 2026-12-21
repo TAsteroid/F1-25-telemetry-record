@@ -431,43 +431,40 @@ pub fn build_agy_radio_prompt(
 
     let pos_line = match &summary.race_position {
         Some(rp) => {
-            let ahead: Vec<String> = rp
-                .cars_ahead
-                .iter()
-                .map(|r| {
-                    format!(
-                        "P{} ({:+.2}s, {} age {}L, {})",
-                        r.position,
-                        r.delta_seconds,
-                        r.visual_tyre_compound.as_deref().unwrap_or("?"),
-                        r.tyres_age_laps.unwrap_or(0),
-                        r.pit_status
-                    )
-                })
-                .collect();
-            let behind: Vec<String> = rp
-                .cars_behind
-                .iter()
-                .map(|r| {
-                    format!(
-                        "P{} ({:+.2}s, {} age {}L, {})",
-                        r.position,
-                        r.delta_seconds,
-                        r.visual_tyre_compound.as_deref().unwrap_or("?"),
-                        r.tyres_age_laps.unwrap_or(0),
-                        r.pit_status
-                    )
-                })
-                .collect();
+            let fmt_rival = |r: &crate::tracker::RivalGapEntry| -> String {
+                let name = r
+                    .driver_name
+                    .as_deref()
+                    .map(|n| format!(" {n}"))
+                    .unwrap_or_default();
+                let tm = if r.is_teammate { " [TM]" } else { "" };
+                format!(
+                    "P{}{}{} ({:+.2}s, {} age {}L, {})",
+                    r.position,
+                    name,
+                    tm,
+                    r.delta_seconds,
+                    r.visual_tyre_compound.as_deref().unwrap_or("?"),
+                    r.tyres_age_laps.unwrap_or(0),
+                    r.pit_status
+                )
+            };
+            let ahead: Vec<String> = rp.cars_ahead.iter().map(fmt_rival).collect();
+            let behind: Vec<String> = rp.cars_behind.iter().map(fmt_rival).collect();
+            let teammate_part = match &rp.teammate {
+                Some(tm) => format!(" | Teammate: {}", fmt_rival(tm)),
+                None => String::new(),
+            };
             format!(
-                "Position: P{}/{} (Lap {}, Leader +{:.2}s, Penalties {}s) | Ahead: [{}] | Behind: [{}]",
+                "Position: P{}/{} (Lap {}, Leader +{:.2}s, Penalties {}s) | Ahead: [{}] | Behind: [{}]{}",
                 rp.current_position,
                 rp.total_active_cars,
                 rp.current_lap_num,
                 rp.delta_to_leader_s,
                 rp.penalties_s,
                 ahead.join("; "),
-                behind.join("; ")
+                behind.join("; "),
+                teammate_part
             )
         }
         None => "Position: N/A (not on grid yet)".to_string(),

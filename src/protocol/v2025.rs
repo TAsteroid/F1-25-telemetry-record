@@ -1,13 +1,15 @@
 use crate::protocol::header::{HEADER_SIZE, read_f32, read_i8, read_u8, read_u16, read_u32};
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarStatusSnapshot, CarTelemetrySnapshot,
-    GridCarLapSnapshot, GridCarStatusSnapshot, LapDataPacket, LapDataSnapshot, MotionExSnapshot,
-    MotionSnapshot, SessionSnapshot, WheelValues,
+    GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataPacket,
+    LapDataSnapshot, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, ParticipantsPacket,
+    SessionSnapshot, WheelValues,
 };
 
 pub const MAX_CARS_2025: usize = 22;
 pub const MOTION_CAR_SIZE_2025: usize = 60;
 pub const LAP_CAR_SIZE: usize = 57;
+pub const PARTICIPANT_SIZE_2025: usize = 57;
 pub const SETUP_CAR_SIZE: usize = 50;
 pub const TELEMETRY_CAR_SIZE_2025: usize = 60;
 pub const STATUS_CAR_SIZE_2025: usize = 55;
@@ -165,6 +167,51 @@ pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<
     }
 
     Some(LapDataPacket { player, grid })
+}
+
+pub(crate) fn read_cstr(slice: &[u8]) -> String {
+    let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    String::from_utf8_lossy(&slice[..nul_pos])
+        .trim()
+        .to_string()
+}
+
+/// F1 25 `PacketParticipantsData` (Packet ID 4, 22 cars * 57B):
+/// `+0` aiControlled(u8), `+1` driverId(u8), `+2` networkId(u8),
+/// `+3` teamId(u8, 255 = none), `+4` myTeam(u8), `+5` raceNumber(u8),
+/// `+6` nationality(u8), `+7..39` name[32].
+pub fn parse_participants(buf: &[u8]) -> Option<ParticipantsPacket> {
+    let min_len = HEADER_SIZE + 1 + MAX_CARS_2025 * PARTICIPANT_SIZE_2025;
+    if buf.len() < min_len {
+        return None;
+    }
+    let num_active_cars = read_u8(buf, HEADER_SIZE)?;
+    let mut participants = Vec::with_capacity(MAX_CARS_2025);
+    for idx in 0..MAX_CARS_2025 {
+        let base = HEADER_SIZE + 1 + idx * PARTICIPANT_SIZE_2025;
+        let ai_controlled = read_u8(buf, base)? != 0;
+        let raw_team = read_u8(buf, base + 3)?;
+        let team_id = if raw_team == 255 {
+            NO_TEAM_ID
+        } else {
+            raw_team as u16
+        };
+        let my_team = read_u8(buf, base + 4)? != 0;
+        let race_number = read_u8(buf, base + 5)?;
+        let name = read_cstr(&buf[base + 7..base + 39]);
+        participants.push(GridParticipantSnapshot {
+            car_index: idx as u8,
+            ai_controlled,
+            team_id,
+            my_team,
+            race_number,
+            name,
+        });
+    }
+    Some(ParticipantsPacket {
+        num_active_cars,
+        participants,
+    })
 }
 
 pub fn parse_car_setup(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<CarSetupSnapshot> {

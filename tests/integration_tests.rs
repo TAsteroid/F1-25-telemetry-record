@@ -1447,8 +1447,46 @@ fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
             st_buf[b + 27] = age;
         }
 
+        // Helper to build PacketParticipantsData (ID 4) for both 2025 (57B) and 2026 (60B).
+        let build_participants = |entries: &[(usize, u16, u8, &str)]| -> Vec<u8> {
+            let p_stride = if fmt == 2026 { 60 } else { 57 };
+            let mut p_buf = vec![0u8; 29 + 1 + max_cars * p_stride];
+            write_header(&mut p_buf, fmt, 4, 777, 120.0, 100, player_idx);
+            p_buf[29] = entries.len() as u8; // m_numActiveCars
+            for &(idx, team_id, race_num, name) in entries {
+                let b = 30 + idx * p_stride;
+                p_buf[b] = if idx == player_idx as usize { 0 } else { 1 };
+                if fmt == 2026 {
+                    p_buf[b + 5..b + 7].copy_from_slice(&team_id.to_le_bytes());
+                    p_buf[b + 8] = race_num;
+                    let bytes = name.as_bytes();
+                    let n = bytes.len().min(31);
+                    p_buf[b + 10..b + 10 + n].copy_from_slice(&bytes[..n]);
+                } else {
+                    p_buf[b + 3] = team_id as u8;
+                    p_buf[b + 5] = race_num;
+                    let bytes = name.as_bytes();
+                    let n = bytes.len().min(31);
+                    p_buf[b + 7..b + 7 + n].copy_from_slice(&bytes[..n]);
+                }
+            }
+            p_buf
+        };
+
+        // Scenario A: Player (P4) and Teammate "LECLERC" (P1, outside P-2..P+2!) share team_id = 0
+        // (also tests that zero-filled inactive trailing slots with team_id=0 are NOT matched).
+        let p_buf_ahead = build_participants(&[
+            (0, 0, 16, "LECLERC"),
+            (1, 1, 1, "VERSTAPPEN"),
+            (2, 2, 4, "NORRIS"),
+            (3, 0, 44, "PLAYER"),
+            (4, 3, 63, "RUSSELL"),
+            (5, 2, 81, "PIASTRI"),
+        ]);
+
         let mut tracker = TelemetryTracker::new();
         let cfg = AddonConfig::default();
+        tracker.ingest(decode_packet(&p_buf_ahead).unwrap(), &cfg);
         tracker.ingest(decode_packet(&st_buf).unwrap(), &cfg);
         tracker.ingest(decode_packet(&lap_buf).unwrap(), &cfg);
 
@@ -1461,31 +1499,67 @@ fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
         assert!((rp.delta_to_leader_s - 5.75).abs() < 0.01);
         assert!((rp.delta_to_car_in_front_s - 1.25).abs() < 0.01);
 
-        // Two cars ahead: P3 (-1.25s) and P2 (-3.65s)
+        // Two cars ahead: P3 NORRIS (-1.25s) and P2 VERSTAPPEN (-3.65s)
         assert_eq!(rp.cars_ahead.len(), 2);
         assert_eq!(rp.cars_ahead[0].relative_position, -1);
         assert_eq!(rp.cars_ahead[0].position, 3);
+        assert_eq!(rp.cars_ahead[0].driver_name.as_deref(), Some("NORRIS"));
+        assert!(!rp.cars_ahead[0].is_teammate);
         assert!((rp.cars_ahead[0].delta_seconds - (-1.25)).abs() < 0.01);
         assert_eq!(rp.cars_ahead[0].penalties_s, 5);
         assert_eq!(rp.cars_ahead[0].tyres_age_laps, Some(12));
 
         assert_eq!(rp.cars_ahead[1].relative_position, -2);
         assert_eq!(rp.cars_ahead[1].position, 2);
+        assert_eq!(rp.cars_ahead[1].driver_name.as_deref(), Some("VERSTAPPEN"));
         assert!((rp.cars_ahead[1].delta_seconds - (-3.65)).abs() < 0.01);
         assert_eq!(rp.cars_ahead[1].tyres_age_laps, Some(18));
 
-        // Two cars behind: P5 (+0.85s, Pitting) and P6 (+2.95s)
+        // Two cars behind: P5 RUSSELL (+0.85s, Pitting) and P6 PIASTRI (+2.95s)
         assert_eq!(rp.cars_behind.len(), 2);
         assert_eq!(rp.cars_behind[0].relative_position, 1);
         assert_eq!(rp.cars_behind[0].position, 5);
+        assert_eq!(rp.cars_behind[0].driver_name.as_deref(), Some("RUSSELL"));
         assert!((rp.cars_behind[0].delta_seconds - 0.85).abs() < 0.01);
         assert_eq!(rp.cars_behind[0].pit_status, "Pitting");
         assert_eq!(rp.cars_behind[0].tyres_age_laps, Some(4));
 
         assert_eq!(rp.cars_behind[1].relative_position, 2);
         assert_eq!(rp.cars_behind[1].position, 6);
+        assert_eq!(rp.cars_behind[1].driver_name.as_deref(), Some("PIASTRI"));
         assert!((rp.cars_behind[1].delta_seconds - 2.95).abs() < 0.01);
         assert_eq!(rp.cars_behind[1].tyres_age_laps, Some(9));
+
+        // Teammate at P1 (-3 positions, -5.75s ahead on Hard 15L)
+        let tm = rp.teammate.expect("teammate should be resolved at P1");
+        assert_eq!(tm.position, 1);
+        assert_eq!(tm.relative_position, -3);
+        assert_eq!(tm.driver_name.as_deref(), Some("LECLERC"));
+        assert_eq!(tm.race_number, Some(16));
+        assert!(tm.is_teammate);
+        assert!((tm.delta_seconds - (-5.75)).abs() < 0.01);
+        assert_eq!(tm.tyres_age_laps, Some(15));
+
+        // Scenario B: Teammate behind at P6 (+2 positions, +2.95s behind) — verifies both
+        // `teammate` field and `cars_behind[1].is_teammate == true`.
+        let p_buf_behind = build_participants(&[
+            (0, 1, 1, "VERSTAPPEN"),
+            (1, 2, 4, "NORRIS"),
+            (2, 3, 63, "RUSSELL"),
+            (3, 5, 44, "PLAYER"),
+            (4, 2, 81, "PIASTRI"),
+            (5, 5, 16, "LECLERC"),
+        ]);
+        tracker.ingest(decode_packet(&p_buf_behind).unwrap(), &cfg);
+        let rp2 = tracker
+            .build_race_position()
+            .expect("race_position should update");
+        assert!(rp2.cars_behind[1].is_teammate);
+        let tm2 = rp2.teammate.expect("teammate should be resolved at P6");
+        assert_eq!(tm2.position, 6);
+        assert_eq!(tm2.relative_position, 2);
+        assert_eq!(tm2.driver_name.as_deref(), Some("LECLERC"));
+        assert!((tm2.delta_seconds - 2.95).abs() < 0.01);
     }
 }
 

@@ -231,6 +231,27 @@ pub fn pit_status_name(id: u8) -> &'static str {
     }
 }
 
+/// Sentinel team ID indicating no team selected (normalized from 255 in 2025 and 65535 in 2026).
+pub const NO_TEAM_ID: u16 = u16::MAX;
+
+/// Lightweight per-car participant metadata from `PacketParticipantsData` (Packet ID 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridParticipantSnapshot {
+    pub car_index: u8,
+    pub ai_controlled: bool,
+    pub team_id: u16,
+    pub my_team: bool,
+    pub race_number: u8,
+    pub name: String,
+}
+
+/// Parsed `PacketParticipantsData` carrying active car count and per-car team/driver identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParticipantsPacket {
+    pub num_active_cars: u8,
+    pub participants: Vec<GridParticipantSnapshot>,
+}
+
 /// Swofty custom track packet (Packet ID 200).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwoftyTrackSnapshot {
