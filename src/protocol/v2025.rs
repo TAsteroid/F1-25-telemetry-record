@@ -1,0 +1,240 @@
+use crate::protocol::header::{HEADER_SIZE, read_f32, read_i8, read_u8, read_u16, read_u32};
+use crate::protocol::types::{
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
+    MotionExSnapshot, MotionSnapshot, SessionSnapshot, WheelValues,
+};
+
+pub const MAX_CARS_2025: usize = 22;
+pub const MOTION_CAR_SIZE_2025: usize = 60;
+pub const LAP_CAR_SIZE: usize = 57;
+pub const SETUP_CAR_SIZE: usize = 50;
+pub const TELEMETRY_CAR_SIZE_2025: usize = 60;
+pub const STATUS_CAR_SIZE_2025: usize = 55;
+pub const DAMAGE_CAR_SIZE: usize = 46;
+pub const MOTION_EX_BODY_SIZE: usize = 244;
+
+pub fn parse_motion(buf: &[u8], player_idx: usize) -> Option<MotionSnapshot> {
+    if player_idx >= MAX_CARS_2025 {
+        return None;
+    }
+    let min_len = HEADER_SIZE + MAX_CARS_2025 * MOTION_CAR_SIZE_2025;
+    if buf.len() < min_len {
+        return None;
+    }
+    let base = HEADER_SIZE + player_idx * MOTION_CAR_SIZE_2025;
+    Some(MotionSnapshot {
+        g_force_lateral: read_f32(buf, base + 36)?,
+        g_force_longitudinal: read_f32(buf, base + 40)?,
+        g_force_vertical: read_f32(buf, base + 44)?,
+    })
+}
+
+pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
+    if buf.len() < HEADER_SIZE + 17 {
+        return None;
+    }
+    let base = HEADER_SIZE;
+    Some(SessionSnapshot {
+        weather_id: read_u8(buf, base)?,
+        track_temperature_c: read_i8(buf, base + 1)?,
+        air_temperature_c: read_i8(buf, base + 2)?,
+        total_laps: read_u8(buf, base + 3)?,
+        track_length_m: read_u16(buf, base + 4)?,
+        session_type_id: read_u8(buf, base + 6)?,
+        track_id: read_i8(buf, base + 7)?,
+        formula: read_u8(buf, base + 8)?,
+        pit_speed_limit_kph: read_u8(buf, base + 13)?,
+        game_paused: read_u8(buf, base + 14)? != 0,
+        is_spectating: read_u8(buf, base + 15)? != 0,
+    })
+}
+
+pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<LapDataSnapshot> {
+    if player_idx >= max_cars {
+        return None;
+    }
+    let min_len = HEADER_SIZE + max_cars * LAP_CAR_SIZE + 2;
+    if buf.len() < min_len {
+        return None;
+    }
+    let base = HEADER_SIZE + player_idx * LAP_CAR_SIZE;
+    let s1_ms = read_u16(buf, base + 8)? as u32;
+    let s1_min = read_u8(buf, base + 10)? as u32;
+    let s2_ms = read_u16(buf, base + 11)? as u32;
+    let s2_min = read_u8(buf, base + 13)? as u32;
+
+    Some(LapDataSnapshot {
+        last_lap_time_ms: read_u32(buf, base)?,
+        current_lap_time_ms: read_u32(buf, base + 4)?,
+        sector1_time_ms: s1_min * 60_000 + s1_ms,
+        sector2_time_ms: s2_min * 60_000 + s2_ms,
+        lap_distance_m: read_f32(buf, base + 20)?,
+        current_lap_num: read_u8(buf, base + 33)?,
+        pit_status: read_u8(buf, base + 34)?,
+        num_pit_stops: read_u8(buf, base + 35)?,
+        sector: read_u8(buf, base + 36)?,
+        current_lap_invalid: read_u8(buf, base + 37)? != 0,
+        driver_status: read_u8(buf, base + 44)?,
+        result_status: read_u8(buf, base + 45)?,
+    })
+}
+
+pub fn parse_car_setup(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<CarSetupSnapshot> {
+    if player_idx >= max_cars {
+        return None;
+    }
+    let next_fw_offset = HEADER_SIZE + max_cars * SETUP_CAR_SIZE;
+    if buf.len() < next_fw_offset + 4 {
+        return None;
+    }
+    let base = HEADER_SIZE + player_idx * SETUP_CAR_SIZE;
+    Some(CarSetupSnapshot {
+        front_wing: read_u8(buf, base)?,
+        rear_wing: read_u8(buf, base + 1)?,
+        on_throttle_diff_pct: read_u8(buf, base + 2)?,
+        off_throttle_diff_pct: read_u8(buf, base + 3)?,
+        front_camber: read_f32(buf, base + 4)?,
+        rear_camber: read_f32(buf, base + 8)?,
+        front_toe: read_f32(buf, base + 12)?,
+        rear_toe: read_f32(buf, base + 16)?,
+        front_suspension: read_u8(buf, base + 20)?,
+        rear_suspension: read_u8(buf, base + 21)?,
+        front_anti_roll_bar: read_u8(buf, base + 22)?,
+        rear_anti_roll_bar: read_u8(buf, base + 23)?,
+        front_ride_height: read_u8(buf, base + 24)?,
+        rear_ride_height: read_u8(buf, base + 25)?,
+        brake_pressure_pct: read_u8(buf, base + 26)?,
+        brake_bias_pct: read_u8(buf, base + 27)?,
+        engine_braking_pct: read_u8(buf, base + 28)?,
+        tyre_pressure_psi: WheelValues {
+            rl: read_f32(buf, base + 29)?,
+            rr: read_f32(buf, base + 33)?,
+            fl: read_f32(buf, base + 37)?,
+            fr: read_f32(buf, base + 41)?,
+        },
+        ballast: read_u8(buf, base + 45)?,
+        fuel_load_kg: read_f32(buf, base + 46)?,
+        next_front_wing_value: read_f32(buf, next_fw_offset)?,
+    })
+}
+
+pub fn parse_car_telemetry(buf: &[u8], player_idx: usize) -> Option<CarTelemetrySnapshot> {
+    if player_idx >= MAX_CARS_2025 {
+        return None;
+    }
+    let min_len = HEADER_SIZE + MAX_CARS_2025 * TELEMETRY_CAR_SIZE_2025 + 3;
+    if buf.len() < min_len {
+        return None;
+    }
+    let base = HEADER_SIZE + player_idx * TELEMETRY_CAR_SIZE_2025;
+    parse_car_telemetry_common(buf, base)
+}
+
+/// Shared layout up to offset 38 (identical in 2025 and 2026; only engine_temp at 38 differs in width).
+pub(crate) fn parse_car_telemetry_common(buf: &[u8], base: usize) -> Option<CarTelemetrySnapshot> {
+    Some(CarTelemetrySnapshot {
+        speed_kph: read_u16(buf, base)?,
+        throttle: read_f32(buf, base + 2)?,
+        steer: read_f32(buf, base + 6)?,
+        brake: read_f32(buf, base + 10)?,
+        gear: read_i8(buf, base + 15)?,
+        engine_rpm: read_u16(buf, base + 16)?,
+        drs: read_u8(buf, base + 18)?,
+        brakes_temperature_c: [
+            read_u16(buf, base + 22)?,
+            read_u16(buf, base + 24)?,
+            read_u16(buf, base + 26)?,
+            read_u16(buf, base + 28)?,
+        ],
+        tyres_surface_temperature_c: [
+            read_u8(buf, base + 30)?,
+            read_u8(buf, base + 31)?,
+            read_u8(buf, base + 32)?,
+            read_u8(buf, base + 33)?,
+        ],
+        tyres_inner_temperature_c: [
+            read_u8(buf, base + 34)?,
+            read_u8(buf, base + 35)?,
+            read_u8(buf, base + 36)?,
+            read_u8(buf, base + 37)?,
+        ],
+    })
+}
+
+pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusSnapshot> {
+    if player_idx >= MAX_CARS_2025 {
+        return None;
+    }
+    let min_len = HEADER_SIZE + MAX_CARS_2025 * STATUS_CAR_SIZE_2025;
+    if buf.len() < min_len {
+        return None;
+    }
+    let base = HEADER_SIZE + player_idx * STATUS_CAR_SIZE_2025;
+    parse_car_status_common(buf, base)
+}
+
+/// Shared layout up to offset 50 (identical in 2025 and 2026; 2026 appends ersHarvestLimitPerLap at 50).
+pub(crate) fn parse_car_status_common(buf: &[u8], base: usize) -> Option<CarStatusSnapshot> {
+    Some(CarStatusSnapshot {
+        front_brake_bias: read_u8(buf, base + 3)?,
+        fuel_in_tank_kg: read_f32(buf, base + 5)?,
+        fuel_remaining_laps: read_f32(buf, base + 13)?,
+        actual_tyre_compound: read_u8(buf, base + 25)?,
+        visual_tyre_compound: read_u8(buf, base + 26)?,
+        tyres_age_laps: read_u8(buf, base + 27)?,
+        ers_store_energy_j: read_f32(buf, base + 37)?,
+        ers_deploy_mode: read_u8(buf, base + 41)?,
+    })
+}
+
+pub fn parse_car_damage(
+    buf: &[u8],
+    player_idx: usize,
+    max_cars: usize,
+) -> Option<CarDamageSnapshot> {
+    if player_idx >= max_cars {
+        return None;
+    }
+    let min_len = HEADER_SIZE + max_cars * DAMAGE_CAR_SIZE;
+    if buf.len() < min_len {
+        return None;
+    }
+    let base = HEADER_SIZE + player_idx * DAMAGE_CAR_SIZE;
+    Some(CarDamageSnapshot {
+        tyres_wear_pct: [
+            read_f32(buf, base)?,
+            read_f32(buf, base + 4)?,
+            read_f32(buf, base + 8)?,
+            read_f32(buf, base + 12)?,
+        ],
+    })
+}
+
+pub fn parse_motion_ex(buf: &[u8]) -> Option<MotionExSnapshot> {
+    if buf.len() < HEADER_SIZE + MOTION_EX_BODY_SIZE {
+        return None;
+    }
+    let base = HEADER_SIZE;
+    Some(MotionExSnapshot {
+        suspension_position: [
+            read_f32(buf, base)?,
+            read_f32(buf, base + 4)?,
+            read_f32(buf, base + 8)?,
+            read_f32(buf, base + 12)?,
+        ],
+        wheel_slip_ratio: [
+            read_f32(buf, base + 64)?,
+            read_f32(buf, base + 68)?,
+            read_f32(buf, base + 72)?,
+            read_f32(buf, base + 76)?,
+        ],
+        wheel_slip_angle: [
+            read_f32(buf, base + 80)?,
+            read_f32(buf, base + 84)?,
+            read_f32(buf, base + 88)?,
+            read_f32(buf, base + 92)?,
+        ],
+        front_aero_height: read_f32(buf, base + 188)?,
+        rear_aero_height: read_f32(buf, base + 192)?,
+    })
+}

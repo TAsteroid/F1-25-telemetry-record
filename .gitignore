@@ -1,0 +1,7 @@
+/target
+/dist
+/bin/*.exe
+/bin/f1-ai-engineer-helper
+*.swoftyaddon
+.DS_Store
+Thumbs.db

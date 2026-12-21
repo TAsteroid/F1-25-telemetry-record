@@ -1,0 +1,122 @@
+# AI Race Engineer MCP & Command Bridge Protocol
+
+本模组同时提供**本地文件通道**与**内置 MCP（Model Context Protocol）Server**，让 AI 车辆工程师可以读取清洗降采样后的遥测数据，并向 Swofty Launcher 提交经过安全校验的调校/策略变更指令。
+
+---
+
+## 1. MCP Server 接入方式
+
+模组随 Swofty Launcher 自动启动，默认在 `127.0.0.1:20779` 提供 Streamable HTTP MCP 服务；同时同一个可执行文件支持 `--mcp` 参数以 `stdio` 模式运行（零外部依赖，不需要 Python/Node.js）。
+
+插件每次启动或修改设置后，都会在导出目录自动生成可直接复制的 `mcp_config.example.json`。
+
+### 方式 A：Streamable HTTP（推荐，支持 HTTP MCP 的客户端）
+
+```json
+{
+  "mcpServers": {
+    "f1-25-ai-engineer": {
+      "url": "http://127.0.0.1:20779/mcp"
+    }
+  }
+}
+```
+
+### 方式 B：Stdio（Claude Desktop / Cursor / Antigravity 等）
+
+```json
+{
+  "mcpServers": {
+    "f1-25-ai-engineer": {
+      "command": "C:\\Users\\<你的用户名>\\AppData\\Roaming\\swofty\\addons\\tasteroid.ai-engineer-telemetry\\bin\\f1-ai-engineer-helper.exe",
+      "args": [
+        "--mcp",
+        "--api-url", "http://127.0.0.1:20779",
+        "--export-dir", "D:\\你的遥测目录"
+      ]
+    }
+  }
+}
+```
+
+> 当 Swofty Launcher 正在运行时，`--mcp` 会实时代理请求至插件内存态；如果启动器未运行，会自动降级读取 `--export-dir` 下的 `latest/summary.json`、`latest/hotlap.csv` 与 `commands/` 目录。
+
+---
+
+## 2. MCP Tools 与 Resources 一览
+
+### Tools
+1. **`get_telemetry_summary`** (`{ recent_laps?: number }`)
+   返回当前赛道环境、完整 `CarSetupData`、进站/换胎/调校历史，以及最近 N 圈汇总（圈速、S1/S2/S3、四轮磨损及单圈磨损增量、全帧最高/平均胎芯温、油量、剩余油量圈数、ERS 电量/模式）。
+2. **`get_hotlap_csv`** (`{ lap_number?: number }`)
+   返回降采样（默认 5Hz，支持 10Hz / 12m / 15m）单圈轨迹 CSV；不传 `lap_number` 返回当前选定的 `hotlap.csv`。
+3. **`list_recorded_laps`** (`{}`)
+   返回当前会话所有已完成单圈的摘要列表。
+4. **`select_hotlap`** (`{ lap_number: number }`)
+   手动指定某圈导出并覆盖 `latest/hotlap.csv`。
+5. **`propose_setup_change`** (`{ reason, apply_mode?, car_setup_patch?, pit_strategy_patch? }`)
+   提交调校与/或进站策略变更，立即执行范围安全校验、计算与当前车上调校的逐项 Diff、在 Swofty 的 **AI Commands** 标签页高亮展示，并写入 `commands/command_queue.json`。
+6. **`get_command_status`** (`{}`)
+   查询指令队列状态、逐项 Diff 与 Phase 2 引擎内存桥接状态。
+
+### Resources
+- `f1://telemetry/summary` (`application/json`)
+- `f1://telemetry/hotlap` (`text/csv`)
+- `f1://commands/status` (`application/json`)
+
+---
+
+## 3. REST API 端点（`127.0.0.1:20779`）
+
+便于脚本或自定义 Agent 直接访问：
+- `GET /api/v1/health`
+- `GET /api/v1/summary`
+- `GET /api/v1/hotlap`（支持 `?lap=N`）
+- `GET /api/v1/laps`
+- `GET /api/v1/commands/status`
+- `POST /api/v1/commands`
+
+---
+
+## 4. 本地文件指令通道（`commands/pending_setup.json`）
+
+除 MCP 之外，AI 或脚本也可以直接写入 `<export_dir>/commands/pending_setup.json`：
+
+```json
+{
+  "schema_version": 1,
+  "command_id": "ai-silverstone-001",
+  "source": "ai-race-engineer",
+  "apply_mode": "next_garage_or_pit",
+  "reason": "高速弯轻微推头且左前胎芯温偏高，加2格前翼并降0.2 PSI前胎压",
+  "car_setup_patch": {
+    "front_wing": 30,
+    "brake_bias_pct": 56,
+    "tyre_pressure_psi": {
+      "fl": 22.8,
+      "fr": 22.8
+    }
+  },
+  "pit_strategy_patch": {
+    "next_tyre_pressure_psi": { "fl": 22.8, "fr": 22.8 },
+    "target_ers_deploy_mode": "Medium"
+  }
+}
+```
+
+插件每秒自动检测变更，校验后将状态与逐项 Diff 写入：
+- `<export_dir>/commands/command_queue.json`
+- `<export_dir>/commands/command_status.json`
+
+---
+
+## 5. Phase 2 引擎内存写入 DLL 桥接契约（预留）
+
+当前版本以零侵入的 **Swofty Launcher Plugin** 形态运行，不注入 `F1_25.exe`，因此不受游戏小版本更新影响且对存档零风险。
+
+若未来希望在**单人离线模式**下自动把 AI 指令写入正在运行的 F1 25 内存，只需在同 Addon 的 `swofty.json` 中增加一个 C++ Native DLL（`operations.native`）：
+1. DLL 定期写入 `<export_dir>/commands/engine_bridge_heartbeat.json`（每 5 秒刷新 `updated_at_utc`），插件即可自动将状态切为 `engine_bridge_connected: true`。
+2. DLL 轮询 `<export_dir>/commands/command_queue.json` 中状态为 `queued_for_engine_bridge` 的指令：
+   - 进站换胎胎压修改可直接调用 Swofty Core SDK 的 `swofty::cars::live::queue_setup_step`；
+   - 车库全量调校修改可接入 `Car_Setup_ApplyTuning` Hook；
+3. 执行后将指令状态更新为 `applied` 或 `rejected`，AI 侧（MCP / 文件）协议无需任何改动。

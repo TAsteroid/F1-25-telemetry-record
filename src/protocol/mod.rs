@@ -1,0 +1,116 @@
+pub mod header;
+pub mod types;
+pub mod v2025;
+pub mod v2026;
+
+use header::{HEADER_SIZE, PacketHeader, read_u8, read_u32};
+use types::{
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
+    MotionExSnapshot, MotionSnapshot, SessionSnapshot, SwoftyTrackSnapshot,
+};
+
+pub const PACKET_ID_MOTION: u8 = 0;
+pub const PACKET_ID_SESSION: u8 = 1;
+pub const PACKET_ID_LAP_DATA: u8 = 2;
+pub const PACKET_ID_CAR_SETUPS: u8 = 5;
+pub const PACKET_ID_CAR_TELEMETRY: u8 = 6;
+pub const PACKET_ID_CAR_STATUS: u8 = 7;
+pub const PACKET_ID_CAR_DAMAGE: u8 = 10;
+pub const PACKET_ID_MOTION_EX: u8 = 13;
+pub const PACKET_ID_SWOFTY_TRACK: u8 = 200;
+
+/// Parsed player-relevant telemetry packet.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecodedPacket {
+    Motion(PacketHeader, MotionSnapshot),
+    Session(PacketHeader, SessionSnapshot),
+    LapData(PacketHeader, LapDataSnapshot),
+    CarSetup(PacketHeader, CarSetupSnapshot),
+    CarTelemetry(PacketHeader, CarTelemetrySnapshot),
+    CarStatus(PacketHeader, CarStatusSnapshot),
+    CarDamage(PacketHeader, CarDamageSnapshot),
+    MotionEx(PacketHeader, MotionExSnapshot),
+    SwoftyTrack(PacketHeader, SwoftyTrackSnapshot),
+    Ignored(PacketHeader),
+}
+
+/// Decode a raw UDP datagram from F1 25 (format 2025) or F1 25 2026 Season Pack (format 2026).
+pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
+    let hdr = PacketHeader::parse(buf)?;
+    let player_idx = hdr.player_car_index as usize;
+
+    if hdr.packet_id == PACKET_ID_SWOFTY_TRACK {
+        return parse_swofty_track(buf).map(|t| DecodedPacket::SwoftyTrack(hdr, t));
+    }
+
+    match hdr.packet_format {
+        2025 => match hdr.packet_id {
+            PACKET_ID_MOTION => {
+                v2025::parse_motion(buf, player_idx).map(|m| DecodedPacket::Motion(hdr, m))
+            }
+            PACKET_ID_SESSION => v2025::parse_session(buf).map(|s| DecodedPacket::Session(hdr, s)),
+            PACKET_ID_LAP_DATA => v2025::parse_lap_data(buf, player_idx, v2025::MAX_CARS_2025)
+                .map(|l| DecodedPacket::LapData(hdr, l)),
+            PACKET_ID_CAR_SETUPS => v2025::parse_car_setup(buf, player_idx, v2025::MAX_CARS_2025)
+                .map(|s| DecodedPacket::CarSetup(hdr, s)),
+            PACKET_ID_CAR_TELEMETRY => v2025::parse_car_telemetry(buf, player_idx)
+                .map(|t| DecodedPacket::CarTelemetry(hdr, t)),
+            PACKET_ID_CAR_STATUS => {
+                v2025::parse_car_status(buf, player_idx).map(|s| DecodedPacket::CarStatus(hdr, s))
+            }
+            PACKET_ID_CAR_DAMAGE => v2025::parse_car_damage(buf, player_idx, v2025::MAX_CARS_2025)
+                .map(|d| DecodedPacket::CarDamage(hdr, d)),
+            PACKET_ID_MOTION_EX => {
+                v2025::parse_motion_ex(buf).map(|m| DecodedPacket::MotionEx(hdr, m))
+            }
+            _ => Some(DecodedPacket::Ignored(hdr)),
+        },
+        2026 => match hdr.packet_id {
+            PACKET_ID_MOTION => {
+                v2026::parse_motion(buf, player_idx).map(|m| DecodedPacket::Motion(hdr, m))
+            }
+            PACKET_ID_SESSION => v2026::parse_session(buf).map(|s| DecodedPacket::Session(hdr, s)),
+            PACKET_ID_LAP_DATA => {
+                v2026::parse_lap_data(buf, player_idx).map(|l| DecodedPacket::LapData(hdr, l))
+            }
+            PACKET_ID_CAR_SETUPS => {
+                v2026::parse_car_setup(buf, player_idx).map(|s| DecodedPacket::CarSetup(hdr, s))
+            }
+            PACKET_ID_CAR_TELEMETRY => v2026::parse_car_telemetry(buf, player_idx)
+                .map(|t| DecodedPacket::CarTelemetry(hdr, t)),
+            PACKET_ID_CAR_STATUS => {
+                v2026::parse_car_status(buf, player_idx).map(|s| DecodedPacket::CarStatus(hdr, s))
+            }
+            PACKET_ID_CAR_DAMAGE => {
+                v2026::parse_car_damage(buf, player_idx).map(|d| DecodedPacket::CarDamage(hdr, d))
+            }
+            PACKET_ID_MOTION_EX => {
+                v2026::parse_motion_ex(buf).map(|m| DecodedPacket::MotionEx(hdr, m))
+            }
+            _ => Some(DecodedPacket::Ignored(hdr)),
+        },
+        _ => None,
+    }
+}
+
+/// Parse Swofty Core's custom Track packet (ID 200, 98 bytes).
+fn parse_swofty_track(buf: &[u8]) -> Option<SwoftyTrackSnapshot> {
+    if buf.len() < HEADER_SIZE + 69 {
+        return None;
+    }
+    let swofty_track_id = read_u32(buf, HEADER_SIZE)?;
+    let game_track_id = read_u8(buf, HEADER_SIZE + 4)?;
+    let raw_key = &buf[HEADER_SIZE + 5..HEADER_SIZE + 69];
+    let nul_pos = raw_key
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_key.len());
+    let track_key = String::from_utf8_lossy(&raw_key[..nul_pos])
+        .trim()
+        .to_string();
+    Some(SwoftyTrackSnapshot {
+        swofty_track_id,
+        game_track_id,
+        track_key,
+    })
+}

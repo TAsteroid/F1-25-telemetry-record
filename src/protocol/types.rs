@@ -1,0 +1,328 @@
+use serde::{Deserialize, Serialize};
+
+/// Explicit per-wheel container matching F1 UDP array order `[0]=RL, [1]=RR, [2]=FL, [3]=FR`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct WheelValues<T> {
+    pub rl: T,
+    pub rr: T,
+    pub fl: T,
+    pub fr: T,
+}
+
+impl<T: Copy> WheelValues<T> {
+    pub fn from_udp_array(arr: [T; 4]) -> Self {
+        Self {
+            rl: arr[0],
+            rr: arr[1],
+            fl: arr[2],
+            fr: arr[3],
+        }
+    }
+}
+
+/// Normalized `PacketSessionData` fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub weather_id: u8,
+    pub track_temperature_c: i8,
+    pub air_temperature_c: i8,
+    pub total_laps: u8,
+    pub track_length_m: u16,
+    pub session_type_id: u8,
+    pub track_id: i8,
+    pub formula: u8,
+    pub pit_speed_limit_kph: u8,
+    pub game_paused: bool,
+    pub is_spectating: bool,
+}
+
+/// Full normalized `PacketCarSetupData` for the player's car.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CarSetupSnapshot {
+    pub front_wing: u8,
+    pub rear_wing: u8,
+    pub on_throttle_diff_pct: u8,
+    pub off_throttle_diff_pct: u8,
+    pub front_camber: f32,
+    pub rear_camber: f32,
+    pub front_toe: f32,
+    pub rear_toe: f32,
+    pub front_suspension: u8,
+    pub rear_suspension: u8,
+    pub front_anti_roll_bar: u8,
+    pub rear_anti_roll_bar: u8,
+    pub front_ride_height: u8,
+    pub rear_ride_height: u8,
+    pub brake_pressure_pct: u8,
+    pub brake_bias_pct: u8,
+    pub engine_braking_pct: u8,
+    pub tyre_pressure_psi: WheelValues<f32>,
+    pub ballast: u8,
+    pub fuel_load_kg: f32,
+    pub next_front_wing_value: f32,
+}
+
+impl CarSetupSnapshot {
+    /// Returns true if the core mechanical/aero setup values differ meaningfully (ignoring fuel_load_kg).
+    pub fn differs_from(&self, other: &Self) -> bool {
+        self.front_wing != other.front_wing
+            || self.rear_wing != other.rear_wing
+            || self.on_throttle_diff_pct != other.on_throttle_diff_pct
+            || self.off_throttle_diff_pct != other.off_throttle_diff_pct
+            || (self.front_camber - other.front_camber).abs() > 1e-4
+            || (self.rear_camber - other.rear_camber).abs() > 1e-4
+            || (self.front_toe - other.front_toe).abs() > 1e-4
+            || (self.rear_toe - other.rear_toe).abs() > 1e-4
+            || self.front_suspension != other.front_suspension
+            || self.rear_suspension != other.rear_suspension
+            || self.front_anti_roll_bar != other.front_anti_roll_bar
+            || self.rear_anti_roll_bar != other.rear_anti_roll_bar
+            || self.front_ride_height != other.front_ride_height
+            || self.rear_ride_height != other.rear_ride_height
+            || self.brake_pressure_pct != other.brake_pressure_pct
+            || self.brake_bias_pct != other.brake_bias_pct
+            || self.engine_braking_pct != other.engine_braking_pct
+            || (self.tyre_pressure_psi.rl - other.tyre_pressure_psi.rl).abs() > 1e-3
+            || (self.tyre_pressure_psi.rr - other.tyre_pressure_psi.rr).abs() > 1e-3
+            || (self.tyre_pressure_psi.fl - other.tyre_pressure_psi.fl).abs() > 1e-3
+            || (self.tyre_pressure_psi.fr - other.tyre_pressure_psi.fr).abs() > 1e-3
+            || self.ballast != other.ballast
+    }
+}
+
+/// Normalized `PacketCarTelemetryData` for the player's car.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarTelemetrySnapshot {
+    pub speed_kph: u16,
+    pub throttle: f32,
+    pub steer: f32,
+    pub brake: f32,
+    pub gear: i8,
+    pub engine_rpm: u16,
+    pub drs: u8,
+    pub brakes_temperature_c: [u16; 4],
+    pub tyres_surface_temperature_c: [u8; 4],
+    pub tyres_inner_temperature_c: [u8; 4],
+}
+
+/// Normalized `PacketMotionData` (player car G-forces).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionSnapshot {
+    pub g_force_lateral: f32,
+    pub g_force_longitudinal: f32,
+    pub g_force_vertical: f32,
+}
+
+/// Normalized `PacketMotionExData` (player car only).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MotionExSnapshot {
+    pub suspension_position: [f32; 4],
+    pub wheel_slip_ratio: [f32; 4],
+    pub wheel_slip_angle: [f32; 4],
+    pub front_aero_height: f32,
+    pub rear_aero_height: f32,
+}
+
+/// Normalized `PacketLapData` for the player's car.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LapDataSnapshot {
+    pub last_lap_time_ms: u32,
+    pub current_lap_time_ms: u32,
+    pub sector1_time_ms: u32,
+    pub sector2_time_ms: u32,
+    pub lap_distance_m: f32,
+    pub current_lap_num: u8,
+    pub pit_status: u8,
+    pub num_pit_stops: u8,
+    pub sector: u8,
+    pub current_lap_invalid: bool,
+    pub driver_status: u8,
+    pub result_status: u8,
+}
+
+/// Normalized `PacketCarDamageData` for the player's car.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarDamageSnapshot {
+    pub tyres_wear_pct: [f32; 4],
+}
+
+/// Normalized `PacketCarStatusData` for the player's car.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CarStatusSnapshot {
+    pub front_brake_bias: u8,
+    pub fuel_in_tank_kg: f32,
+    pub fuel_remaining_laps: f32,
+    pub actual_tyre_compound: u8,
+    pub visual_tyre_compound: u8,
+    pub tyres_age_laps: u8,
+    pub ers_store_energy_j: f32,
+    pub ers_deploy_mode: u8,
+}
+
+/// Swofty custom track packet (Packet ID 200).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwoftyTrackSnapshot {
+    pub swofty_track_id: u32,
+    pub game_track_id: u8,
+    pub track_key: String,
+}
+
+pub fn weather_name(id: u8) -> &'static str {
+    match id {
+        0 => "Clear",
+        1 => "Light Cloud",
+        2 => "Overcast",
+        3 => "Light Rain",
+        4 => "Heavy Rain",
+        5 => "Storm",
+        _ => "Unknown",
+    }
+}
+
+pub fn session_type_name(id: u8) -> &'static str {
+    match id {
+        1 => "Practice 1",
+        2 => "Practice 2",
+        3 => "Practice 3",
+        4 => "Short Practice",
+        5 => "Qualifying 1",
+        6 => "Qualifying 2",
+        7 => "Qualifying 3",
+        8 => "Short Qualifying",
+        9 => "One-Shot Qualifying",
+        10 => "Sprint Shootout 1",
+        11 => "Sprint Shootout 2",
+        12 => "Sprint Shootout 3",
+        13 => "Short Sprint Shootout",
+        14 => "One-Shot Sprint Shootout",
+        15 => "Race",
+        16 => "Race 2",
+        17 => "Race 3",
+        18 => "Time Trial",
+        _ => "Unknown",
+    }
+}
+
+pub fn session_type_short(id: u8) -> &'static str {
+    match id {
+        1 => "P1",
+        2 => "P2",
+        3 => "P3",
+        4 => "SP",
+        5 => "Q1",
+        6 => "Q2",
+        7 => "Q3",
+        8 => "SQ",
+        9 => "OSQ",
+        10 => "SS1",
+        11 => "SS2",
+        12 => "SS3",
+        13 => "SSS",
+        14 => "OSSS",
+        15 => "R",
+        16 => "R2",
+        17 => "R3",
+        18 => "TT",
+        _ => "UNK",
+    }
+}
+
+pub fn track_name(id: i8) -> &'static str {
+    match id {
+        0 => "Melbourne",
+        1 => "Paul Ricard",
+        2 => "Shanghai",
+        3 => "Sakhir (Bahrain)",
+        4 => "Catalunya",
+        5 => "Monaco",
+        6 => "Montreal",
+        7 => "Silverstone",
+        8 => "Hockenheim",
+        9 => "Hungaroring",
+        10 => "Spa",
+        11 => "Monza",
+        12 => "Singapore",
+        13 => "Suzuka",
+        14 => "Abu Dhabi",
+        15 => "Texas (COTA)",
+        16 => "Brazil (Interlagos)",
+        17 => "Austria (Red Bull Ring)",
+        18 => "Sochi",
+        19 => "Mexico",
+        20 => "Baku",
+        21 => "Sakhir Short",
+        22 => "Silverstone Short",
+        23 => "Texas Short",
+        24 => "Suzuka Short",
+        25 => "Hanoi",
+        26 => "Zandvoort",
+        27 => "Imola",
+        28 => "Portimao",
+        29 => "Jeddah",
+        30 => "Miami",
+        31 => "Las Vegas",
+        32 => "Losail (Qatar)",
+        39 => "Silverstone Reverse",
+        40 => "Austria Reverse",
+        41 => "Zandvoort Reverse",
+        _ => "Unknown Track",
+    }
+}
+
+pub fn actual_tyre_compound_name(id: u8) -> &'static str {
+    match id {
+        16 => "C5",
+        17 => "C4",
+        18 => "C3",
+        19 => "C2",
+        20 => "C1",
+        21 => "C0",
+        22 => "C6",
+        7 => "Inter",
+        8 => "Wet",
+        9 => "Classic Dry",
+        10 => "Classic Wet",
+        11 => "F2 Super Soft",
+        12 => "F2 Soft",
+        13 => "F2 Medium",
+        14 => "F2 Hard",
+        15 => "F2 Wet",
+        _ => "Unknown",
+    }
+}
+
+pub fn visual_tyre_compound_name(id: u8) -> &'static str {
+    match id {
+        16 => "Soft",
+        17 => "Medium",
+        18 => "Hard",
+        7 => "Inter",
+        8 => "Wet",
+        15 => "F2 Wet",
+        19 => "F2 Super Soft",
+        20 => "F2 Soft",
+        21 => "F2 Medium",
+        22 => "F2 Hard",
+        _ => "Unknown",
+    }
+}
+
+pub fn ers_deploy_mode_name(id: u8) -> &'static str {
+    match id {
+        0 => "None",
+        1 => "Medium",
+        2 => "Hotlap",
+        3 => "Overtake",
+        _ => "Unknown",
+    }
+}
+
+pub fn format_lap_time_ms(ms: u32) -> String {
+    if ms == 0 {
+        return "--:--.---".to_string();
+    }
+    let minutes = ms / 60_000;
+    let seconds = (ms % 60_000) / 1_000;
+    let millis = ms % 1_000;
+    format!("{minutes}:{seconds:02}.{millis:03}")
+}

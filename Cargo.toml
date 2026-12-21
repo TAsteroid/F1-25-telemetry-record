@@ -1,0 +1,26 @@
+[package]
+name = "f1-ai-engineer-helper"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Swofty Launcher addon for exporting F1 25 / F1 26 UDP telemetry (summary.json + hotlap.csv) and providing a built-in AI Race Engineer MCP server."
+publish = false
+
+[lib]
+name = "f1_ai_engineer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "f1-ai-engineer-helper"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

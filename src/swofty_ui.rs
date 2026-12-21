@@ -1,0 +1,1040 @@
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use serde_json::{Value, json};
+
+use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
+use crate::config::{HotlapSelectionMode, SamplingMode};
+use crate::exporter::{export_telemetry, write_mcp_config_example};
+use crate::protocol::types::{
+    actual_tyre_compound_name, ers_deploy_mode_name, format_lap_time_ms, session_type_name,
+    visual_tyre_compound_name, weather_name,
+};
+use crate::state::AppState;
+
+/// UI state owned by the Swofty RPC loop (active tab & last rendered version).
+pub struct UiController {
+    pub active_tab: String,
+    pub last_rendered_version: u64,
+}
+
+impl Default for UiController {
+    fn default() -> Self {
+        Self {
+            active_tab: "live".to_string(),
+            last_rendered_version: 0,
+        }
+    }
+}
+
+impl UiController {
+    pub fn build_view(&mut self, state: &Arc<Mutex<AppState>>) -> Result<Value, String> {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        self.last_rendered_version = guard.ui_version_value();
+
+        let cfg = &guard.config;
+        let export_dir = cfg.effective_export_dir(&guard.data_dir);
+        let commands_dir = cfg.commands_dir(&guard.data_dir);
+        let engine_connected = CommandBridge::is_engine_bridge_connected(&commands_dir);
+        let pending_cmds = guard
+            .command_bridge
+            .commands
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.status,
+                    CommandStatus::StagedManualOrDll | CommandStatus::QueuedForEngineBridge
+                )
+            })
+            .count();
+
+        let is_receiving = guard
+            .tracker
+            .last_packet_utc
+            .is_some_and(|t| Utc::now().signed_duration_since(t).num_seconds() <= 5);
+
+        let udp_pill = if guard.udp_error.is_some() {
+            json!({ "text": "UDP Error", "tone": "bad", "dot": true })
+        } else if is_receiving {
+            json!({
+                "text": format!("LIVE · F1 {} (:{})", guard.tracker.udp_format, cfg.udp_port),
+                "tone": "good",
+                "dot": true
+            })
+        } else if let Some(port) = guard.udp_bound_port {
+            json!({
+                "text": format!("LISTENING :{port}"),
+                "tone": "accent",
+                "dot": true
+            })
+        } else {
+            json!({ "text": "Starting UDP…", "tone": "muted", "dot": true })
+        };
+
+        let mcp_pill = if !cfg.mcp_http_enabled {
+            json!({ "text": "MCP HTTP Off", "tone": "muted" })
+        } else if guard.mcp_error.is_some() {
+            json!({ "text": "MCP Port Error", "tone": "bad", "dot": true })
+        } else if let Some(port) = guard.mcp_bound_port {
+            json!({ "text": format!("MCP :{port}"), "tone": "good", "dot": true })
+        } else {
+            json!({ "text": "Starting MCP…", "tone": "muted" })
+        };
+
+        let track_title = guard.tracker.current_track_display();
+        let subtitle_line = match &guard.tracker.session {
+            Some(s) => format!(
+                "{} · {} · Track {}°C / Air {}°C · {} m",
+                session_type_name(s.session_type_id),
+                weather_name(s.weather_id),
+                s.track_temperature_c,
+                s.air_temperature_c,
+                s.track_length_m
+            ),
+            None => format!(
+                "Waiting for F1 25 / F1 26 UDP packets on port {} (Sampling: {})",
+                cfg.udp_port,
+                cfg.sampling_mode.as_str()
+            ),
+        };
+
+        let hero = json!({
+            "hero": {
+                "title": track_title,
+                "subtitle": subtitle_line,
+                "art": { "monogram": "F1" },
+                "pills": [udp_pill, mcp_pill],
+                "facts": [
+                    { "label": "Export Dir", "value": export_dir.display().to_string() },
+                    { "label": "Sampling", "value": cfg.sampling_mode.as_str() },
+                    { "label": "Packets", "value": guard.tracker.packets_received.to_string() },
+                    { "label": "Completed Laps", "value": guard.tracker.completed_laps.len().to_string() }
+                ],
+                "buttons": [
+                    { "id": "export_now", "label": "Export Now", "icon": "save", "style": "primary" },
+                    { "id": "open_exports", "label": "Open Folder", "icon": "folder-open" },
+                    { "id": "clear_session", "label": "Reset Session", "icon": "refresh" }
+                ]
+            }
+        });
+
+        let mut tab_items = vec![
+            json!({ "id": "live", "label": "Live", "icon": "gauge" }),
+            json!({
+                "id": "laps",
+                "label": "Laps & Hotlap",
+                "icon": "timer",
+                "badge": guard.tracker.completed_laps.len().to_string()
+            }),
+            json!({
+                "id": "commands",
+                "label": "AI Commands",
+                "icon": "wrench",
+                "badge": pending_cmds.to_string()
+            }),
+            json!({ "id": "settings", "label": "Settings", "icon": "settings" }),
+        ];
+        if guard.tracker.completed_laps.is_empty() {
+            tab_items[1].as_object_mut().unwrap().remove("badge");
+        }
+        if pending_cmds == 0 {
+            tab_items[2].as_object_mut().unwrap().remove("badge");
+        }
+
+        let tabs = json!({
+            "tabs": {
+                "id": "page",
+                "items": tab_items,
+                "active": self.active_tab
+            }
+        });
+
+        let mut blocks = vec![hero];
+
+        if let Some(err) = &guard.udp_error {
+            blocks
+                .push(json!({ "text": { "text": format!("UDP warning: {err}"), "tone": "bad" } }));
+        }
+        if let Some(err) = &guard.mcp_error {
+            blocks.push(
+                json!({ "text": { "text": format!("MCP HTTP warning: {err}"), "tone": "bad" } }),
+            );
+        }
+        if let Some(err) = &guard.last_export_error {
+            blocks.push(
+                json!({ "text": { "text": format!("Export warning: {err}"), "tone": "warn" } }),
+            );
+        }
+
+        blocks.push(tabs);
+
+        match self.active_tab.as_str() {
+            "laps" => blocks.extend(build_laps_tab(&guard)),
+            "commands" => blocks.extend(build_commands_tab(&guard, engine_connected)),
+            "settings" => blocks.extend(build_settings_tab(&guard)),
+            _ => blocks.extend(build_live_tab(&guard)),
+        }
+
+        let header_subtitle = format!(
+            "UDP :{} · {} · {} lap(s)",
+            cfg.udp_port,
+            cfg.sampling_mode.as_str(),
+            guard.tracker.completed_laps.len()
+        );
+
+        Ok(json!({
+            "subtitle": header_subtitle,
+            "tick": true,
+            "body": { "blocks": blocks }
+        }))
+    }
+
+    pub fn handle_event(
+        &mut self,
+        state: &Arc<Mutex<AppState>>,
+        event: &Value,
+    ) -> Result<Value, String> {
+        if event.get("startup").is_some() {
+            return Ok(json!("none"));
+        }
+
+        if let Some(tab) = event["tab"]["tab"].as_str() {
+            self.active_tab = tab.to_string();
+            return Ok(json!("reload"));
+        }
+
+        if let Some(picked) = event.get("picked") {
+            let id = picked["id"].as_str().unwrap_or_default();
+            if id == "pick_export_dir" {
+                let paths: Vec<String> =
+                    serde_json::from_value(picked["paths"].clone()).unwrap_or_default();
+                if let Some(chosen) = paths.into_iter().next() {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.config.custom_export_dir = chosen.trim().to_string();
+                    guard.config.sanitize();
+                    let cfg = guard.config.clone();
+                    let data_dir = guard.data_dir.clone();
+                    cfg.save(&data_dir)?;
+                    let _ = write_mcp_config_example(&cfg, &data_dir);
+                    let commands_dir = cfg.commands_dir(&data_dir);
+                    let _ = guard.command_bridge.persist(&commands_dir);
+                    guard.bump_ui_version();
+                    return Ok(json!({
+                        "notice": format!("Telemetry export folder updated to: {}", cfg.effective_export_dir(&data_dir).display())
+                    }));
+                }
+            }
+            return Ok(json!("none"));
+        }
+
+        if let Some(submit) = event.get("submit") {
+            if submit["form"].as_str() == Some("settings_form") {
+                return apply_settings_submit(state, &submit["values"]);
+            }
+            return Ok(json!("none"));
+        }
+
+        if let Some(click_id) = event["click"]["id"].as_str() {
+            return handle_click(state, click_id);
+        }
+
+        Ok(json!("none"))
+    }
+}
+
+fn build_live_tab(guard: &AppState) -> Vec<Value> {
+    let lap_num = guard
+        .tracker
+        .latest_lap
+        .map(|l| format!("Lap {}", l.current_lap_num))
+        .unwrap_or_else(|| "No Lap".to_string());
+    let cur_time = guard
+        .tracker
+        .latest_lap
+        .map(|l| format_lap_time_ms(l.current_lap_time_ms))
+        .unwrap_or_else(|| "--:--.---".to_string());
+    let cur_dist = guard
+        .tracker
+        .latest_lap
+        .map(|l| {
+            format!(
+                "{:.0} m · {} samples",
+                l.lap_distance_m.max(0.0),
+                guard.tracker.current_trace_samples()
+            )
+        })
+        .unwrap_or_else(|| "Waiting for car on track".to_string());
+
+    let (compound_str, age_hint) = match guard.tracker.latest_status {
+        Some(st) => (
+            format!(
+                "{} ({})",
+                actual_tyre_compound_name(st.actual_tyre_compound),
+                visual_tyre_compound_name(st.visual_tyre_compound)
+            ),
+            format!("Age: {} laps", st.tyres_age_laps),
+        ),
+        None => ("-".to_string(), "No status packet yet".to_string()),
+    };
+
+    let (fuel_val, fuel_hint) = match guard.tracker.latest_status {
+        Some(st) => (
+            format!("{:.1} kg", st.fuel_in_tank_kg),
+            format!("{:+.2} laps remaining", st.fuel_remaining_laps),
+        ),
+        None => ("-".to_string(), "Fuel telemetry pending".to_string()),
+    };
+
+    let (ers_val, ers_progress, ers_hint) = match guard.tracker.latest_status {
+        Some(st) => {
+            let pct = (st.ers_store_energy_j / 4_000_000.0).clamp(0.0, 1.0);
+            (
+                format!("{:.0}%", pct * 100.0),
+                pct,
+                format!("Mode: {}", ers_deploy_mode_name(st.ers_deploy_mode)),
+            )
+        }
+        None => ("-".to_string(), 0.0, "ERS pending".to_string()),
+    };
+
+    let tiles = json!({
+        "tiles": [
+            { "label": lap_num, "value": cur_time, "hint": cur_dist, "icon": "timer" },
+            { "label": "Tyre Compound", "value": compound_str, "hint": age_hint, "icon": "car" },
+            { "label": "Fuel", "value": fuel_val, "hint": fuel_hint, "icon": "gauge" },
+            { "label": "ERS Store", "value": ers_val, "hint": ers_hint, "progress": ers_progress, "tone": "accent", "icon": "zap" }
+        ]
+    });
+
+    // Four-wheel wear + inner temp meters
+    let wear = guard
+        .tracker
+        .latest_damage
+        .map(|d| d.tyres_wear_pct)
+        .unwrap_or([0.0; 4]);
+    let inner = guard
+        .tracker
+        .latest_telemetry
+        .map(|t| t.tyres_inner_temperature_c)
+        .unwrap_or([0; 4]);
+    let wheel_labels = [("FL", 2), ("FR", 3), ("RL", 0), ("RR", 1)];
+    let meters: Vec<Value> = wheel_labels
+        .iter()
+        .map(|(label, idx)| {
+            let w = wear[*idx];
+            let temp = inner[*idx];
+            let tone = if w >= 65.0 || temp >= 108 {
+                "bad"
+            } else if w >= 40.0 || temp >= 102 {
+                "warn"
+            } else {
+                "good"
+            };
+            json!({
+                "label": format!("{label} Tyre"),
+                "value": w,
+                "max": 100.0,
+                "text": format!("{w:.1}% wear · {temp}°C core"),
+                "tone": tone
+            })
+        })
+        .collect();
+
+    let setup_facts: Vec<Value> = match &guard.tracker.car_setup {
+        Some(s) => vec![
+            json!({ "label": "Wings (F / R)", "value": format!("{} / {}", s.front_wing, s.rear_wing) }),
+            json!({ "label": "Diff (On / Off)", "value": format!("{}% / {}%", s.on_throttle_diff_pct, s.off_throttle_diff_pct) }),
+            json!({ "label": "Camber (F / R)", "value": format!("{:.2}° / {:.2}°", s.front_camber, s.rear_camber) }),
+            json!({ "label": "Toe (F / R)", "value": format!("{:.2}° / {:.2}°", s.front_toe, s.rear_toe) }),
+            json!({ "label": "Suspension (F / R)", "value": format!("{} / {}", s.front_suspension, s.rear_suspension) }),
+            json!({ "label": "ARB (F / R)", "value": format!("{} / {}", s.front_anti_roll_bar, s.rear_anti_roll_bar) }),
+            json!({ "label": "Ride Height (F / R)", "value": format!("{} / {}", s.front_ride_height, s.rear_ride_height) }),
+            json!({ "label": "Brakes (Press / Bias / EB)", "value": format!("{}% / {}% / {}%", s.brake_pressure_pct, s.brake_bias_pct, s.engine_braking_pct) }),
+            json!({ "label": "Tyre PSI (FL/FR/RL/RR)", "value": format!("{:.1} / {:.1} / {:.1} / {:.1}", s.tyre_pressure_psi.fl, s.tyre_pressure_psi.fr, s.tyre_pressure_psi.rl, s.tyre_pressure_psi.rr) }),
+        ],
+        None => vec![json!({
+            "label": "Car Setup",
+            "value": "Waiting for PacketCarSetupData (enter track or garage in F1 25)"
+        })],
+    };
+
+    let grid = json!({
+        "grid": {
+            "columns": [1, 1],
+            "blocks": [
+                {
+                    "card": {
+                        "title": "Live Tyre Wear & Core Temperature",
+                        "blocks": [{ "meters": meters }]
+                    }
+                },
+                {
+                    "card": {
+                        "title": "Active Car Setup (PacketCarSetupData)",
+                        "blocks": [{ "facts": setup_facts }]
+                    }
+                }
+            ]
+        }
+    });
+
+    vec![tiles, grid]
+}
+
+fn build_laps_tab(guard: &AppState) -> Vec<Value> {
+    if guard.tracker.completed_laps.is_empty() {
+        return vec![json!({
+            "card": {
+                "title": "No completed laps yet",
+                "blocks": [
+                    { "text": { "text": "Drive a lap in F1 25 with UDP Telemetry enabled (Port 20777, Format 2025 or 2026). Completed laps will automatically appear here and export summary.json + hotlap.csv.", "tone": "muted" } }
+                ]
+            }
+        })];
+    }
+
+    let selected_lap_num = guard
+        .tracker
+        .select_hotlap(guard.config.hotlap_selection)
+        .map(|(l, _)| l.summary.lap_number);
+
+    let columns = vec![
+        json!({ "key": "lap", "title": "Lap", "sort": true, "width": 64 }),
+        json!({ "key": "time", "title": "Lap Time", "sort": true, "width": 105 }),
+        json!({ "key": "sectors", "title": "S1 / S2 / S3", "width": 175 }),
+        json!({ "key": "compound", "title": "Tyre", "width": 95 }),
+        json!({ "key": "wear", "title": "Max ΔWear", "width": 95 }),
+        json!({ "key": "temp", "title": "Peak Core", "width": 95 }),
+        json!({ "key": "status", "title": "Status", "width": 115 }),
+    ];
+
+    let rows: Vec<Value> = guard
+        .tracker
+        .completed_laps
+        .iter()
+        .rev()
+        .map(|lap| {
+            let s = &lap.summary;
+            let is_hotlap = selected_lap_num == Some(s.lap_number);
+            let max_delta = s
+                .tyres
+                .wear_delta_pct
+                .rl
+                .max(s.tyres.wear_delta_pct.rr)
+                .max(s.tyres.wear_delta_pct.fl)
+                .max(s.tyres.wear_delta_pct.fr);
+            let peak_temp = s
+                .tyres
+                .inner_temp_max_c
+                .rl
+                .max(s.tyres.inner_temp_max_c.rr)
+                .max(s.tyres.inner_temp_max_c.fl)
+                .max(s.tyres.inner_temp_max_c.fr);
+            let (status_text, status_tone) = if is_hotlap {
+                ("HOTLAP CSV", "good")
+            } else if !s.valid {
+                ("Invalid", "warn")
+            } else {
+                ("Valid", "muted")
+            };
+
+            let sectors_text = format!(
+                "{:.2} / {:.2} / {:.2}",
+                s.sector1_ms as f64 / 1000.0,
+                s.sector2_ms as f64 / 1000.0,
+                s.sector3_ms as f64 / 1000.0
+            );
+
+            json!({
+                "id": format!("lap_{}", s.lap_number),
+                "title": format!("Lap {} · {}", s.lap_number, s.lap_time_str),
+                "subtitle": format!("{} samples ({})", s.sample_count, s.sampling_mode),
+                "cells": [
+                    { "text": format!("{}", s.lap_number) },
+                    { "text": s.lap_time_str },
+                    { "text": sectors_text, "tone": "muted" },
+                    { "text": format!("{} ({}L)", s.tyres.actual_compound, s.tyres.age_laps) },
+                    { "text": format!("+{max_delta:.2}%") },
+                    { "text": format!("{peak_temp}°C") },
+                    { "text": status_text, "tone": status_tone, "pill": true }
+                ],
+                "detail": [
+                    {
+                        "stats": [
+                            { "label": "Lap Time", "value": s.lap_time_str },
+                            { "label": "Samples", "value": format!("{} ({})", s.sample_count, s.sampling_mode) }
+                        ]
+                    },
+                    {
+                        "facts": [
+                            { "label": "Valid Lap", "value": if s.valid { "Yes" } else { "No (Invalidated)" } },
+                            { "label": "Wear End (FL/FR/RL/RR)", "value": format!("{:.1}% / {:.1}% / {:.1}% / {:.1}%", s.tyres.wear_end_pct.fl, s.tyres.wear_end_pct.fr, s.tyres.wear_end_pct.rl, s.tyres.wear_end_pct.rr) },
+                            { "label": "Wear Delta (FL/FR/RL/RR)", "value": format!("+{:.2}% / +{:.2}% / +{:.2}% / +{:.2}%", s.tyres.wear_delta_pct.fl, s.tyres.wear_delta_pct.fr, s.tyres.wear_delta_pct.rl, s.tyres.wear_delta_pct.rr) },
+                            { "label": "Core Max (FL/FR/RL/RR)", "value": format!("{}°C / {}°C / {}°C / {}°C", s.tyres.inner_temp_max_c.fl, s.tyres.inner_temp_max_c.fr, s.tyres.inner_temp_max_c.rl, s.tyres.inner_temp_max_c.rr) },
+                            { "label": "Core Avg (FL/FR/RL/RR)", "value": format!("{:.1}°C / {:.1}°C / {:.1}°C / {:.1}°C", s.tyres.inner_temp_avg_c.fl, s.tyres.inner_temp_avg_c.fr, s.tyres.inner_temp_avg_c.rl, s.tyres.inner_temp_avg_c.rr) },
+                            { "label": "Fuel", "value": format!("{:.2} kg ({:+.2} laps)", s.strategy.fuel_in_tank_kg, s.strategy.fuel_remaining_laps) },
+                            { "label": "ERS", "value": format!("{:.1}% ({})", s.strategy.ers_store_pct, s.strategy.ers_deploy_mode) }
+                        ]
+                    },
+                    {
+                        "buttons": [
+                            {
+                                "id": format!("select_lap:{}", s.lap_number),
+                                "label": "Export This Lap as hotlap.csv",
+                                "icon": "save",
+                                "style": "primary"
+                            }
+                        ]
+                    }
+                ]
+            })
+        })
+        .collect();
+
+    vec![json!({
+        "table": {
+            "id": "laps_table",
+            "columns": columns,
+            "rows": rows,
+            "compact": true
+        }
+    })]
+}
+
+fn build_commands_tab(guard: &AppState, engine_connected: bool) -> Vec<Value> {
+    let export_dir = guard.config.effective_export_dir(&guard.data_dir);
+    let mcp_url = format!("http://127.0.0.1:{}/mcp", guard.config.mcp_http_port);
+    let pending_file = export_dir.join("commands").join("pending_setup.json");
+
+    let bridge_card = json!({
+        "card": {
+            "title": "AI Race Engineer MCP & Command Bridge",
+            "pills": [
+                if engine_connected {
+                    json!({ "text": "Native DLL Bridge Connected", "tone": "good", "dot": true })
+                } else {
+                    json!({ "text": "Staging Mode (No Native DLL)", "tone": "accent", "dot": true })
+                }
+            ],
+            "blocks": [
+                {
+                    "facts": [
+                        { "label": "Streamable HTTP MCP", "value": mcp_url },
+                        { "label": "File Command Inbox", "value": pending_file.display().to_string() },
+                        { "label": "Engine Bridge Queue", "value": export_dir.join("commands").join("command_queue.json").display().to_string() }
+                    ]
+                },
+                {
+                    "buttons": [
+                        { "id": "write_mcp_config", "label": "Generate mcp_config.example.json", "icon": "save" },
+                        { "id": "reload_pending_file", "label": "Reload pending_setup.json", "icon": "refresh" },
+                        { "id": "mark_all_applied", "label": "Mark All Applied", "icon": "circle-check" },
+                        { "id": "clear_commands", "label": "Clear Queue", "icon": "trash" }
+                    ]
+                }
+            ]
+        }
+    });
+
+    if guard.command_bridge.commands.is_empty() {
+        return vec![
+            bridge_card,
+            json!({
+                "card": {
+                    "title": "No AI setup or strategy commands yet",
+                    "blocks": [{
+                        "text": {
+                            "text": "Ask your AI Race Engineer to call the MCP tool `propose_setup_change` or drop a JSON patch into commands/pending_setup.json. Validated parameter diffs will appear here.",
+                            "tone": "muted"
+                        }
+                    }]
+                }
+            }),
+        ];
+    }
+
+    let columns = vec![
+        json!({ "key": "id", "title": "Command ID", "width": 150 }),
+        json!({ "key": "mode", "title": "Apply Mode", "width": 130 }),
+        json!({ "key": "changes", "title": "Diff Summary" }),
+        json!({ "key": "status", "title": "Status", "width": 130 }),
+    ];
+
+    let rows: Vec<Value> = guard
+        .command_bridge
+        .commands
+        .iter()
+        .rev()
+        .map(|cmd| {
+            let (st_text, st_tone) = match cmd.status {
+                CommandStatus::StagedManualOrDll => ("Staged", "accent"),
+                CommandStatus::QueuedForEngineBridge => ("Queued (DLL)", "good"),
+                CommandStatus::Applied => ("Applied", "muted"),
+                CommandStatus::Rejected => ("Rejected", "bad"),
+            };
+
+            let summary_diff = if !cmd.validation_errors.is_empty() {
+                cmd.validation_errors.join("; ")
+            } else if cmd.diffs.is_empty() {
+                cmd.reason.clone()
+            } else {
+                cmd.diffs
+                    .iter()
+                    .take(4)
+                    .map(|d| format!("{}: {}→{} ({})", d.field, d.current_value, d.proposed_value, d.delta))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
+
+            let diff_facts: Vec<Value> = cmd
+                .diffs
+                .iter()
+                .map(|d| {
+                    json!({
+                        "label": d.field,
+                        "value": format!("{} -> {} ({})", d.current_value, d.proposed_value, d.delta)
+                    })
+                })
+                .collect();
+
+            let mut detail_blocks = vec![
+                json!({
+                    "facts": [
+                        { "label": "Source", "value": cmd.source },
+                        { "label": "Apply Mode", "value": cmd.apply_mode },
+                        { "label": "Reason", "value": if cmd.reason.is_empty() { "-" } else { &cmd.reason } }
+                    ]
+                }),
+            ];
+            if !cmd.validation_errors.is_empty() {
+                detail_blocks.push(json!({
+                    "text": { "text": format!("Validation errors: {}", cmd.validation_errors.join(" | ")), "tone": "bad" }
+                }));
+            }
+            if !diff_facts.is_empty() {
+                detail_blocks.push(json!({ "label": "PARAMETER DIFFS" }));
+                detail_blocks.push(json!({ "facts": diff_facts }));
+            }
+            if matches!(
+                cmd.status,
+                CommandStatus::StagedManualOrDll | CommandStatus::QueuedForEngineBridge
+            ) {
+                detail_blocks.push(json!({
+                    "buttons": [{
+                        "id": format!("apply_cmd:{}", cmd.command_id),
+                        "label": "Mark as Applied",
+                        "icon": "circle-check",
+                        "style": "primary"
+                    }]
+                }));
+            }
+
+            json!({
+                "id": cmd.command_id,
+                "title": cmd.command_id,
+                "subtitle": cmd.reason,
+                "cells": [
+                    { "text": cmd.command_id },
+                    { "text": cmd.apply_mode, "tone": "muted" },
+                    { "text": summary_diff },
+                    { "text": st_text, "tone": st_tone, "pill": true }
+                ],
+                "detail": detail_blocks
+            })
+        })
+        .collect();
+
+    vec![
+        bridge_card,
+        json!({
+            "table": {
+                "id": "commands_table",
+                "columns": columns,
+                "rows": rows,
+                "compact": true
+            }
+        }),
+    ]
+}
+
+fn build_settings_tab(guard: &AppState) -> Vec<Value> {
+    let cfg = &guard.config;
+    let effective_dir = cfg.effective_export_dir(&guard.data_dir);
+
+    let folder_card = json!({
+        "card": {
+            "title": "Telemetry Storage Location",
+            "blocks": [
+                {
+                    "facts": [
+                        { "label": "Active Export Folder", "value": effective_dir.display().to_string() },
+                        { "label": "Latest Files", "value": "latest/summary.json & latest/hotlap.csv" }
+                    ]
+                },
+                {
+                    "buttons": [
+                        {
+                            "id": "pick_export_dir",
+                            "label": "Choose Folder…",
+                            "icon": "folder-open",
+                            "style": "primary",
+                            "kind": {
+                                "pick": {
+                                    "title": "Select telemetry export folder",
+                                    "extensions": [],
+                                    "folders": true,
+                                    "multiple": false
+                                }
+                            }
+                        },
+                        {
+                            "id": "reset_export_dir",
+                            "label": "Use Default Folder",
+                            "icon": "undo"
+                        },
+                        {
+                            "id": "open_exports",
+                            "label": "Open in Explorer",
+                            "icon": "folder-open"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+
+    let form = json!({
+        "card": {
+            "title": "Capture, Sampling & MCP Server Settings",
+            "blocks": [{
+                "form": {
+                    "id": "settings_form",
+                    "columns": 2,
+                    "apply": "Save Settings",
+                    "fields": [
+                        {
+                            "number": {
+                                "id": "udp_port",
+                                "label": "F1 25 UDP Port",
+                                "value": cfg.udp_port,
+                                "min": 1024,
+                                "max": 65535,
+                                "step": 1,
+                                "help": "Match Telemetry Settings -> UDP Port in F1 25 (default 20777)."
+                            }
+                        },
+                        {
+                            "select": {
+                                "id": "sampling_mode",
+                                "label": "Hotlap Sampling Rate",
+                                "value": cfg.sampling_mode.as_str(),
+                                "options": [
+                                    { "value": "5hz", "label": SamplingMode::Hz5.label() },
+                                    { "value": "10hz", "label": SamplingMode::Hz10.label() },
+                                    { "value": "distance_12m", "label": SamplingMode::Distance12m.label() },
+                                    { "value": "distance_15m", "label": SamplingMode::Distance15m.label() }
+                                ],
+                                "help": "Controls row density of hotlap.csv (default: 5 Hz)."
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "recent_laps_window",
+                                "label": "Recent Laps in summary.json",
+                                "value": cfg.recent_laps_window,
+                                "min": 1,
+                                "max": 20,
+                                "step": 1,
+                                "unit": "laps",
+                                "help": "How many recent completed laps to include in summary.json (recommended 3-5)."
+                            }
+                        },
+                        {
+                            "select": {
+                                "id": "hotlap_selection",
+                                "label": "Auto hotlap.csv Selection",
+                                "value": cfg.hotlap_selection.as_str(),
+                                "options": [
+                                    { "value": "fastest_valid", "label": "Fastest Valid Lap (fallback: latest)" },
+                                    { "value": "latest_completed", "label": "Latest Completed Lap" }
+                                ]
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "custom_export_dir",
+                                "label": "Custom Export Directory Path",
+                                "value": cfg.custom_export_dir,
+                                "placeholder": "Leave empty for Swofty default exports folder",
+                                "help": "You can also pick a folder using the Choose Folder button above."
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "udp_forward_addr",
+                                "label": "Optional UDP Forward Target",
+                                "value": cfg.udp_forward_addr,
+                                "placeholder": "e.g. 127.0.0.1:20778 (blank = disabled)",
+                                "help": "Forward raw UDP packets to SimHub or another dashboard app."
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "mcp_http_enabled",
+                                "label": "Enable Built-in MCP Server (127.0.0.1)",
+                                "value": cfg.mcp_http_enabled,
+                                "help": "Exposes Streamable HTTP MCP at /mcp and REST /api/v1/* on localhost."
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "mcp_http_port",
+                                "label": "MCP / Local API Port",
+                                "value": cfg.mcp_http_port,
+                                "min": 1024,
+                                "max": 65535,
+                                "step": 1,
+                                "help": "Default 20779 -> http://127.0.0.1:20779/mcp"
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "save_per_lap_csv",
+                                "label": "Archive Individual Per-Lap CSVs",
+                                "value": cfg.save_per_lap_csv,
+                                "help": "Also save sessions/<session>/laps/lap_XX.csv for every completed lap."
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "watch_command_file",
+                                "label": "Watch commands/pending_setup.json",
+                                "value": cfg.watch_command_file,
+                                "help": "Automatically ingest and validate AI setup JSON files dropped into commands/."
+                            }
+                        }
+                    ]
+                }
+            }]
+        }
+    });
+
+    vec![folder_card, form]
+}
+
+fn apply_settings_submit(state: &Arc<Mutex<AppState>>, values: &Value) -> Result<Value, String> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = &mut guard.config;
+
+    if let Some(p) = values["udp_port"].as_u64() {
+        cfg.udp_port = p.clamp(1024, 65535) as u16;
+    }
+    if let Some(s) = values["sampling_mode"].as_str()
+        && let Some(mode) = SamplingMode::from_str_opt(s)
+    {
+        cfg.sampling_mode = mode;
+    }
+    if let Some(w) = values["recent_laps_window"].as_u64() {
+        cfg.recent_laps_window = (w as usize).clamp(1, 20);
+    }
+    if let Some(s) = values["hotlap_selection"].as_str()
+        && let Some(sel) = HotlapSelectionMode::from_str_opt(s)
+    {
+        cfg.hotlap_selection = sel;
+    }
+    if let Some(dir) = values["custom_export_dir"].as_str() {
+        cfg.custom_export_dir = dir.trim().to_string();
+    }
+    if let Some(fwd) = values["udp_forward_addr"].as_str() {
+        cfg.udp_forward_addr = fwd.trim().to_string();
+    }
+    if let Some(en) = values["mcp_http_enabled"].as_bool() {
+        cfg.mcp_http_enabled = en;
+    }
+    if let Some(p) = values["mcp_http_port"].as_u64() {
+        cfg.mcp_http_port = p.clamp(1024, 65535) as u16;
+    }
+    if let Some(b) = values["save_per_lap_csv"].as_bool() {
+        cfg.save_per_lap_csv = b;
+    }
+    if let Some(b) = values["watch_command_file"].as_bool() {
+        cfg.watch_command_file = b;
+    }
+
+    cfg.sanitize();
+    let cfg_clone = cfg.clone();
+    let data_dir = guard.data_dir.clone();
+    cfg_clone.save(&data_dir)?;
+    let _ = write_mcp_config_example(&cfg_clone, &data_dir);
+    guard.bump_ui_version();
+
+    Ok(json!({ "notice": "Settings saved." }))
+}
+
+fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, String> {
+    if let Some(lap_str) = click_id.strip_prefix("select_lap:") {
+        let lap_num: u8 = lap_str
+            .parse()
+            .map_err(|_| format!("invalid lap number: {lap_str}"))?;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.tracker.selected_hotlap_override = Some(lap_num);
+        let cfg = guard.config.clone();
+        let data_dir = guard.data_dir.clone();
+        export_telemetry(&mut guard.tracker, &cfg, &data_dir, true, true, None)?;
+        guard.bump_ui_version();
+        return Ok(json!({ "notice": format!("Exported Lap {lap_num} as latest/hotlap.csv") }));
+    }
+
+    if let Some(cmd_id) = click_id.strip_prefix("apply_cmd:") {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let commands_dir = guard.config.commands_dir(&guard.data_dir);
+        guard.command_bridge.mark_applied(cmd_id, &commands_dir)?;
+        guard.bump_ui_version();
+        return Ok(json!({ "notice": format!("Marked command {cmd_id} as applied.") }));
+    }
+
+    match click_id {
+        "export_now" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = guard.config.clone();
+            let data_dir = guard.data_dir.clone();
+            let report = export_telemetry(&mut guard.tracker, &cfg, &data_dir, true, true, None)?;
+            guard.last_export_path = Some(report.latest_summary_path.clone());
+            guard.last_export_error = None;
+            guard.bump_ui_version();
+            Ok(json!({
+                "notice": format!("Exported telemetry to {}", report.export_root.join("latest").display())
+            }))
+        }
+        "open_exports" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let export_dir = guard.config.effective_export_dir(&guard.data_dir);
+            std::fs::create_dir_all(&export_dir)
+                .map_err(|e| format!("failed to create {}: {e}", export_dir.display()))?;
+            Ok(json!({ "open": export_dir }))
+        }
+        "clear_session" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.tracker.clear_session();
+            guard.bump_ui_version();
+            Ok(json!({ "notice": "Cleared in-memory session data." }))
+        }
+        "reset_export_dir" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.config.custom_export_dir.clear();
+            let cfg = guard.config.clone();
+            let data_dir = guard.data_dir.clone();
+            cfg.save(&data_dir)?;
+            let _ = write_mcp_config_example(&cfg, &data_dir);
+            guard.bump_ui_version();
+            Ok(json!({
+                "notice": format!("Reset export folder to default: {}", cfg.effective_export_dir(&data_dir).display())
+            }))
+        }
+        "write_mcp_config" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let path = write_mcp_config_example(&guard.config, &guard.data_dir)?;
+            Ok(json!({ "notice": format!("Wrote MCP config example to {}", path.display()) }))
+        }
+        "reload_pending_file" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let ingested = poll_pending_command_file(&mut guard)?;
+            guard.bump_ui_version();
+            let msg = if ingested {
+                "Loaded and validated commands/pending_setup.json."
+            } else {
+                "No new changes found in commands/pending_setup.json."
+            };
+            Ok(json!({ "notice": msg }))
+        }
+        "mark_all_applied" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let commands_dir = guard.config.commands_dir(&guard.data_dir);
+            let n = guard.command_bridge.mark_all_applied(&commands_dir)?;
+            guard.bump_ui_version();
+            Ok(json!({ "notice": format!("Marked {n} command(s) as applied.") }))
+        }
+        "clear_commands" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let commands_dir = guard.config.commands_dir(&guard.data_dir);
+            guard.command_bridge.clear(&commands_dir)?;
+            guard.bump_ui_version();
+            Ok(json!({ "notice": "Cleared AI command queue." }))
+        }
+        _ => Ok(json!("none")),
+    }
+}
+
+/// Handle `swofty ai-telemetry ...` CLI commands.
+pub fn handle_cli_command(state: &Arc<Mutex<AppState>>, args: &[String]) -> Result<Value, String> {
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    match sub {
+        "export" => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let cfg = guard.config.clone();
+            let data_dir = guard.data_dir.clone();
+            let report = export_telemetry(&mut guard.tracker, &cfg, &data_dir, true, true, None)?;
+            Ok(json!(format!(
+                "Exported summary.json & hotlap.csv to {}",
+                report.export_root.join("latest").display()
+            )))
+        }
+        "mcp-config" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let path = write_mcp_config_example(&guard.config, &guard.data_dir)?;
+            Ok(json!(format!("Wrote {}", path.display())))
+        }
+        "commands" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let commands_dir = guard.config.commands_dir(&guard.data_dir);
+            let status = guard.command_bridge.status_export(&commands_dir);
+            Ok(json!(
+                serde_json::to_string_pretty(&status).unwrap_or_default()
+            ))
+        }
+        _ => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let export_dir = guard.config.effective_export_dir(&guard.data_dir);
+            let lines = [
+                format!("Track: {}", guard.tracker.current_track_display()),
+                format!(
+                    "UDP Port: {} (bound: {:?})",
+                    guard.config.udp_port, guard.udp_bound_port
+                ),
+                format!("Sampling: {}", guard.config.sampling_mode.as_str()),
+                format!(
+                    "Packets: {}, Completed Laps: {}",
+                    guard.tracker.packets_received,
+                    guard.tracker.completed_laps.len()
+                ),
+                format!(
+                    "MCP HTTP: {} (http://127.0.0.1:{}/mcp)",
+                    if guard.config.mcp_http_enabled {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    guard.config.mcp_http_port
+                ),
+                format!("Export Dir: {}", export_dir.display()),
+            ];
+            Ok(json!(lines.join("\n")))
+        }
+    }
+}
+
+/// Build the compact profile-card summary shown by Swofty Launcher.
+pub fn build_profile_summary(state: &Arc<Mutex<AppState>>) -> Value {
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut items = vec![
+        format!("UDP :{}", guard.config.udp_port),
+        guard.config.sampling_mode.as_str().to_string(),
+    ];
+    if guard.config.mcp_http_enabled {
+        items.push(format!("MCP :{}", guard.config.mcp_http_port));
+    }
+    json!({
+        "label": "AI ENGINEER",
+        "items": items
+    })
+}

@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "tasteroid.ai-engineer-telemetry",
+  "name": "F1 25 AI Engineer Telemetry",
+  "version": "0.1.0",
+  "author": "TAsteroid",
+  "description": "Exports downsampled F1 25 / F1 26 UDP telemetry (summary.json + hotlap.csv) and provides a built-in AI Race Engineer MCP server.",
+  "license": "MIT",
+  "category": "utility",
+  "compat": {
+    "game": "f1_25",
+    "launcher": ">=1.5.3"
+  },
+  "launcher": {
+    "program": {
+      "windows": "bin/f1-ai-engineer-helper.exe",
+      "linux": "bin/f1-ai-engineer-helper"
+    },
+    "sections": [
+      {
+        "id": "telemetry",
+        "title": "AI Engineer",
+        "icon": "gauge"
+      }
+    ],
+    "commands": [
+      {
+        "name": "ai-telemetry",
+        "about": "Inspect telemetry capture status, trigger export, or check AI setup commands"
+      }
+    ],
+    "startup": true
+  }
+}
