@@ -4,12 +4,14 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
-use crate::config::{HotlapSelectionMode, SamplingMode};
+use crate::config::{EngineerMode, HotlapSelectionMode, SamplingMode, SttProvider, TtsProvider};
 use crate::exporter::{export_telemetry, write_mcp_config_example};
 use crate::protocol::types::{
     actual_tyre_compound_name, ers_deploy_mode_name, forecast_accuracy_name, format_lap_time_ms,
     safety_car_status_name, session_type_name, visual_tyre_compound_name, weather_name,
 };
+use crate::radio_hub::RadioRequestStatus;
+use crate::radio_service::submit_radio_question;
 use crate::state::AppState;
 
 /// UI state owned by the Swofty RPC loop (active tab & last rendered version).
@@ -129,6 +131,7 @@ impl UiController {
             }
         });
 
+        let pending_radio = guard.radio_hub.pending_count();
         let mut tab_items = vec![
             json!({ "id": "live", "label": "Live", "icon": "gauge" }),
             json!({
@@ -136,6 +139,12 @@ impl UiController {
                 "label": "Laps & Hotlap",
                 "icon": "timer",
                 "badge": guard.tracker.completed_laps.len().to_string()
+            }),
+            json!({
+                "id": "radio",
+                "label": "Radio & AI",
+                "icon": "activity",
+                "badge": pending_radio.to_string()
             }),
             json!({
                 "id": "commands",
@@ -148,8 +157,11 @@ impl UiController {
         if guard.tracker.completed_laps.is_empty() {
             tab_items[1].as_object_mut().unwrap().remove("badge");
         }
-        if pending_cmds == 0 {
+        if pending_radio == 0 {
             tab_items[2].as_object_mut().unwrap().remove("badge");
+        }
+        if pending_cmds == 0 {
+            tab_items[3].as_object_mut().unwrap().remove("badge");
         }
 
         let tabs = json!({
@@ -181,6 +193,7 @@ impl UiController {
 
         match self.active_tab.as_str() {
             "laps" => blocks.extend(build_laps_tab(&guard)),
+            "radio" => blocks.extend(build_radio_tab(&guard)),
             "commands" => blocks.extend(build_commands_tab(&guard, engine_connected)),
             "settings" => blocks.extend(build_settings_tab(&guard)),
             _ => blocks.extend(build_live_tab(&guard)),
@@ -239,10 +252,29 @@ impl UiController {
         }
 
         if let Some(submit) = event.get("submit") {
-            if submit["form"].as_str() == Some("settings_form") {
-                return apply_settings_submit(state, &submit["values"]);
+            match submit["form"].as_str() {
+                Some("settings_form") => return apply_settings_submit(state, &submit["values"]),
+                Some("ai_voice_settings_form") => {
+                    return apply_ai_voice_settings_submit(state, &submit["values"]);
+                }
+                Some("radio_ask_form") => {
+                    let prompt = submit["values"]["prompt"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if prompt.is_empty() {
+                        return Ok(
+                            json!({ "notice": "Please enter a question for the AI Race Engineer." }),
+                        );
+                    }
+                    let rec = submit_radio_question(state, "ui", prompt);
+                    return Ok(json!({
+                        "notice": format!("Sent radio request {} (status: {:?}).", rec.id, rec.status)
+                    }));
+                }
+                _ => return Ok(json!("none")),
             }
-            return Ok(json!("none"));
         }
 
         if let Some(click_id) = event["click"]["id"].as_str() {
@@ -887,7 +919,379 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         }
     });
 
-    vec![folder_card, form]
+    let ai_voice_card = json!({
+        "card": {
+            "title": "AI Race Engineer (DeepSeek API / MCP) & Voice Radio",
+            "blocks": [{
+                "form": {
+                    "id": "ai_voice_settings_form",
+                    "columns": 2,
+                    "apply": "Save AI & Voice Settings",
+                    "fields": [
+                        {
+                            "select": {
+                                "id": "engineer_mode",
+                                "label": "AI Engineer Mode (Plan A + B)",
+                                "value": cfg.engineer_mode.as_str(),
+                                "options": [
+                                    { "value": "both", "label": EngineerMode::Both.label() },
+                                    { "value": "deepseek_api", "label": EngineerMode::DeepseekApi.label() },
+                                    { "value": "mcp_only", "label": EngineerMode::McpOnly.label() }
+                                ],
+                                "help": "Choose Both to feed Antigravity MCP inbox AND auto-reply via DeepSeek API."
+                            }
+                        },
+                        {
+                            "select": {
+                                "id": "engineer_language",
+                                "label": "Radio Reply Language",
+                                "value": cfg.engineer_language,
+                                "options": [
+                                    { "value": "zh", "label": "中文 (Chinese)" },
+                                    { "value": "en", "label": "English" }
+                                ]
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "llm_base_url",
+                                "label": "LLM API Base URL (OpenAI-Compatible)",
+                                "value": cfg.llm_base_url,
+                                "placeholder": "https://api.deepseek.com/v1",
+                                "help": "Default: DeepSeek API. Also works with OpenAI, SiliconFlow, or local Ollama."
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "llm_model",
+                                "label": "LLM Model Name",
+                                "value": cfg.llm_model,
+                                "placeholder": "deepseek-chat",
+                                "help": "e.g. deepseek-chat (fast radio) or deepseek-reasoner."
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "llm_api_key",
+                                "label": "DeepSeek / LLM API Key",
+                                "value": cfg.llm_api_key,
+                                "placeholder": "sk-...",
+                                "help": "Stored locally in your Swofty addon config.json only."
+                            }
+                        },
+                        {
+                            "select": {
+                                "id": "stt_provider",
+                                "label": "Voice-to-Text (STT) Backend",
+                                "value": cfg.stt_provider.as_str(),
+                                "options": [
+                                    { "value": "windows_native", "label": "Windows Built-in Speech (Free, Offline)" },
+                                    { "value": "openai_compatible", "label": "OpenAI-Compatible STT API (SiliconFlow / Groq / Whisper)" },
+                                    { "value": "whisper_cli", "label": "Local whisper-cli.exe" }
+                                ],
+                                "help": "Used when you press F1 25's Talk button to speak to your AI Engineer."
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "stt_base_url",
+                                "label": "Cloud STT Base URL (if API mode)",
+                                "value": cfg.stt_base_url,
+                                "placeholder": "https://api.siliconflow.cn/v1"
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "stt_model",
+                                "label": "Cloud STT Model",
+                                "value": cfg.stt_model,
+                                "placeholder": "FunAudioLLM/SenseVoiceSmall"
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "stt_api_key",
+                                "label": "Cloud STT API Key",
+                                "value": cfg.stt_api_key,
+                                "placeholder": "Optional API key for Groq / SiliconFlow / OpenAI STT"
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "whisper_cli_cmd",
+                                "label": "Local Whisper CLI (exe|model)",
+                                "value": cfg.whisper_cli_cmd,
+                                "placeholder": "C:\\tools\\whisper-cli.exe|C:\\tools\\ggml-small.bin"
+                            }
+                        },
+                        {
+                            "select": {
+                                "id": "tts_provider",
+                                "label": "Radio Voice Playback (TTS)",
+                                "value": cfg.tts_provider.as_str(),
+                                "options": [
+                                    { "value": "windows_sapi", "label": "Windows SAPI Offline Voice (Free, 16-bit WAV)" },
+                                    { "value": "openai_compatible", "label": "OpenAI-Compatible TTS API (/audio/speech)" },
+                                    { "value": "text_only", "label": "Text Only (Subtitles & UI Log)" }
+                                ]
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "tts_base_url",
+                                "label": "Cloud TTS Base URL (if API mode)",
+                                "value": cfg.tts_base_url,
+                                "placeholder": "Optional /v1 base URL"
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "tts_api_key",
+                                "label": "Cloud TTS API Key",
+                                "value": cfg.tts_api_key,
+                                "placeholder": "Optional API key"
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "tts_voice",
+                                "label": "Cloud TTS Voice",
+                                "value": cfg.tts_voice,
+                                "placeholder": "alloy"
+                            }
+                        }
+                    ]
+                }
+            }]
+        }
+    });
+
+    vec![folder_card, form, ai_voice_card]
+}
+
+fn build_radio_tab(guard: &AppState) -> Vec<Value> {
+    let dll_connected = guard.radio_hub.is_dll_connected();
+    let cfg = &guard.config;
+    let sse_url = format!("http://127.0.0.1:{}/api/v1/events", cfg.mcp_http_port);
+
+    let dll_pill = if dll_connected {
+        json!({ "text": "In-Game Radio DLL Connected", "tone": "good", "dot": true })
+    } else {
+        json!({ "text": "In-Game Radio DLL Offline (Start F1 25 via Swofty)", "tone": "muted", "dot": true })
+    };
+    let llm_pill = if !cfg.engineer_mode.uses_llm() {
+        json!({ "text": "Mode: MCP Only (Antigravity)", "tone": "accent" })
+    } else if cfg.llm_api_key.is_empty() {
+        json!({ "text": "DeepSeek API Key Not Set (MCP Fallback)", "tone": "warn" })
+    } else {
+        json!({ "text": format!("DeepSeek Ready ({})", cfg.llm_model), "tone": "good" })
+    };
+
+    let mut status_facts = vec![
+        json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
+        json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), cfg.tts_provider.as_str()) }),
+        json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
+        json!({ "label": "MCP Radio Tools", "value": "get_radio_requests · reply_to_radio" }),
+    ];
+    if let Some(hb) = &guard.radio_hub.dll_heartbeat {
+        status_facts.push(json!({
+            "label": "Game Capabilities",
+            "value": format!(
+                "Voice Takeover: {} · Team Radio: {} · MFD Page: {}",
+                if hb.voice_armed { "ON" } else { "OFF" },
+                if hb.radio_available { "ON" } else { "OFF" },
+                if hb.mfd_available { "ON" } else { "OFF" }
+            )
+        }));
+    }
+    if let Some(heard) = &guard.radio_hub.last_heard_text
+        && !heard.is_empty()
+    {
+        status_facts.push(json!({ "label": "Last Heard Mic Speech", "value": heard }));
+    }
+
+    let status_card = json!({
+        "card": {
+            "title": "In-Game Voice Radio & Dual-Mode AI Engineer",
+            "pills": [dll_pill, llm_pill],
+            "blocks": [
+                { "facts": status_facts },
+                {
+                    "form": {
+                        "id": "radio_ask_form",
+                        "columns": 1,
+                        "apply": "Send Radio Call to AI Engineer",
+                        "fields": [{
+                            "text": {
+                                "id": "prompt",
+                                "label": "Test / Manual Radio Call",
+                                "value": "",
+                                "placeholder": "例如：高速弯轻微推头且前胎过热，帮我看最新遥测给调校方案和进站窗口"
+                            }
+                        }]
+                    }
+                }
+            ]
+        }
+    });
+
+    if guard.radio_hub.requests.is_empty() {
+        return vec![
+            status_card,
+            json!({
+                "card": {
+                    "title": "No radio calls yet",
+                    "blocks": [{
+                        "text": {
+                            "text": "Press F1 25's Radio Talk button to speak directly to your AI Engineer, press an item on the in-game MFD 'AI ENGINEER' page, or send a test call above.",
+                            "tone": "muted"
+                        }
+                    }]
+                }
+            }),
+        ];
+    }
+
+    let columns = vec![
+        json!({ "key": "id", "title": "ID", "width": 115 }),
+        json!({ "key": "source", "title": "Source", "width": 75 }),
+        json!({ "key": "prompt", "title": "Driver Call" }),
+        json!({ "key": "reply", "title": "Engineer Radio Reply" }),
+        json!({ "key": "status", "title": "Status", "width": 120 }),
+    ];
+
+    let rows: Vec<Value> = guard
+        .radio_hub
+        .requests
+        .iter()
+        .rev()
+        .map(|req| {
+            let (st_text, st_tone) = match req.status {
+                RadioRequestStatus::PendingMcp => ("Pending MCP", "accent"),
+                RadioRequestStatus::ProcessingLlm => ("Thinking…", "warn"),
+                RadioRequestStatus::Replied => ("Replied", "good"),
+                RadioRequestStatus::Error => ("Error", "bad"),
+            };
+            let reply_preview = req
+                .radio_reply
+                .as_deref()
+                .or(req.error.as_deref())
+                .unwrap_or("Waiting for Antigravity MCP / DeepSeek…");
+
+            let mut detail_blocks = vec![json!({
+                "facts": [
+                    { "label": "Track / Lap", "value": format!("{} · Lap {}", req.track, req.lap_number) },
+                    { "label": "Source", "value": req.source },
+                    { "label": "Responder", "value": req.responder.as_deref().unwrap_or("-") },
+                    { "label": "Linked Setup Command", "value": req.linked_command_id.as_deref().unwrap_or("None") }
+                ]
+            })];
+            detail_blocks.push(json!({ "label": "DRIVER MESSAGE" }));
+            detail_blocks.push(json!({ "text": { "text": req.prompt_text } }));
+            if let Some(reply) = &req.radio_reply {
+                detail_blocks.push(json!({ "label": "RADIO REPLY" }));
+                detail_blocks.push(json!({ "text": { "text": reply, "tone": "good" } }));
+            }
+            if let Some(notes) = &req.detailed_notes {
+                detail_blocks.push(json!({ "label": "DETAILED ANALYSIS" }));
+                detail_blocks.push(json!({ "text": { "text": notes } }));
+            }
+            if let Some(err) = &req.error {
+                detail_blocks.push(json!({ "text": { "text": err, "tone": "bad" } }));
+            }
+
+            json!({
+                "id": req.id,
+                "title": format!("{} ({})", req.id, req.source),
+                "subtitle": format!("{} · Lap {}", req.track, req.lap_number),
+                "cells": [
+                    { "text": req.id },
+                    { "text": req.source, "tone": "muted" },
+                    { "text": req.prompt_text },
+                    { "text": reply_preview },
+                    { "text": st_text, "tone": st_tone, "pill": true }
+                ],
+                "detail": detail_blocks
+            })
+        })
+        .collect();
+
+    vec![
+        status_card,
+        json!({
+            "table": {
+                "id": "radio_table",
+                "columns": columns,
+                "rows": rows,
+                "compact": true
+            }
+        }),
+    ]
+}
+
+fn apply_ai_voice_settings_submit(
+    state: &Arc<Mutex<AppState>>,
+    values: &Value,
+) -> Result<Value, String> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = &mut guard.config;
+
+    if let Some(s) = values["engineer_mode"].as_str()
+        && let Some(mode) = EngineerMode::from_str_opt(s)
+    {
+        cfg.engineer_mode = mode;
+    }
+    if let Some(s) = values["engineer_language"].as_str() {
+        cfg.engineer_language = s.to_string();
+    }
+    if let Some(s) = values["llm_base_url"].as_str() {
+        cfg.llm_base_url = s.to_string();
+    }
+    if let Some(s) = values["llm_model"].as_str() {
+        cfg.llm_model = s.to_string();
+    }
+    if let Some(s) = values["llm_api_key"].as_str() {
+        cfg.llm_api_key = s.to_string();
+    }
+    if let Some(s) = values["stt_provider"].as_str()
+        && let Some(p) = SttProvider::from_str_opt(s)
+    {
+        cfg.stt_provider = p;
+    }
+    if let Some(s) = values["stt_base_url"].as_str() {
+        cfg.stt_base_url = s.to_string();
+    }
+    if let Some(s) = values["stt_model"].as_str() {
+        cfg.stt_model = s.to_string();
+    }
+    if let Some(s) = values["stt_api_key"].as_str() {
+        cfg.stt_api_key = s.to_string();
+    }
+    if let Some(s) = values["whisper_cli_cmd"].as_str() {
+        cfg.whisper_cli_cmd = s.to_string();
+    }
+    if let Some(s) = values["tts_provider"].as_str()
+        && let Some(p) = TtsProvider::from_str_opt(s)
+    {
+        cfg.tts_provider = p;
+    }
+    if let Some(s) = values["tts_base_url"].as_str() {
+        cfg.tts_base_url = s.to_string();
+    }
+    if let Some(s) = values["tts_api_key"].as_str() {
+        cfg.tts_api_key = s.to_string();
+    }
+    if let Some(s) = values["tts_voice"].as_str() {
+        cfg.tts_voice = s.to_string();
+    }
+
+    cfg.sanitize();
+    let cfg_clone = cfg.clone();
+    let data_dir = guard.data_dir.clone();
+    cfg_clone.save(&data_dir)?;
+    guard.bump_ui_version();
+
+    Ok(json!({ "notice": "AI Race Engineer & Voice settings saved." }))
 }
 
 fn apply_settings_submit(state: &Arc<Mutex<AppState>>, values: &Value) -> Result<Value, String> {

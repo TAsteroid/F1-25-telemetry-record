@@ -109,6 +109,7 @@ pub struct TelemetryTracker {
 
     pub packets_received: u64,
     pub last_packet_utc: Option<DateTime<Utc>>,
+    pub player_car_index: u8,
 
     active_lap: ActiveLapAccumulator,
     trace_buf: LapTraceBuffer,
@@ -144,6 +145,7 @@ impl TelemetryTracker {
             latest_damage: None,
             packets_received: 0,
             last_packet_utc: None,
+            player_car_index: 0,
             active_lap: ActiveLapAccumulator::default(),
             trace_buf: LapTraceBuffer::default(),
             last_pit_status: None,
@@ -216,6 +218,9 @@ impl TelemetryTracker {
         }
         if hdr.packet_format == 2025 || hdr.packet_format == 2026 {
             self.udp_format = hdr.packet_format;
+        }
+        if hdr.player_car_index < 24 {
+            self.player_car_index = hdr.player_car_index;
         }
 
         let mut trigger = TrackerTrigger::default();

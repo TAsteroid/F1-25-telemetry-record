@@ -1050,7 +1050,98 @@ fn end_to_end_swofty_rpc_live_udp_custom_dir_and_mcp_http_plus_stdio() {
     );
     assert_eq!(code, 200);
     let tools_json: Value = serde_json::from_str(&tools_body).unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 8);
+
+    // 5b. Test In-Game Radio DLL heartbeat + spoken radio ask -> MCP get_radio_requests -> MCP reply_to_radio -> DLL outbound poll
+    let (code, _) = http_request(
+        mcp_port,
+        "POST",
+        "/api/v1/radio/heartbeat",
+        Some(
+            &json!({
+                "dll_version": "0.2.0",
+                "voice_armed": true,
+                "radio_available": true,
+                "mfd_available": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+
+    let (code, ask_body) = http_request(
+        mcp_port,
+        "POST",
+        "/api/v1/radio/ask",
+        Some(
+            &json!({
+                "source": "voice",
+                "text": "银石高速弯轻微推头，帮我看最新遥测给前翼建议"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+    let ask_val: Value = serde_json::from_str(&ask_body).unwrap();
+    let req_id = ask_val["id"].as_str().unwrap().to_string();
+
+    let (code, reqs_call) = http_request(
+        mcp_port,
+        "POST",
+        "/mcp",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": { "name": "get_radio_requests", "arguments": { "only_pending": true } }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+    let reqs_val: Value = serde_json::from_str(&reqs_call).unwrap();
+    assert!(
+        reqs_val["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&req_id)
+    );
+
+    let (code, reply_call) = http_request(
+        mcp_port,
+        "POST",
+        "/mcp",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "reply_to_radio",
+                    "arguments": {
+                        "request_id": req_id,
+                        "radio_reply": "收到，高速弯前轮滑移角偏大，进站加2格前翼到28，本圈准备进站。",
+                        "detailed_notes": "Maggotts-Becketts front slip angle peak; +2 front wing.",
+                        "car_setup_patch": { "front_wing": 28 },
+                        "run_game_command": "Box"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+    let reply_val: Value = serde_json::from_str(&reply_call).unwrap();
+    assert_eq!(reply_val["result"]["isError"], false);
+
+    // Native DLL polls outbound queue and receives the reply + Box command
+    let (code, out_body) = http_request(mcp_port, "GET", "/api/v1/radio/outbound", None);
+    assert_eq!(code, 200);
+    let out_val: Value = serde_json::from_str(&out_body).unwrap();
+    assert_eq!(out_val["has_item"], true);
+    assert_eq!(out_val["run_game_command"], "Box");
+    assert!(out_val["text"].as_str().unwrap().contains("加2格前翼"));
 
     let (code, sum_call) = http_request(
         mcp_port,
@@ -1176,4 +1267,20 @@ fn end_to_end_swofty_rpc_live_udp_custom_dir_and_mcp_http_plus_stdio() {
     let _ = std::fs::remove_dir_all(&data_dir);
     let _ = std::fs::remove_dir_all(&cache_dir);
     let _ = std::fs::remove_dir_all(&custom_export);
+}
+
+#[test]
+fn llm_json_parsing_and_chinese_radio_sanitization_work() {
+    let fenced = "```json\n{\"radio_reply\":\"前翼加两格，本圈进站换半雨胎。\",\"detailed_notes\":\"Rain 70% in 10m\",\"car_setup_patch\":{\"front_wing\":30},\"run_game_command\":\"Box\"}\n```";
+    let parsed = f1_ai_engineer::llm_client::parse_llm_reply_json(fenced).unwrap();
+    assert_eq!(parsed.radio_reply, "前翼加两格，本圈进站换半雨胎。");
+    assert_eq!(parsed.car_setup_patch.unwrap().front_wing, Some(30));
+    assert_eq!(parsed.run_game_command.as_deref(), Some("Box"));
+
+    // Verify UTF-8 boundary safe truncation <= 240 bytes with no control chars
+    let long_cn = "银石高速弯前轮过热需要降温并微调前翼与差速器\n".repeat(15);
+    let safe = f1_ai_engineer::radio_hub::sanitize_for_radio(&long_cn);
+    assert!(safe.len() <= 240);
+    assert!(!safe.contains('\n'));
+    assert!(!safe.is_empty());
 }

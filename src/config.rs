@@ -75,6 +75,111 @@ impl HotlapSelectionMode {
     }
 }
 
+/// How in-game radio / MFD requests are handled (Plan A MCP vs Plan B DeepSeek API vs Both).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineerMode {
+    /// Record into MCP inbox + SSE (for Antigravity) AND auto-reply via DeepSeek / OpenAI-compatible API when API key is set.
+    Both,
+    /// Only auto-reply via DeepSeek / OpenAI-compatible API.
+    DeepseekApi,
+    /// Only queue into MCP inbox + SSE for external MCP clients (Antigravity / custom agents).
+    McpOnly,
+}
+
+impl EngineerMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::DeepseekApi => "deepseek_api",
+            Self::McpOnly => "mcp_only",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Both => "Both (MCP Inbox for Antigravity + DeepSeek API Auto-Reply)",
+            Self::DeepseekApi => "DeepSeek / OpenAI-Compatible API Only",
+            Self::McpOnly => "MCP Inbox & SSE Only (Antigravity / Agent)",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "both" => Some(Self::Both),
+            "deepseek_api" => Some(Self::DeepseekApi),
+            "mcp_only" => Some(Self::McpOnly),
+            _ => None,
+        }
+    }
+
+    pub fn uses_llm(&self) -> bool {
+        matches!(self, Self::Both | Self::DeepseekApi)
+    }
+}
+
+/// Speech-to-Text provider used when the player presses F1 25's Talk key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SttProvider {
+    /// Built-in offline Windows System.Speech recognition (zero install, zero API key).
+    WindowsNative,
+    /// OpenAI-compatible `/audio/transcriptions` API (Groq Whisper, SiliconFlow SenseVoice, OpenAI Whisper).
+    OpenaiCompatible,
+    /// Local whisper.cpp CLI binary (`whisper-cli.exe`).
+    WhisperCli,
+}
+
+impl SttProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WindowsNative => "windows_native",
+            Self::OpenaiCompatible => "openai_compatible",
+            Self::WhisperCli => "whisper_cli",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "windows_native" => Some(Self::WindowsNative),
+            "openai_compatible" => Some(Self::OpenaiCompatible),
+            "whisper_cli" => Some(Self::WhisperCli),
+            _ => None,
+        }
+    }
+}
+
+/// Text-to-Speech provider used to play AI Engineer replies back over F1 25 team radio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsProvider {
+    /// Built-in offline Windows SAPI SpeechSynthesizer (16-bit PCM WAV, Chinese & English, zero setup).
+    WindowsSapi,
+    /// OpenAI-compatible `/audio/speech` endpoint returning WAV audio.
+    OpenaiCompatible,
+    /// Text-only radio subtitle / Swofty UI log (no WAV audio).
+    TextOnly,
+}
+
+impl TtsProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::WindowsSapi => "windows_sapi",
+            Self::OpenaiCompatible => "openai_compatible",
+            Self::TextOnly => "text_only",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "windows_sapi" => Some(Self::WindowsSapi),
+            "openai_compatible" => Some(Self::OpenaiCompatible),
+            "text_only" => Some(Self::TextOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Persistent addon configuration stored in `$DATA/addon-data/<id>/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -100,6 +205,39 @@ pub struct AddonConfig {
     pub mcp_http_port: u16,
     /// Automatically watch `<export_dir>/commands/pending_setup.json` for AI file commands.
     pub watch_command_file: bool,
+
+    // --- v0.2.0 AI Race Engineer & Radio Voice Settings ---
+    /// Routing mode for radio/MFD requests (`both` | `deepseek_api` | `mcp_only`).
+    pub engineer_mode: EngineerMode,
+    /// Preferred reply language (`zh` or `en`).
+    pub engineer_language: String,
+    /// OpenAI-compatible chat completions base URL (default DeepSeek: `https://api.deepseek.com/v1`).
+    pub llm_base_url: String,
+    /// API key for DeepSeek / OpenAI-compatible LLM (stored locally in config.json only).
+    pub llm_api_key: String,
+    /// Model name (e.g. `deepseek-chat`, `deepseek-reasoner`).
+    pub llm_model: String,
+
+    /// Speech-to-Text backend for in-game Radio Talk key.
+    pub stt_provider: SttProvider,
+    /// OpenAI-compatible STT base URL (e.g. `https://api.siliconflow.cn/v1` or `https://api.groq.com/openai/v1`).
+    pub stt_base_url: String,
+    /// Optional API key for cloud STT.
+    pub stt_api_key: String,
+    /// Cloud STT model (e.g. `FunAudioLLM/SenseVoiceSmall` or `whisper-large-v3-turbo`).
+    pub stt_model: String,
+    /// Optional local `whisper-cli.exe` path & model path separated by `|` (`whisper-cli.exe|ggml-small.bin`).
+    pub whisper_cli_cmd: String,
+
+    /// Text-to-Speech backend for playing AI replies back over F1 25 team radio.
+    pub tts_provider: TtsProvider,
+    /// Optional OpenAI-compatible TTS base URL.
+    pub tts_base_url: String,
+    /// Optional API key for cloud TTS.
+    pub tts_api_key: String,
+    /// Optional TTS model & voice (`tts-1`, `alloy`, etc.).
+    pub tts_model: String,
+    pub tts_voice: String,
 }
 
 impl Default for AddonConfig {
@@ -115,6 +253,24 @@ impl Default for AddonConfig {
             mcp_http_enabled: true,
             mcp_http_port: 20779,
             watch_command_file: true,
+
+            engineer_mode: EngineerMode::Both,
+            engineer_language: "zh".to_string(),
+            llm_base_url: "https://api.deepseek.com/v1".to_string(),
+            llm_api_key: String::new(),
+            llm_model: "deepseek-chat".to_string(),
+
+            stt_provider: SttProvider::WindowsNative,
+            stt_base_url: "https://api.siliconflow.cn/v1".to_string(),
+            stt_api_key: String::new(),
+            stt_model: "FunAudioLLM/SenseVoiceSmall".to_string(),
+            whisper_cli_cmd: String::new(),
+
+            tts_provider: TtsProvider::WindowsSapi,
+            tts_base_url: String::new(),
+            tts_api_key: String::new(),
+            tts_model: "tts-1".to_string(),
+            tts_voice: "alloy".to_string(),
         }
     }
 }
@@ -144,7 +300,17 @@ impl AddonConfig {
         let tmp = data_dir.join("config.json.tmp");
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         std::fs::write(&tmp, body).map_err(|e| format!("failed to write config: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("failed to commit config: {e}"))?;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                std::fs::write(
+                    &path,
+                    serde_json::to_string_pretty(self).unwrap_or_default(),
+                )
+                .map_err(|e| format!("failed to commit config: {e}"))?;
+            }
+        }
         Ok(())
     }
 
@@ -158,6 +324,26 @@ impl AddonConfig {
         self.recent_laps_window = self.recent_laps_window.clamp(1, 20);
         self.custom_export_dir = self.custom_export_dir.trim().to_string();
         self.udp_forward_addr = self.udp_forward_addr.trim().to_string();
+        self.llm_base_url = self.llm_base_url.trim().trim_end_matches('/').to_string();
+        if self.llm_base_url.is_empty() {
+            self.llm_base_url = "https://api.deepseek.com/v1".to_string();
+        }
+        self.llm_api_key = self.llm_api_key.trim().to_string();
+        self.llm_model = self.llm_model.trim().to_string();
+        if self.llm_model.is_empty() {
+            self.llm_model = "deepseek-chat".to_string();
+        }
+        if self.engineer_language != "en" {
+            self.engineer_language = "zh".to_string();
+        }
+        self.stt_base_url = self.stt_base_url.trim().trim_end_matches('/').to_string();
+        self.stt_api_key = self.stt_api_key.trim().to_string();
+        self.stt_model = self.stt_model.trim().to_string();
+        self.whisper_cli_cmd = self.whisper_cli_cmd.trim().to_string();
+        self.tts_base_url = self.tts_base_url.trim().trim_end_matches('/').to_string();
+        self.tts_api_key = self.tts_api_key.trim().to_string();
+        self.tts_model = self.tts_model.trim().to_string();
+        self.tts_voice = self.tts_voice.trim().to_string();
     }
 
     /// Resolve the active export root directory (custom path if set, else `<data_dir>/exports`).

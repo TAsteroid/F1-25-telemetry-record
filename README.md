@@ -18,9 +18,16 @@
 - **可配置降采样 & 自定义存储目录**：
   - 默认 **5Hz**（约 400–450 行/圈），可在 Settings 中切换 `5hz` / `10hz` / `distance_12m` / `distance_15m`。
   - 支持在 Settings 中通过 **Windows 原生文件夹选择弹窗** 自定义存储路径。
-- **文件 + MCP 双通道接入 AI**：
-  - **本地文件**：固定刷新 `<导出目录>/latest/summary.json` 与 `latest/hotlap.csv`（同时归档至 `sessions/`），并监听 `commands/pending_setup.json`。
-  - **内置 MCP Server**：提供 `http://127.0.0.1:20779/mcp`（Streamable HTTP）与 `f1-ai-engineer-helper.exe --mcp`（Stdio）两种传输方式，支持 6 个 AI 工程工具与 3 个资源，详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
+- **游戏内电台直接说话 + MFD 一键呼叫（v0.2.0 新增）**：
+  - 随模组附带原生 C++ 引擎插件 `native/ai_engineer_radio.dll`（仅限**单人离线模式**，联机请切回原版 Profile）：
+  - **接管原版电台通话键（`swofty::voice`）**：按方向盘/手柄的 F1 25 原生 Talk 键即可直接开口说中/英文提问（原版指令如 `Box this lap` 依然照常生效）；
+  - **比赛 MFD 快捷页（`AI ENGINEER`）**：无麦克风时可直接在 MFD 按右键触发 `AI SETUP DIAG` / `AI PIT & WEATHER` / `AI PACE & ERS`；
+  - **工程师语音播回游戏电台（`swofty::radio`）**：AI 回复自动经 Windows SAPI（离线免 Key）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台，并可代发 `Box` 等原生进站指令。
+- **方案 A（Antigravity MCP）+ 方案 B（DeepSeek API）双引擎共存**：
+  - 在 Swofty 侧边栏 **Settings → AI Race Engineer & Voice Radio** 中可随时切换模式：`Both`（默认）/ `DeepSeek API` / `MCP Only`；
+  - **DeepSeek / OpenAI 兼容 API**：填入 DeepSeek API Key（支持 `deepseek-chat` / `deepseek-reasoner`），车内喊话后自动带遥测+天气预报分析并语音回播，同时把调校建议推入 **AI Commands** Diff 队列；
+  - **Antigravity / MCP**：提供 8 个 MCP Tools（新增 `get_radio_requests` 读取车手口述呼叫、`reply_to_radio` 语音回复进游戏电台）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流，详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
+  - **多后端 STT**：默认 Windows 原生离线语音识别（免配置），也可切换为 OpenAI 兼容 STT API（如 SiliconFlow `FunAudioLLM/SenseVoiceSmall`、Groq Whisper）或本地 `whisper-cli.exe` 提升中文 F1 术语识别精度。
 
 ---
 
@@ -28,26 +35,23 @@
 
 ### 1. 在 Swofty Launcher 安装 Addon
 1. 打开 **Swofty Launcher** → 进入 **Addons** 页面。
-2. 安装打包好的 `tasteroid.ai-engineer-telemetry.swoftyaddon`（或直接安装包含 `swofty.json` 与 `bin/` 的目录），并在当前 Profile 中开启它。
+2. 安装打包好的 `tasteroid.ai-engineer-telemetry.swoftyaddon` 并在当前**单人离线 Profile** 中开启它。
 3. 在左侧边栏打开 **AI Engineer** 页面，确认状态胶囊显示 `LISTENING :20777` 与 `MCP :20779`。
 
-### 2. 在 F1 25 开启原生 UDP 遥测
-进入 F1 25：`Settings` → `Telemetry Settings`：
-- **UDP Telemetry**: `On`
-- **UDP Broadcast Mode**: `Off`
-- **UDP IP Address**: `127.0.0.1`
-- **UDP Port**: `20777`（如与 SimHub 冲突，可在 Swofty 的 Settings 中改端口或填写 `UDP Forward Target` 转发给 SimHub）
-- **UDP Send Rate**: `60Hz`（或 `20Hz`）
-- **UDP Format**: `2025`（或 2026 Season Pack 的 `2026`）
+### 2. 在 F1 25 开启原生 UDP 遥测与语音识别
+进入 F1 25：
+- `Settings` → `Telemetry Settings`：开启 `UDP Telemetry = On`、`UDP Broadcast Mode = Off`、`UDP IP Address = 127.0.0.1`、`UDP Port = 20777`、`UDP Send Rate = 60Hz`、`UDP Format = 2025`（或 `2026`）。
+- 如需按方向盘电台键直接说话，确保游戏内语音识别（Speech Recognition）处于开启状态；在游戏主菜单 `ADDON SETTINGS` 中也可随时开关语音接管或电台播报。
 
-### 3. 自定义导出目录与采样率
+### 3. 自定义导出目录、采样率、DeepSeek API 与语音后端
 在 Swofty 侧边栏 **AI Engineer → Settings**：
 - 点击 **Choose Folder…** 弹出 Windows 目录选择框即可更改存储根目录；
-- **Hotlap Sampling Rate** 默认 `5 Hz`，可随时切换为 `10 Hz`、`Every 12 m` 或 `Every 15 m`。
+- **Hotlap Sampling Rate** 默认 `5 Hz`，可随时切换为 `10 Hz`、`Every 12 m` 或 `Every 15 m`；
+- 在 **AI Race Engineer & Voice Radio** 卡片中配置模式（`Both` / `DeepSeek API` / `MCP Only`）、DeepSeek API Key 以及 STT/TTS 后端。
 
-### 4. 连接你的 AI 车辆工程师
-- **方式一（直接传文件）**：在侧边栏点击 **Open Folder**，把 `latest/summary.json` 和 `latest/hotlap.csv` 发给 AI。
-- **方式二（MCP 直连）**：打开导出目录自动生成的 `mcp_config.example.json`，将 `streamable_http_example` 或 `stdio_example` 复制进你的 MCP 客户端（Claude Desktop / Cursor / Antigravity 等）即可让 AI 自主读取遥测并调用 `propose_setup_change` 推送调校 Diff 至 **AI Commands** 标签页。
+### 4. 在车内测试或连接 Antigravity
+- **Swofty 面板快捷测试**：进入 **Radio & AI** 标签页，直接在文本框发一句测试呼叫，无需进游戏即可验证 DeepSeek 回复或 Antigravity MCP 拉取。
+- **Antigravity MCP 直连**：打开导出目录自动生成的 `mcp_config.example.json`，将 `streamable_http_example`（`http://127.0.0.1:20779/mcp`）或 `stdio_example` 复制进 MCP 配置即可。
 
 ---
 

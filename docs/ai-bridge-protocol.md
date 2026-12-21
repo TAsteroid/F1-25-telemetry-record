@@ -58,23 +58,31 @@
    提交调校与/或进站策略变更，立即执行范围安全校验、计算与当前车上调校的逐项 Diff、在 Swofty 的 **AI Commands** 标签页高亮展示，并写入 `commands/command_queue.json`。
 6. **`get_command_status`** (`{}`)
    查询指令队列状态、逐项 Diff 与 Phase 2 引擎内存桥接状态。
+7. **`get_radio_requests`** (`{ only_pending?: boolean }`)
+   拉取车手在 F1 25 游戏内按电台说话（`swofty::voice`）或按 MFD 快捷项发出的待处理问题。
+8. **`reply_to_radio`** (`{ request_id?, radio_reply, detailed_notes?, car_setup_patch?, pit_strategy_patch?, run_game_command? }`)
+   直接向 F1 25 车内电台回复简洁口播建议（自动经 Windows SAPI / 云端 TTS 合成 16-bit PCM WAV 播放），同时可选把调校建议推入 **AI Commands** 队列或触发原生电台命令（如 `"Box"`）。
 
 ### Resources
 - `f1://telemetry/summary` (`application/json`)
 - `f1://telemetry/hotlap` (`text/csv`)
 - `f1://commands/status` (`application/json`)
+- `f1://radio/requests` (`application/json`)
 
 ---
 
-## 3. REST API 端点（`127.0.0.1:20779`）
+## 3. REST & SSE API 端点（`127.0.0.1:20779`）
 
-便于脚本或自定义 Agent 直接访问：
+便于脚本、Antigravity 辅助进程或自定义 Agent 直接访问：
 - `GET /api/v1/health`
+- `GET /api/v1/events` —— **SSE 实时事件流**（推送 `radio_request`、`radio_reply`、`lap_completed`）
 - `GET /api/v1/summary`
 - `GET /api/v1/hotlap`（支持 `?lap=N`）
 - `GET /api/v1/laps`
 - `GET /api/v1/commands/status`
 - `POST /api/v1/commands`
+- `GET /api/v1/radio/requests` / `POST /api/v1/radio/ask` / `POST /api/v1/radio/reply`
+- `POST /api/v1/radio/heartbeat` / `POST /api/v1/radio/listen` / `GET /api/v1/radio/outbound` / `GET /api/v1/radio/clip/<id>`（供 `native/ai_engineer_radio.dll` 调用）
 
 ---
 

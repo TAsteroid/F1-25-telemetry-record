@@ -116,6 +116,18 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                             }
                         }
                     }
+                    if let Some(lap_num) = trigger.completed_lap {
+                        let track = guard.tracker.current_track_display();
+                        let total_laps = guard.tracker.completed_laps.len();
+                        guard.radio_hub.broadcast_sse(
+                            "lap_completed",
+                            &serde_json::json!({
+                                "lap_number": lap_num,
+                                "track": track,
+                                "total_completed_laps": total_laps
+                            }),
+                        );
+                    }
                     guard.bump_ui_version();
                 }
             }

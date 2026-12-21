@@ -2,14 +2,49 @@
   "schema_version": 1,
   "id": "tasteroid.ai-engineer-telemetry",
   "name": "F1 25 AI Engineer Telemetry",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "author": "TAsteroid",
-  "description": "Exports downsampled F1 25 / F1 26 UDP telemetry (summary.json + hotlap.csv) and provides a built-in AI Race Engineer MCP server.",
+  "description": "Exports downsampled F1 25 / F1 26 UDP telemetry, built-in MCP server (Antigravity), DeepSeek API race engineer, and in-game voice radio / MFD integration.",
   "license": "MIT",
+  "kind": ["native", "ui"],
   "category": "utility",
   "compat": {
     "game": "f1_25",
-    "launcher": ">=1.5.3"
+    "launcher": ">=1.10.86"
+  },
+  "requires": [
+    { "id": "swofty.core", "version": ">=0.2.13" }
+  ],
+  "options": [
+    {
+      "id": "enable_voice_takeover",
+      "type": "toggle",
+      "label": "In-Game Radio Voice Takeover",
+      "description": "Press F1 25's Talk key to speak freely to your AI Engineer (stock game voice commands keep working).",
+      "default": true,
+      "binds": "native"
+    },
+    {
+      "id": "enable_radio_playback",
+      "type": "toggle",
+      "label": "Play AI Replies on Team Radio",
+      "description": "Play AI Engineer replies back over F1 25's in-game team radio channel.",
+      "default": true,
+      "binds": "native"
+    }
+  ],
+  "hud": {
+    "mfd_rows": [
+      { "id": "ask_setup", "page": "addon", "label": "AI SETUP DIAG", "values": ["ASK"], "icon": "downforce" },
+      { "id": "ask_pit", "page": "addon", "label": "AI PIT & WEATHER", "values": ["ASK"], "icon": "tyres" },
+      { "id": "ask_pace", "page": "addon", "label": "AI PACE & ERS", "values": ["ASK"], "icon": "fuel" }
+    ],
+    "mfd_page": { "title": "AI ENGINEER" }
+  },
+  "operations": {
+    "native": [
+      { "dll": "native/ai_engineer_radio.dll" }
+    ]
   },
   "launcher": {
     "program": {
@@ -26,7 +61,7 @@
     "commands": [
       {
         "name": "ai-telemetry",
-        "about": "Inspect telemetry capture status, trigger export, or check AI setup commands"
+        "about": "Inspect telemetry capture status, trigger export, or check AI radio & setup commands"
       }
     ],
     "startup": true

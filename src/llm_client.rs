@@ -1,0 +1,160 @@
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::command_bridge::{CarSetupPatch, PitStrategyPatch};
+use crate::config::AddonConfig;
+use crate::tracker::SummaryExport;
+
+/// Structured engineering response parsed from DeepSeek / OpenAI-compatible chat completion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineerLlmReply {
+    /// Concise pit-wall radio message (<= 240 UTF-8 bytes, spoken back to driver over team radio).
+    pub radio_reply: String,
+    /// Optional detailed corner/strategy analysis shown in Swofty Launcher UI.
+    #[serde(default)]
+    pub detailed_notes: String,
+    /// Optional validated car setup adjustments pushed into AI Commands.
+    #[serde(default)]
+    pub car_setup_patch: Option<CarSetupPatch>,
+    /// Optional pit-stop / ERS / compound strategy patch.
+    #[serde(default)]
+    pub pit_strategy_patch: Option<PitStrategyPatch>,
+    /// Optional stock F1 25 voice command to trigger (e.g. `"Box"`).
+    #[serde(default)]
+    pub run_game_command: Option<String>,
+}
+
+/// Query DeepSeek (or any OpenAI-compatible Chat Completions endpoint) with the driver's question,
+/// active telemetry summary, and compact hotlap trace excerpt.
+pub fn query_engineer_llm(
+    config: &AddonConfig,
+    driver_question: &str,
+    summary: &SummaryExport,
+    hotlap_csv: Option<&str>,
+) -> Result<EngineerLlmReply, String> {
+    if config.llm_api_key.is_empty() {
+        return Err("LLM API key is not configured in Settings.".to_string());
+    }
+
+    let endpoint = format!(
+        "{}/chat/completions",
+        config.llm_base_url.trim_end_matches('/')
+    );
+    let summary_json = serde_json::to_string(summary).unwrap_or_else(|_| "{}".to_string());
+    let trace_excerpt = compact_hotlap_for_prompt(hotlap_csv);
+
+    let lang_instruction = if config.engineer_language == "en" {
+        "Respond in concise English F1 race-engineer radio style."
+    } else {
+        "请用简明专业的中文 F1 比赛工程师电台口吻回复（radio_reply 控制在 60 个汉字以内，适合语音播报；detailed_notes 可写详细弯道与策略分析）。"
+    };
+
+    let system_prompt = format!(
+        concat!(
+            "You are an expert F1 25 / F1 26 Formula 1 Race Engineer on the pit wall. ",
+            "Analyze the telemetry summary (track, weather & rain forecast, safety car, active CarSetupData, ",
+            "recent laps with S1/S2/S3, tyre wear delta, max/avg core temps, fuel, ERS) and hotlap trace.\n",
+            "{lang}\n",
+            "Return ONLY a single valid JSON object (no markdown fences) with this schema:\n",
+            "{{\n",
+            "  \"radio_reply\": \"concise spoken team radio reply (<= 220 UTF-8 bytes, no newlines)\",\n",
+            "  \"detailed_notes\": \"concise multi-point technical breakdown\",\n",
+            "  \"car_setup_patch\": null or partial object with any of: front_wing(0-50), rear_wing(0-50), on_throttle_diff_pct(10-100), off_throttle_diff_pct(10-100), front_camber(-4.5..0), rear_camber(-3..0), front_toe(-0.5..0.5), rear_toe(-0.5..0.5), front_suspension(1-41), rear_suspension(1-41), front_anti_roll_bar(1-41), rear_anti_roll_bar(1-41), front_ride_height(1-60), rear_ride_height(1-60), brake_pressure_pct(80-100), brake_bias_pct(50-70), engine_braking_pct(50-100), tyre_pressure_psi({{rl,rr,fl,fr}} 18-32),\n",
+            "  \"pit_strategy_patch\": null or {{next_tyre_pressure_psi, next_front_wing_value, target_tyre_compound, target_ers_deploy_mode, box_this_lap}},\n",
+            "  \"run_game_command\": null or \"Box\"\n",
+            "}}"
+        ),
+        lang = lang_instruction
+    );
+
+    let user_prompt = format!(
+        "Driver radio message: {driver_question}\n\n=== summary.json ===\n{summary_json}\n\n=== hotlap.csv (sampled) ===\n{trace_excerpt}"
+    );
+
+    let mut body = json!({
+        "model": config.llm_model,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "temperature": 0.2
+    });
+    // DeepSeek chat models support JSON object mode; deepseek-reasoner does not allow temperature/json_object in some versions.
+    if !config.llm_model.contains("reasoner") {
+        body["response_format"] = json!({ "type": "json_object" });
+    } else {
+        body.as_object_mut().unwrap().remove("temperature");
+    }
+
+    let resp = ureq::post(&endpoint)
+        .timeout(std::time::Duration::from_secs(45))
+        .set("Authorization", &format!("Bearer {}", config.llm_api_key))
+        .set("Content-Type", "application/json")
+        .send_json(body)
+        .map_err(|e| format!("LLM HTTP request failed: {e}"))?;
+
+    let val: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("LLM response was not JSON: {e}"))?;
+
+    let raw_content = val["choices"][0]["message"]["content"]
+        .as_str()
+        .ok_or_else(|| format!("LLM response missing choices[0].message.content: {val}"))?;
+
+    parse_llm_reply_json(raw_content)
+}
+
+/// Extract and parse the JSON object from LLM text (gracefully stripping markdown code fences if present).
+pub fn parse_llm_reply_json(raw: &str) -> Result<EngineerLlmReply, String> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|s| s.trim().strip_suffix("```").unwrap_or(s).trim())
+        .unwrap_or(trimmed);
+
+    if let Ok(parsed) = serde_json::from_str::<EngineerLlmReply>(stripped) {
+        return Ok(parsed);
+    }
+
+    // Fallback: locate the outermost `{ ... }` block.
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}'))
+        && end > start
+        && let Ok(parsed) = serde_json::from_str::<EngineerLlmReply>(&stripped[start..=end])
+    {
+        return Ok(parsed);
+    }
+
+    // Final graceful fallback: treat raw text as spoken radio reply.
+    Ok(EngineerLlmReply {
+        radio_reply: trimmed.chars().take(120).collect(),
+        detailed_notes: trimmed.to_string(),
+        car_setup_patch: None,
+        pit_strategy_patch: None,
+        run_game_command: None,
+    })
+}
+
+/// Downsample `hotlap.csv` further if > 160 rows so DeepSeek radio replies stay fast (< 3s) and token-lean.
+fn compact_hotlap_for_prompt(hotlap_csv: Option<&str>) -> String {
+    let Some(csv) = hotlap_csv else {
+        return "(no completed hotlap recorded yet)".to_string();
+    };
+    let lines: Vec<&str> = csv.lines().collect();
+    if lines.len() <= 165 {
+        return csv.to_string();
+    }
+    let header = lines[0];
+    let data = &lines[1..];
+    let stride = (data.len() / 150).max(1);
+    let mut out = String::with_capacity(header.len() + 160 * 160);
+    out.push_str(header);
+    out.push('\n');
+    for (idx, line) in data.iter().enumerate() {
+        if idx % stride == 0 || idx + 1 == data.len() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}

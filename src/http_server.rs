@@ -1,17 +1,22 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::command_bridge::{AiCommandRequest, CommandBridge};
+use crate::command_bridge::{AiCommandRequest, CarSetupPatch, CommandBridge, PitStrategyPatch};
 use crate::mcp::handle_mcp_request;
+use crate::radio_service::{submit_external_radio_reply, submit_radio_question};
 use crate::state::AppState;
+use crate::voice_io::{start_mic_recording, stop_mic_and_transcribe};
 
-/// Localhost-only HTTP/1.1 server hosting both Streamable HTTP MCP (`/mcp`) and REST `/api/v1/*`.
+/// Localhost-only HTTP/1.1 server hosting Streamable HTTP MCP (`/mcp`), SSE (`/api/v1/events`),
+/// REST `/api/v1/*`, and the in-game Native Radio DLL bridge (`/api/v1/radio/*`).
 pub struct HttpMcpServer {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -66,6 +71,7 @@ fn run_http_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                 Ok(l) => {
                     let _ = l.set_nonblocking(true);
                     listener = Some(l);
+                    write_port_hint(desired_port);
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.mcp_bound_port = Some(desired_port);
                     guard.mcp_error = None;
@@ -90,9 +96,10 @@ fn run_http_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
         match l.accept() {
             Ok((stream, _addr)) => {
                 let st = Arc::clone(&state);
+                let stop_c = Arc::clone(&stop);
                 let _ = thread::Builder::new()
                     .name("f1-mcp-conn".to_string())
-                    .spawn(move || handle_connection(stream, st));
+                    .spawn(move || handle_connection(stream, st, stop_c));
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(30));
@@ -101,6 +108,15 @@ fn run_http_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                 thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+}
+
+/// Write `radio/api_port.txt` in the addon working directory so the native DLL discovers custom ports.
+fn write_port_hint(port: u16) {
+    if let Ok(cwd) = std::env::current_dir() {
+        let dir = cwd.join("radio");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("api_port.txt"), port.to_string());
     }
 }
 
@@ -113,7 +129,7 @@ struct ParsedHttpRequest {
 
 fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 2048];
@@ -153,7 +169,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
             content_length = v.trim().parse().unwrap_or(0);
         }
     }
-    if content_length > 2 * 1024 * 1024 {
+    if content_length > 4 * 1024 * 1024 {
         return None;
     }
 
@@ -180,13 +196,46 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
+#[derive(Deserialize)]
+struct RadioReplyBody {
+    #[serde(default)]
+    request_id: Option<String>,
+    radio_reply: String,
+    #[serde(default)]
+    detailed_notes: Option<String>,
+    #[serde(default)]
+    car_setup_patch: Option<CarSetupPatch>,
+    #[serde(default)]
+    pit_strategy_patch: Option<PitStrategyPatch>,
+    #[serde(default)]
+    run_game_command: Option<String>,
+}
+
+fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
     let Some(req) = read_http_request(&mut stream) else {
         return;
     };
 
     if req.method == "OPTIONS" {
         send_response(&mut stream, "204 No Content", "text/plain", b"");
+        return;
+    }
+
+    if req.method == "GET"
+        && let Some(clip_id) = req.path.strip_prefix("/api/v1/radio/clip/")
+    {
+        let clip = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.radio_hub.get_clip(clip_id).map(|b| b.to_vec())
+        };
+        match clip {
+            Some(wav) => send_response(&mut stream, "200 OK", "audio/wav", &wav),
+            None => send_json(
+                &mut stream,
+                "404 Not Found",
+                &json!({ "error": "clip not found" }),
+            ),
+        }
         return;
     }
 
@@ -213,14 +262,20 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
                 &json!({ "error": "Use POST /mcp for Streamable HTTP MCP JSON-RPC requests." }),
             );
         }
+        ("GET", "/api/v1/events") => {
+            serve_sse_stream(stream, state, stop);
+        }
         ("GET", "/api/v1/health") => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
             let payload = json!({
                 "status": "ok",
+                "version": env!("CARGO_PKG_VERSION"),
                 "udp_port": guard.udp_bound_port,
                 "udp_error": guard.udp_error,
                 "mcp_port": guard.mcp_bound_port,
+                "engineer_mode": guard.config.engineer_mode.as_str(),
+                "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                 "packets_received": guard.tracker.packets_received,
                 "completed_laps": guard.tracker.completed_laps.len(),
                 "engine_bridge_connected": CommandBridge::is_engine_bridge_connected(&commands_dir),
@@ -309,12 +364,175 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>) {
                 }
             }
         }
+        ("POST", "/api/v1/radio/heartbeat") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.radio_hub.record_heartbeat(
+                body["dll_version"].as_str().unwrap_or("0.2.0").to_string(),
+                body["voice_armed"].as_bool().unwrap_or(false),
+                body["radio_available"].as_bool().unwrap_or(false),
+                body["mfd_available"].as_bool().unwrap_or(false),
+            );
+            guard.bump_ui_version();
+            send_json(&mut stream, "200 OK", &json!({ "ok": true }));
+        }
+        ("POST", "/api/v1/radio/listen") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let listening = body["listening"].as_bool().unwrap_or(false);
+            let (cfg, cache_dir) = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.radio_hub.mic_listening = listening;
+                guard.bump_ui_version();
+                (guard.config.clone(), guard.cache_dir.clone())
+            };
+
+            if listening {
+                let res = start_mic_recording(&cache_dir);
+                match res {
+                    Ok(()) => send_json(&mut stream, "200 OK", &json!({ "listening": true })),
+                    Err(err) => send_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({ "listening": false, "error": err }),
+                    ),
+                }
+            } else {
+                let heard_text = match stop_mic_and_transcribe(&cfg, &cache_dir) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("STT error: {err}");
+                        String::new()
+                    }
+                };
+                {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.last_heard_text = Some(heard_text.clone());
+                    guard.bump_ui_version();
+                }
+                send_json(&mut stream, "200 OK", &json!({ "heard_text": heard_text }));
+            }
+        }
+        ("POST", "/api/v1/radio/ask") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let text = body["text"].as_str().unwrap_or_default().trim().to_string();
+            let source = body["source"].as_str().unwrap_or("api");
+            if text.is_empty() {
+                send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "text is empty" }),
+                );
+                return;
+            }
+            let rec = submit_radio_question(&state, source, text);
+            send_json(
+                &mut stream,
+                "200 OK",
+                &serde_json::to_value(&rec).unwrap_or_default(),
+            );
+        }
+        ("GET", "/api/v1/radio/requests") => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            send_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "radio_dll_connected": guard.radio_hub.is_dll_connected(),
+                    "engineer_mode": guard.config.engineer_mode.as_str(),
+                    "requests": guard.radio_hub.requests
+                }),
+            );
+        }
+        ("POST", "/api/v1/radio/reply") => {
+            let Ok(body) = serde_json::from_slice::<RadioReplyBody>(&req.body) else {
+                send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "invalid JSON" }),
+                );
+                return;
+            };
+            match submit_external_radio_reply(
+                &state,
+                body.request_id.as_deref(),
+                "api",
+                body.radio_reply,
+                body.detailed_notes,
+                body.car_setup_patch,
+                body.pit_strategy_patch,
+                body.run_game_command,
+            ) {
+                Ok((outbound, cmd_id)) => send_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "outbound": outbound, "linked_command_id": cmd_id }),
+                ),
+                Err(err) => send_json(&mut stream, "400 Bad Request", &json!({ "error": err })),
+            }
+        }
+        ("GET", "/api/v1/radio/outbound") => {
+            let item = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.radio_hub.pop_outbound()
+            };
+            match item {
+                Some(o) => send_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "has_item": true,
+                        "id": o.id,
+                        "text": o.text,
+                        "vehicle": o.vehicle,
+                        "has_audio": o.has_audio,
+                        "run_game_command": o.run_game_command
+                    }),
+                ),
+                None => send_json(&mut stream, "200 OK", &json!({ "has_item": false })),
+            }
+        }
         _ => {
             send_json(
                 &mut stream,
                 "404 Not Found",
                 &json!({ "error": "Not found" }),
             );
+        }
+    }
+}
+
+fn serve_sse_stream(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
+    let header = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Access-Control-Allow-Origin: *\r\n",
+        "Connection: keep-alive\r\n\r\n",
+        "event: connected\ndata: {\"status\":\"ok\"}\n\n"
+    );
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let (tx, rx) = mpsc::channel::<String>();
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.radio_hub.add_sse_subscriber(tx);
+    }
+
+    while !stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(frame) => {
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }

@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::command_bridge::{AiCommandRequest, CommandBridge};
+use crate::command_bridge::{AiCommandRequest, CarSetupPatch, CommandBridge, PitStrategyPatch};
 use crate::exporter::export_telemetry;
+use crate::radio_hub::RadioRequestStatus;
+use crate::radio_service::submit_external_radio_reply;
 use crate::state::AppState;
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", "2024-11-05"];
@@ -71,7 +73,7 @@ fn handle_initialize(params: &Value) -> Value {
             "name": SERVER_NAME,
             "version": SERVER_VERSION
         },
-        "instructions": "F1 25 / F1 26 AI Race Engineer telemetry MCP server. Use get_telemetry_summary for track conditions, active CarSetupData, stint/pit events, and recent lap summaries (S1/S2/S3, tyre wear deltas, max/avg core temps, fuel, ERS). Use get_hotlap_csv for the 5-10Hz corner-by-corner trace aligned by lap_distance_m. Use propose_setup_change to validate and submit setup/pit-strategy recommendations to the Swofty Launcher AI Commands panel."
+        "instructions": "F1 25 / F1 26 AI Race Engineer telemetry & team radio MCP server. Use get_telemetry_summary for track conditions, weather forecast with rain %, safety car status, active CarSetupData, stint/pit events, and recent lap summaries. Use get_hotlap_csv for the 5-10Hz corner-by-corner trace. Use get_radio_requests to read spoken driver calls from F1 25's in-game radio/MFD, and reply_to_radio to speak concise engineering answers back into F1 25's team radio (with optional car_setup_patch / pit_strategy_patch / run_game_command)."
     })
 }
 
@@ -172,6 +174,55 @@ pub fn tools_list_payload() -> Value {
                     "properties": {},
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "get_radio_requests",
+                "description": "Fetch spoken driver radio questions and in-game MFD quick requests received from F1 25 (via Swofty native voice/MFD integration). Use this when the driver calls you over team radio.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "only_pending": {
+                            "type": "boolean",
+                            "description": "When true, return only unanswered pending radio requests."
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "reply_to_radio",
+                "description": "Send a concise race-engineer reply directly back to F1 25's in-game team radio (synthesizes TTS WAV audio automatically if enabled) and optionally stage car_setup_patch / pit_strategy_patch or trigger a stock game command like 'Box'.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "request_id": {
+                            "type": "string",
+                            "description": "Optional radio request ID from get_radio_requests; omit to reply to the latest pending request or send a proactive radio call."
+                        },
+                        "radio_reply": {
+                            "type": "string",
+                            "description": "Concise spoken team radio message (<= 240 UTF-8 bytes, no newlines)."
+                        },
+                        "detailed_notes": {
+                            "type": "string",
+                            "description": "Optional detailed engineering breakdown shown in Swofty Launcher."
+                        },
+                        "car_setup_patch": {
+                            "type": "object",
+                            "description": "Optional partial CarSetupData changes to stage in AI Commands."
+                        },
+                        "pit_strategy_patch": {
+                            "type": "object",
+                            "description": "Optional pit-stop / ERS / compound strategy patch."
+                        },
+                        "run_game_command": {
+                            "type": "string",
+                            "description": "Optional F1 25 stock voice command to execute in-game (e.g. 'Box')."
+                        }
+                    },
+                    "required": ["radio_reply"],
+                    "additionalProperties": false
+                }
             }
         ]
     })
@@ -183,7 +234,7 @@ pub fn resources_list_payload() -> Value {
             {
                 "uri": "f1://telemetry/summary",
                 "name": "Latest Session & Setup Summary",
-                "description": "Current track/weather, CarSetupData, pit/setup history, and recent laps summary (summary.json).",
+                "description": "Current track/weather/forecast/safety car, CarSetupData, pit/setup history, and recent laps summary (summary.json).",
                 "mimeType": "application/json"
             },
             {
@@ -196,6 +247,12 @@ pub fn resources_list_payload() -> Value {
                 "uri": "f1://commands/status",
                 "name": "AI Command Bridge Status",
                 "description": "Current queue of validated AI setup/strategy commands and engine bridge status.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "f1://radio/requests",
+                "name": "In-Game Driver Radio Requests",
+                "description": "Spoken voice radio and MFD requests sent by the driver from inside F1 25.",
                 "mimeType": "application/json"
             }
         ]
@@ -341,6 +398,81 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 "isError": false
             }))
         }
+        "get_radio_requests" => {
+            let only_pending = args
+                .get("only_pending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let items: Vec<_> = guard
+                .radio_hub
+                .requests
+                .iter()
+                .filter(|r| !only_pending || r.status == RadioRequestStatus::PendingMcp)
+                .collect();
+            let text = serde_json::to_string_pretty(&json!({
+                "radio_dll_connected": guard.radio_hub.is_dll_connected(),
+                "engineer_mode": guard.config.engineer_mode.as_str(),
+                "pending_count": guard.radio_hub.pending_count(),
+                "requests": items
+            }))
+            .map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }))
+        }
+        "reply_to_radio" => {
+            let radio_reply = args
+                .get("radio_reply")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "Missing radio_reply string".to_string()))?
+                .to_string();
+            let request_id = args.get("request_id").and_then(Value::as_str);
+            let detailed_notes = args
+                .get("detailed_notes")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let run_game_command = args
+                .get("run_game_command")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let car_setup_patch: Option<CarSetupPatch> = args
+                .get("car_setup_patch")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| (-32602, format!("Invalid car_setup_patch: {e}")))?;
+            let pit_strategy_patch: Option<PitStrategyPatch> = args
+                .get("pit_strategy_patch")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| (-32602, format!("Invalid pit_strategy_patch: {e}")))?;
+
+            let (outbound, linked_cmd_id) = submit_external_radio_reply(
+                state,
+                request_id,
+                "mcp",
+                radio_reply,
+                detailed_notes,
+                car_setup_patch,
+                pit_strategy_patch,
+                run_game_command,
+            )
+            .map_err(|e| (-32602, e))?;
+
+            let text = serde_json::to_string_pretty(&json!({
+                "queued_for_in_game_radio": true,
+                "outbound": outbound,
+                "linked_command_id": linked_cmd_id
+            }))
+            .map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }))
+        }
         other => Err((-32602, format!("Unknown tool: {other}"))),
     }
 }
@@ -386,6 +518,20 @@ fn handle_resource_read(
             let status = guard.command_bridge.status_export(&commands_dir);
             let text =
                 serde_json::to_string_pretty(&status).map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text
+                }]
+            }))
+        }
+        "f1://radio/requests" => {
+            let text = serde_json::to_string_pretty(&json!({
+                "radio_dll_connected": guard.radio_hub.is_dll_connected(),
+                "requests": guard.radio_hub.requests
+            }))
+            .map_err(|e| (-32603, e.to_string()))?;
             Ok(json!({
                 "contents": [{
                     "uri": uri,
@@ -448,7 +594,7 @@ fn post_mcp_http(api_url: &str, json_body: &str) -> Result<Option<String>, Strin
     let host_port = stripped.split('/').next().unwrap_or("127.0.0.1:20779");
 
     let mut stream = TcpStream::connect(host_port).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let req = format!(

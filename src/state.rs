@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::command_bridge::CommandBridge;
 use crate::config::AddonConfig;
+use crate::radio_hub::RadioHub;
 use crate::tracker::TelemetryTracker;
 
 /// Shared runtime state synchronized across the Swofty RPC loop, UDP listener, and MCP HTTP server.
@@ -13,6 +14,7 @@ pub struct AppState {
     pub config: AddonConfig,
     pub tracker: TelemetryTracker,
     pub command_bridge: CommandBridge,
+    pub radio_hub: RadioHub,
 
     pub udp_bound_port: Option<u16>,
     pub udp_error: Option<String>,
@@ -36,6 +38,7 @@ impl AppState {
             config,
             tracker: TelemetryTracker::new(),
             command_bridge,
+            radio_hub: RadioHub::new(),
             udp_bound_port: None,
             udp_error: None,
             mcp_bound_port: None,
