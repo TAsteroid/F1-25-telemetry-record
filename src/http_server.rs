@@ -279,6 +279,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 "mcp_port": guard.mcp_bound_port,
                 "engineer_mode": guard.config.engineer_mode.as_str(),
                 "radio_dll_connected": guard.radio_hub.is_dll_connected(),
+                "agy_cli": guard.radio_hub.agy_status,
                 "packets_received": guard.tracker.packets_received,
                 "completed_laps": guard.tracker.completed_laps.len(),
                 "engine_bridge_connected": CommandBridge::is_engine_bridge_connected(&commands_dir),
@@ -509,10 +510,18 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 &json!({
                     "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                     "engineer_mode": guard.config.engineer_mode.as_str(),
+                    "agy_cli": guard.radio_hub.agy_status,
                     "available_voice_commands": guard.radio_hub.available_voice_commands(),
                     "requests": guard.radio_hub.requests
                 }),
             );
+        }
+        ("POST", "/api/v1/agy/reset") => {
+            {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.agy_bridge.reset_session(Arc::clone(&state));
+            }
+            send_json(&mut stream, "200 OK", &json!({ "ok": true }));
         }
         ("POST", "/api/v1/radio/reply") => {
             let Ok(mut body) = serde_json::from_slice::<RadioReplyBody>(&req.body) else {

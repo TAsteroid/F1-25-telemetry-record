@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AddonConfig, HotlapSelectionMode};
 use crate::protocol::DecodedPacket;
 use crate::protocol::types::{
-    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
-    MotionExSnapshot, MotionSnapshot, SessionSnapshot, WeatherForecastSample,
-    actual_tyre_compound_name, forecast_accuracy_name, safety_car_status_name, session_type_name,
-    session_type_short, track_name, weather_name,
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot,
+    GridCarLapSnapshot, GridCarStatusSnapshot, LapDataSnapshot, MotionExSnapshot, MotionSnapshot,
+    SessionSnapshot, WeatherForecastSample, actual_tyre_compound_name, forecast_accuracy_name,
+    pit_status_name, safety_car_status_name, session_type_name, session_type_short, track_name,
+    visual_tyre_compound_name, weather_name,
 };
 use crate::tracker::downsample::{LapTraceBuffer, TraceSample, render_trace_csv};
 use crate::tracker::stats::{ActiveLapAccumulator, CompletedLap, LapSummaryRecord};
@@ -20,6 +21,44 @@ pub struct PitStopWindowExport {
     pub ideal_lap: u8,
     pub latest_lap: u8,
     pub rejoin_position: u8,
+}
+
+/// Strategy-relevant gap and tyre info for a nearby rival car (P-2, P-1, P+1, P+2).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RivalGapEntry {
+    /// Relative position to player: -1 (1st ahead), -2 (2nd ahead), +1 (1st behind), +2 (2nd behind).
+    pub relative_position: i8,
+    pub position: u8,
+    pub car_index: u8,
+    /// Signed time delta relative to player in seconds (negative = ahead, positive = behind).
+    pub delta_seconds: f32,
+    pub delta_ms: i64,
+    pub current_lap_num: u8,
+    pub last_lap_time_ms: u32,
+    pub pit_status: String,
+    pub num_pit_stops: u8,
+    pub penalties_s: u8,
+    pub visual_tyre_compound: Option<String>,
+    pub actual_tyre_compound: Option<String>,
+    pub tyres_age_laps: Option<u8>,
+}
+
+/// Real-time race position and surrounding rival gaps (2 cars ahead + 2 cars behind).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RacePositionExport {
+    pub current_position: u8,
+    pub total_active_cars: u8,
+    pub current_lap_num: u8,
+    pub delta_to_leader_s: f32,
+    pub delta_to_leader_ms: u32,
+    pub delta_to_car_in_front_s: f32,
+    pub delta_to_car_in_front_ms: u32,
+    pub penalties_s: u8,
+    pub num_pit_stops: u8,
+    /// Up to 2 cars ahead: `[P-1, P-2]`.
+    pub cars_ahead: Vec<RivalGapEntry>,
+    /// Up to 2 cars behind: `[P+1, P+2]`.
+    pub cars_behind: Vec<RivalGapEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,6 +110,8 @@ pub struct SummaryExport {
     pub exported_at_utc: String,
     pub udp_format: u16,
     pub session: Option<SessionInfoExport>,
+    #[serde(default)]
+    pub race_position: Option<RacePositionExport>,
     pub car_setup: Option<CarSetupSnapshot>,
     pub setup_and_pit_events: Vec<SetupPitEvent>,
     pub hotlap_csv_info: Option<HotlapCsvInfo>,
@@ -101,10 +142,12 @@ pub struct TelemetryTracker {
     pub selected_hotlap_override: Option<u8>,
 
     pub latest_lap: Option<LapDataSnapshot>,
+    pub latest_grid_laps: Vec<GridCarLapSnapshot>,
     pub latest_telemetry: Option<CarTelemetrySnapshot>,
     pub latest_motion: Option<MotionSnapshot>,
     pub latest_motion_ex: Option<MotionExSnapshot>,
     pub latest_status: Option<CarStatusSnapshot>,
+    pub latest_grid_status: Vec<GridCarStatusSnapshot>,
     pub latest_damage: Option<CarDamageSnapshot>,
 
     pub packets_received: u64,
@@ -138,10 +181,12 @@ impl TelemetryTracker {
             completed_laps: Vec::new(),
             selected_hotlap_override: None,
             latest_lap: None,
+            latest_grid_laps: Vec::new(),
             latest_telemetry: None,
             latest_motion: None,
             latest_motion_ex: None,
             latest_status: None,
+            latest_grid_status: Vec::new(),
             latest_damage: None,
             packets_received: 0,
             last_packet_utc: None,
@@ -279,7 +324,9 @@ impl TelemetryTracker {
                 self.latest_damage = Some(dmg);
                 self.active_lap.observe_wear(dmg.tyres_wear_pct);
             }
-            DecodedPacket::CarStatus(_, st) => {
+            DecodedPacket::CarStatus(_, st_pkt) => {
+                let st = st_pkt.player;
+                self.latest_grid_status = st_pkt.grid;
                 let compound_changed = self.last_tyre_compound.is_some_and(|prev| {
                     prev != st.actual_tyre_compound && st.actual_tyre_compound != 0
                 });
@@ -303,7 +350,9 @@ impl TelemetryTracker {
                     self.try_sample_trace(hdr.session_time, config);
                 }
             }
-            DecodedPacket::LapData(_, lap) => {
+            DecodedPacket::LapData(_, lap_pkt) => {
+                let lap = lap_pkt.player;
+                self.latest_grid_laps = lap_pkt.grid;
                 // Detect pit lane entry / exit transitions.
                 if let Some(prev_pit) = self.last_pit_status {
                     if prev_pit == 0 && lap.pit_status > 0 {
@@ -332,6 +381,9 @@ impl TelemetryTracker {
                             let completed = self.active_lap.finalize(
                                 prev_lap,
                                 lap.last_lap_time_ms,
+                                lap.car_position,
+                                lap.delta_to_car_in_front_ms,
+                                lap.delta_to_race_leader_ms,
                                 self.latest_damage,
                                 self.latest_status,
                                 config.sampling_mode,
@@ -534,6 +586,109 @@ impl TelemetryTracker {
         self.trace_buf.len()
     }
 
+    /// Compute current race position and signed time deltas to the 2 cars ahead (P-1, P-2)
+    /// and 2 cars behind (P+1, P+2), enriched with each rival's tyre compound, age, and pit status.
+    pub fn build_race_position(&self) -> Option<RacePositionExport> {
+        let player = self.latest_lap?;
+        if player.car_position == 0 {
+            return None;
+        }
+
+        let mut sorted = self.latest_grid_laps.clone();
+        sorted.sort_by_key(|c| c.car_position);
+
+        let find_by_pos = |pos: u8| -> Option<GridCarLapSnapshot> {
+            sorted.iter().copied().find(|c| c.car_position == pos)
+        };
+
+        let make_rival = |rel: i8, car: GridCarLapSnapshot, signed_ms: i64| -> RivalGapEntry {
+            let st = self
+                .latest_grid_status
+                .iter()
+                .find(|s| s.car_index == car.car_index);
+            RivalGapEntry {
+                relative_position: rel,
+                position: car.car_position,
+                car_index: car.car_index,
+                delta_seconds: ((signed_ms as f64 / 1000.0) * 1000.0).round() as f32 / 1000.0,
+                delta_ms: signed_ms,
+                current_lap_num: car.current_lap_num,
+                last_lap_time_ms: car.last_lap_time_ms,
+                pit_status: pit_status_name(car.pit_status).to_string(),
+                num_pit_stops: car.num_pit_stops,
+                penalties_s: car.penalties_s,
+                visual_tyre_compound: st
+                    .map(|s| visual_tyre_compound_name(s.visual_tyre_compound).to_string()),
+                actual_tyre_compound: st
+                    .map(|s| actual_tyre_compound_name(s.actual_tyre_compound).to_string()),
+                tyres_age_laps: st.map(|s| s.tyres_age_laps),
+            }
+        };
+
+        let mut cars_ahead = Vec::with_capacity(2);
+        if player.car_position > 1
+            && let Some(p1) = find_by_pos(player.car_position - 1)
+        {
+            let gap = if player.delta_to_car_in_front_ms > 0 {
+                player.delta_to_car_in_front_ms
+            } else {
+                player
+                    .delta_to_race_leader_ms
+                    .saturating_sub(p1.delta_to_race_leader_ms)
+            };
+            cars_ahead.push(make_rival(-1, p1, -(gap as i64)));
+
+            if player.car_position > 2
+                && let Some(p2) = find_by_pos(player.car_position - 2)
+            {
+                let gap2 = if gap > 0 && p1.delta_to_car_in_front_ms > 0 {
+                    gap.saturating_add(p1.delta_to_car_in_front_ms)
+                } else {
+                    player
+                        .delta_to_race_leader_ms
+                        .saturating_sub(p2.delta_to_race_leader_ms)
+                };
+                cars_ahead.push(make_rival(-2, p2, -(gap2 as i64)));
+            }
+        }
+
+        let mut cars_behind = Vec::with_capacity(2);
+        if let Some(b1) = find_by_pos(player.car_position.saturating_add(1)) {
+            let gap1 = if b1.delta_to_car_in_front_ms > 0 {
+                b1.delta_to_car_in_front_ms
+            } else {
+                b1.delta_to_race_leader_ms
+                    .saturating_sub(player.delta_to_race_leader_ms)
+            };
+            cars_behind.push(make_rival(1, b1, gap1 as i64));
+
+            if let Some(b2) = find_by_pos(player.car_position.saturating_add(2)) {
+                let gap2 = if gap1 > 0 && b2.delta_to_car_in_front_ms > 0 {
+                    gap1.saturating_add(b2.delta_to_car_in_front_ms)
+                } else {
+                    b2.delta_to_race_leader_ms
+                        .saturating_sub(player.delta_to_race_leader_ms)
+                };
+                cars_behind.push(make_rival(2, b2, gap2 as i64));
+            }
+        }
+
+        let total_active = sorted.len().max(player.car_position as usize) as u8;
+        Some(RacePositionExport {
+            current_position: player.car_position,
+            total_active_cars: total_active,
+            current_lap_num: player.current_lap_num,
+            delta_to_leader_s: (player.delta_to_race_leader_ms as f32) / 1000.0,
+            delta_to_leader_ms: player.delta_to_race_leader_ms,
+            delta_to_car_in_front_s: (player.delta_to_car_in_front_ms as f32) / 1000.0,
+            delta_to_car_in_front_ms: player.delta_to_car_in_front_ms,
+            penalties_s: player.penalties_s,
+            num_pit_stops: player.num_pit_stops,
+            cars_ahead,
+            cars_behind,
+        })
+    }
+
     pub fn build_summary(
         &self,
         config: &AddonConfig,
@@ -597,6 +752,7 @@ impl TelemetryTracker {
             exported_at_utc: Utc::now().to_rfc3339(),
             udp_format: self.udp_format,
             session: session_info,
+            race_position: self.build_race_position(),
             car_setup: self.car_setup.clone(),
             setup_and_pit_events: self.setup_and_pit_events.clone(),
             hotlap_csv_info,

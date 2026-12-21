@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::agy_cli::AgyCliBridge;
 use crate::command_bridge::CommandBridge;
 use crate::config::AddonConfig;
 use crate::radio_hub::RadioHub;
@@ -15,6 +16,7 @@ pub struct AppState {
     pub tracker: TelemetryTracker,
     pub command_bridge: CommandBridge,
     pub radio_hub: RadioHub,
+    pub agy_bridge: AgyCliBridge,
 
     pub udp_bound_port: Option<u16>,
     pub udp_error: Option<String>,
@@ -39,6 +41,7 @@ impl AppState {
             tracker: TelemetryTracker::new(),
             command_bridge,
             radio_hub: RadioHub::new(),
+            agy_bridge: AgyCliBridge::new(),
             udp_bound_port: None,
             udp_error: None,
             mcp_bound_port: None,

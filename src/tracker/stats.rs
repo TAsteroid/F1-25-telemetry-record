@@ -31,6 +31,12 @@ pub struct StrategyLapSummary {
     pub ers_store_pct: f32,
     pub ers_deploy_mode_id: u8,
     pub ers_deploy_mode: String,
+    #[serde(default)]
+    pub race_position: u8,
+    #[serde(default)]
+    pub delta_to_car_in_front_s: f32,
+    #[serde(default)]
+    pub delta_to_leader_s: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,10 +117,14 @@ impl ActiveLapAccumulator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn finalize(
         &self,
         lap_number: u8,
         lap_time_ms: u32,
+        race_position: u8,
+        delta_to_car_in_front_ms: u32,
+        delta_to_leader_ms: u32,
         damage: Option<CarDamageSnapshot>,
         status: Option<CarStatusSnapshot>,
         sampling_mode: SamplingMode,
@@ -195,6 +205,9 @@ impl ActiveLapAccumulator {
                 ers_store_pct: ers_pct,
                 ers_deploy_mode_id: st.ers_deploy_mode,
                 ers_deploy_mode: ers_deploy_mode_name(st.ers_deploy_mode).to_string(),
+                race_position,
+                delta_to_car_in_front_s: round3(delta_to_car_in_front_ms as f32 / 1000.0),
+                delta_to_leader_s: round3(delta_to_leader_ms as f32 / 1000.0),
             },
         };
 
@@ -208,4 +221,8 @@ fn round1(v: f32) -> f32 {
 
 fn round2(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f32) -> f32 {
+    (v * 1000.0).round() / 1000.0
 }

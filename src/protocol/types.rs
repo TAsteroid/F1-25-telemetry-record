@@ -144,21 +144,47 @@ pub struct MotionExSnapshot {
     pub rear_aero_height: f32,
 }
 
-/// Normalized `PacketLapData` for the player's car.
+/// Normalized `PacketLapData` for a single car.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LapDataSnapshot {
     pub last_lap_time_ms: u32,
     pub current_lap_time_ms: u32,
     pub sector1_time_ms: u32,
     pub sector2_time_ms: u32,
+    pub delta_to_car_in_front_ms: u32,
+    pub delta_to_race_leader_ms: u32,
     pub lap_distance_m: f32,
+    pub car_position: u8,
     pub current_lap_num: u8,
     pub pit_status: u8,
     pub num_pit_stops: u8,
     pub sector: u8,
     pub current_lap_invalid: bool,
+    pub penalties_s: u8,
     pub driver_status: u8,
     pub result_status: u8,
+}
+
+/// Lightweight per-car timing/position snapshot across the entire grid (for P-2..P+2 rival deltas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridCarLapSnapshot {
+    pub car_index: u8,
+    pub car_position: u8,
+    pub current_lap_num: u8,
+    pub last_lap_time_ms: u32,
+    pub delta_to_car_in_front_ms: u32,
+    pub delta_to_race_leader_ms: u32,
+    pub pit_status: u8,
+    pub num_pit_stops: u8,
+    pub penalties_s: u8,
+    pub result_status: u8,
+}
+
+/// Full parsed `PacketLapData` carrying player detail plus all grid positions/deltas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LapDataPacket {
+    pub player: LapDataSnapshot,
+    pub grid: Vec<GridCarLapSnapshot>,
 }
 
 /// Normalized `PacketCarDamageData` for the player's car.
@@ -178,6 +204,31 @@ pub struct CarStatusSnapshot {
     pub tyres_age_laps: u8,
     pub ers_store_energy_j: f32,
     pub ers_deploy_mode: u8,
+}
+
+/// Lightweight per-car tyre compound/age across the grid (for rival pit strategy context).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridCarStatusSnapshot {
+    pub car_index: u8,
+    pub actual_tyre_compound: u8,
+    pub visual_tyre_compound: u8,
+    pub tyres_age_laps: u8,
+}
+
+/// Full parsed `PacketCarStatusData` carrying player detail plus all grid tyre states.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarStatusPacket {
+    pub player: CarStatusSnapshot,
+    pub grid: Vec<GridCarStatusSnapshot>,
+}
+
+pub fn pit_status_name(id: u8) -> &'static str {
+    match id {
+        0 => "On Track",
+        1 => "Pitting",
+        2 => "In Pit Area",
+        _ => "Unknown",
+    }
 }
 
 /// Swofty custom track packet (Packet ID 200).

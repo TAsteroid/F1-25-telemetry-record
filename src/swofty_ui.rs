@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::{Value, json};
 
+use crate::agy_cli::probe_agy_cli;
 use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
 use crate::config::{EngineerMode, HotlapSelectionMode, SamplingMode, SttProvider, TtsProvider};
 use crate::exporter::{export_telemetry, write_mcp_config_example};
@@ -289,7 +290,13 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     let lap_num = guard
         .tracker
         .latest_lap
-        .map(|l| format!("Lap {}", l.current_lap_num))
+        .map(|l| {
+            if l.car_position > 0 {
+                format!("P{} · Lap {}", l.car_position, l.current_lap_num)
+            } else {
+                format!("Lap {}", l.current_lap_num)
+            }
+        })
         .unwrap_or_else(|| "No Lap".to_string());
     let cur_time = guard
         .tracker
@@ -422,6 +429,54 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     });
 
     let mut out = vec![tiles, grid];
+
+    if let Some(rp) = guard.tracker.build_race_position() {
+        let mut gap_facts = vec![json!({
+            "label": "Current Position",
+            "value": format!(
+                "P{} / {} · Leader +{:.3}s · Stops: {} · Penalties: {}s",
+                rp.current_position,
+                rp.total_active_cars,
+                rp.delta_to_leader_s,
+                rp.num_pit_stops,
+                rp.penalties_s
+            )
+        })];
+        for rival in rp.cars_ahead.iter().rev() {
+            gap_facts.push(json!({
+                "label": format!("Ahead P{} ({})", rival.position, rival.relative_position),
+                "value": format!(
+                    "{:+.3}s · {} (age {}L) · {} · {} stops{}",
+                    rival.delta_seconds,
+                    rival.visual_tyre_compound.as_deref().unwrap_or("?"),
+                    rival.tyres_age_laps.unwrap_or(0),
+                    rival.pit_status,
+                    rival.num_pit_stops,
+                    if rival.penalties_s > 0 { format!(" · +{}s pen", rival.penalties_s) } else { String::new() }
+                )
+            }));
+        }
+        for rival in &rp.cars_behind {
+            gap_facts.push(json!({
+                "label": format!("Behind P{} (+{})", rival.position, rival.relative_position),
+                "value": format!(
+                    "{:+.3}s · {} (age {}L) · {} · {} stops{}",
+                    rival.delta_seconds,
+                    rival.visual_tyre_compound.as_deref().unwrap_or("?"),
+                    rival.tyres_age_laps.unwrap_or(0),
+                    rival.pit_status,
+                    rival.num_pit_stops,
+                    if rival.penalties_s > 0 { format!(" · +{}s pen", rival.penalties_s) } else { String::new() }
+                )
+            }));
+        }
+        out.push(json!({
+            "card": {
+                "title": "Race Position & Rival Gaps (P-2 .. P+2)",
+                "blocks": [{ "facts": gap_facts }]
+            }
+        }));
+    }
 
     if let Some(s) = &guard.tracker.session {
         let mut strategy_facts = vec![json!({
@@ -929,7 +984,7 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
 
     let ai_voice_card = json!({
         "card": {
-            "title": "AI Race Engineer (DeepSeek API / MCP) & Voice Radio",
+            "title": "AI Race Engineer (Antigravity CLI / DeepSeek API / MCP) & Voice Radio",
             "blocks": [{
                 "form": {
                     "id": "ai_voice_settings_form",
@@ -939,14 +994,15 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                         {
                             "select": {
                                 "id": "engineer_mode",
-                                "label": "AI Engineer Mode (Plan A + B)",
+                                "label": "AI Engineer Mode",
                                 "value": cfg.engineer_mode.as_str(),
                                 "options": [
+                                    { "value": "antigravity_cli", "label": EngineerMode::AntigravityCli.label() },
                                     { "value": "both", "label": EngineerMode::Both.label() },
                                     { "value": "deepseek_api", "label": EngineerMode::DeepseekApi.label() },
                                     { "value": "mcp_only", "label": EngineerMode::McpOnly.label() }
                                 ],
-                                "help": "Choose Both to feed Antigravity MCP inbox AND auto-reply via DeepSeek API."
+                                "help": "Choose Antigravity CLI (`agy`) for hands-free in-race MCP auto-wake, or Both/DeepSeek API."
                             }
                         },
                         {
@@ -962,11 +1018,59 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                         },
                         {
                             "text": {
+                                "id": "agy_cli_path",
+                                "label": "Antigravity CLI Executable (`agy`)",
+                                "value": cfg.agy_cli_path,
+                                "placeholder": "agy",
+                                "help": "Command name on PATH or full path to agy.exe (sign in once interactively first)."
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "agy_model",
+                                "label": "Antigravity CLI Model (Optional)",
+                                "value": cfg.agy_model,
+                                "placeholder": "Leave blank for CLI default (e.g. gemini-4-hydrogen-medium)",
+                                "help": "Run `agy models` to see available slugs. Fast models keep radio latency low."
+                            }
+                        },
+                        {
+                            "select": {
+                                "id": "agy_effort",
+                                "label": "Antigravity CLI Effort",
+                                "value": cfg.agy_effort,
+                                "options": [
+                                    { "value": "", "label": "CLI Default" },
+                                    { "value": "low", "label": "Low (Fastest Pit-Wall Radio)" },
+                                    { "value": "medium", "label": "Medium (Balanced)" },
+                                    { "value": "high", "label": "High (Deep Strategy)" }
+                                ]
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "agy_mcp_server_name",
+                                "label": "Antigravity MCP Server ID",
+                                "value": cfg.agy_mcp_server_name,
+                                "placeholder": "f1-25-ai-engineer",
+                                "help": "Must match the server name in ~/.gemini/config/mcp_config.json."
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "agy_skip_permissions",
+                                "label": "agy --dangerously-skip-permissions",
+                                "value": cfg.agy_skip_permissions,
+                                "help": "Off by default (recommended: add mcp(f1-25-ai-engineer/*) to ~/.gemini/antigravity-cli/settings.json instead)."
+                            }
+                        },
+                        {
+                            "text": {
                                 "id": "llm_base_url",
-                                "label": "LLM API Base URL (OpenAI-Compatible)",
+                                "label": "LLM API Base URL (DeepSeek / OpenAI)",
                                 "value": cfg.llm_base_url,
                                 "placeholder": "https://api.deepseek.com/v1",
-                                "help": "Default: DeepSeek API. Also works with OpenAI, SiliconFlow, or local Ollama."
+                                "help": "Used in Both or DeepSeek API mode."
                             }
                         },
                         {
@@ -1087,7 +1191,20 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
     } else {
         json!({ "text": "In-Game Radio DLL Offline (Start F1 25 via Swofty)", "tone": "muted", "dot": true })
     };
-    let llm_pill = if !cfg.engineer_mode.uses_llm() {
+    let agy = &guard.radio_hub.agy_status;
+    let llm_pill = if cfg.engineer_mode.uses_agy_cli() {
+        if agy.active {
+            json!({
+                "text": format!("Antigravity CLI Warm ({} turns)", agy.turns_completed),
+                "tone": "good",
+                "dot": true
+            })
+        } else if agy.last_error.is_some() {
+            json!({ "text": "Antigravity CLI Error (Check Sign-In / Path)", "tone": "bad" })
+        } else {
+            json!({ "text": format!("Antigravity CLI Ready ({})", cfg.agy_cli_path), "tone": "accent" })
+        }
+    } else if !cfg.engineer_mode.uses_llm() {
         json!({ "text": "Mode: MCP Only (Antigravity)", "tone": "accent" })
     } else if cfg.llm_api_key.is_empty() {
         json!({ "text": "DeepSeek API Key Not Set (MCP Fallback)", "tone": "warn" })
@@ -1101,6 +1218,20 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
         json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
     ];
+    if cfg.engineer_mode.uses_agy_cli() || agy.conversation_id.is_some() {
+        if let Some(cid) = &agy.conversation_id {
+            status_facts.push(json!({
+                "label": "Antigravity CLI Session (Post-Race Resume)",
+                "value": format!("agy --conversation {cid}")
+            }));
+        }
+        if let Some(ver) = &agy.last_cli_version {
+            status_facts.push(json!({ "label": "Detected `agy` CLI", "value": ver }));
+        }
+        if let Some(err) = &agy.last_error {
+            status_facts.push(json!({ "label": "Antigravity CLI Last Error", "value": err }));
+        }
+    }
     if let Some(hb) = &guard.radio_hub.dll_heartbeat {
         status_facts.push(json!({
             "label": "Radio / MFD Capabilities",
@@ -1124,10 +1255,17 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
 
     let status_card = json!({
         "card": {
-            "title": "In-Game Voice Radio & Dual-Mode AI Engineer",
+            "title": "In-Game Voice Radio & AI Engineer (Antigravity CLI / DeepSeek / MCP)",
             "pills": [dll_pill, llm_pill],
             "blocks": [
                 { "facts": status_facts },
+                {
+                    "buttons": [
+                        { "id": "test_agy_cli", "label": "Test `agy` CLI", "icon": "terminal" },
+                        { "id": "reset_agy_session", "label": "Reset `agy` Race Session", "icon": "refresh" },
+                        { "id": "write_mcp_config", "label": "Generate MCP & `agy` Setup Guide", "icon": "save" }
+                    ]
+                },
                 {
                     "form": {
                         "id": "radio_ask_form",
@@ -1138,7 +1276,7 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
                                 "id": "prompt",
                                 "label": "Test / Manual Radio Call",
                                 "value": "",
-                                "placeholder": "例如：高速弯轻微推头且前胎过热，帮我看最新遥测给调校方案和进站窗口"
+                                "placeholder": "例如：雨下大了，帮我看天气预报和前后车距，这圈进站换全雨胎并调高前翼"
                             }
                         }]
                     }
@@ -1255,6 +1393,21 @@ fn apply_ai_voice_settings_submit(
     }
     if let Some(s) = values["engineer_language"].as_str() {
         cfg.engineer_language = s.to_string();
+    }
+    if let Some(s) = values["agy_cli_path"].as_str() {
+        cfg.agy_cli_path = s.to_string();
+    }
+    if let Some(s) = values["agy_model"].as_str() {
+        cfg.agy_model = s.to_string();
+    }
+    if let Some(s) = values["agy_effort"].as_str() {
+        cfg.agy_effort = s.to_string();
+    }
+    if let Some(s) = values["agy_mcp_server_name"].as_str() {
+        cfg.agy_mcp_server_name = s.to_string();
+    }
+    if let Some(b) = values["agy_skip_permissions"].as_bool() {
+        cfg.agy_skip_permissions = b;
     }
     if let Some(s) = values["llm_base_url"].as_str() {
         cfg.llm_base_url = s.to_string();
@@ -1418,7 +1571,39 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
         "write_mcp_config" => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let path = write_mcp_config_example(&guard.config, &guard.data_dir)?;
-            Ok(json!({ "notice": format!("Wrote MCP config example to {}", path.display()) }))
+            Ok(
+                json!({ "notice": format!("Wrote MCP & Antigravity CLI setup guide to {}", path.display()) }),
+            )
+        }
+        "test_agy_cli" => {
+            let cli_path = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.config.agy_cli_path.clone()
+            };
+            match probe_agy_cli(&cli_path) {
+                Ok(ver) => {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.agy_status.last_cli_version = Some(ver.clone());
+                    guard.radio_hub.agy_status.last_error = None;
+                    guard.bump_ui_version();
+                    Ok(json!({ "notice": format!("Antigravity CLI OK: {ver}") }))
+                }
+                Err(err) => {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.agy_status.last_error = Some(err.clone());
+                    guard.bump_ui_version();
+                    Err(err)
+                }
+            }
+        }
+        "reset_agy_session" => {
+            {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.agy_bridge.reset_session(Arc::clone(state));
+            }
+            Ok(
+                json!({ "notice": "Reset Antigravity CLI race session. Next radio call will start a fresh conversation." }),
+            )
         }
         "reload_pending_file" => {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());

@@ -108,24 +108,35 @@ pub fn write_mcp_config_example(config: &AddonConfig, data_dir: &Path) -> Result
     let api_base = format!("http://127.0.0.1:{}", config.mcp_http_port);
     let export_dir_str = root.display().to_string();
 
+    let srv_name = &config.agy_mcp_server_name;
     let payload = json!({
-        "_note": "Choose EITHER streamable_http (recommended for MCP clients supporting HTTP) OR stdio (for Claude Desktop / Cursor / Antigravity).",
+        "_note": "Choose streamable_http (recommended) OR stdio. For hands-free Antigravity CLI (`agy`) auto-wake during races, register the MCP server and add the scoped permissions.allow rule below.",
         "streamable_http_example": {
             "mcpServers": {
-                "f1-25-ai-engineer": {
+                srv_name: {
                     "url": http_url
                 }
             }
         },
         "stdio_example": {
             "mcpServers": {
-                "f1-25-ai-engineer": {
+                srv_name: {
                     "command": exe_path,
                     "args": [
                         "--mcp",
                         "--api-url", api_base,
                         "--export-dir", export_dir_str
                     ]
+                }
+            }
+        },
+        "antigravity_cli_setup": {
+            "step_1_sign_in_once": "agy",
+            "step_2_register_mcp_http": format!("agy mcp add {srv_name} {http_url}"),
+            "step_3_scoped_permissions_file": "~/.gemini/antigravity-cli/settings.json (Windows: %USERPROFILE%\\.gemini\\antigravity-cli\\settings.json)",
+            "step_3_permissions_json": {
+                "permissions": {
+                    "allow": [format!("mcp({srv_name}/*)")]
                 }
             }
         }

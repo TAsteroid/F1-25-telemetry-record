@@ -255,13 +255,14 @@ pub struct RadioDllHeartbeat {
     pub last_seen_utc: DateTime<Utc>,
 }
 
-/// Central hub for Plan A (MCP radio inbox + SSE) and Plan B (DeepSeek API + outbound team radio).
+/// Central hub for Plan A (MCP radio inbox + SSE), Antigravity CLI (`agy`), and Plan B (DeepSeek API + outbound team radio).
 #[derive(Debug, Default)]
 pub struct RadioHub {
     pub requests: Vec<RadioRequestRecord>,
     pub outbound_queue: VecDeque<OutboundRadioItem>,
     pub audio_clips: HashMap<String, Vec<u8>>,
     pub dll_heartbeat: Option<RadioDllHeartbeat>,
+    pub agy_status: crate::agy_cli::AgyCliStatus,
     pub last_heard_text: Option<String>,
     pub mic_listening: bool,
     sse_subscribers: Vec<Sender<String>>,

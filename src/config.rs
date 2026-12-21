@@ -75,10 +75,12 @@ impl HotlapSelectionMode {
     }
 }
 
-/// How in-game radio / MFD requests are handled (Plan A MCP vs Plan B DeepSeek API vs Both).
+/// How in-game radio / MFD requests are handled (Antigravity CLI, MCP, DeepSeek API, or Both).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EngineerMode {
+    /// Automatically wake a warm persistent Antigravity CLI (`agy --input-format stream-json`) session that drives MCP tools and replies to team radio.
+    AntigravityCli,
     /// Record into MCP inbox + SSE (for Antigravity) AND auto-reply via DeepSeek / OpenAI-compatible API when API key is set.
     Both,
     /// Only auto-reply via DeepSeek / OpenAI-compatible API.
@@ -90,6 +92,7 @@ pub enum EngineerMode {
 impl EngineerMode {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::AntigravityCli => "antigravity_cli",
             Self::Both => "both",
             Self::DeepseekApi => "deepseek_api",
             Self::McpOnly => "mcp_only",
@@ -98,14 +101,16 @@ impl EngineerMode {
 
     pub fn label(&self) -> &'static str {
         match self {
+            Self::AntigravityCli => "Antigravity CLI (agy Auto-Wake + MCP, Hands-Free)",
             Self::Both => "Both (MCP Inbox for Antigravity + DeepSeek API Auto-Reply)",
             Self::DeepseekApi => "DeepSeek / OpenAI-Compatible API Only",
-            Self::McpOnly => "MCP Inbox & SSE Only (Antigravity / Agent)",
+            Self::McpOnly => "MCP Inbox & SSE Only (Manual Antigravity / Agent)",
         }
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s {
+            "antigravity_cli" => Some(Self::AntigravityCli),
             "both" => Some(Self::Both),
             "deepseek_api" => Some(Self::DeepseekApi),
             "mcp_only" => Some(Self::McpOnly),
@@ -115,6 +120,10 @@ impl EngineerMode {
 
     pub fn uses_llm(&self) -> bool {
         matches!(self, Self::Both | Self::DeepseekApi)
+    }
+
+    pub fn uses_agy_cli(&self) -> bool {
+        matches!(self, Self::AntigravityCli)
     }
 }
 
@@ -238,6 +247,18 @@ pub struct AddonConfig {
     /// Optional TTS model & voice (`tts-1`, `alloy`, etc.).
     pub tts_model: String,
     pub tts_voice: String,
+
+    // --- v0.3.0 Antigravity CLI (`agy`) Auto-Wake Headless Settings ---
+    /// Path or executable name for Antigravity CLI (default: `"agy"`).
+    pub agy_cli_path: String,
+    /// Optional Antigravity model slug (e.g. `gemini-4-hydrogen-medium`, `gemini-3.8-flash-medium`; empty = CLI default).
+    pub agy_model: String,
+    /// Optional reasoning effort (`""` default, `"low"`, `"medium"`, `"high"`).
+    pub agy_effort: String,
+    /// MCP server ID registered in Antigravity (`~/.gemini/config/mcp_config.json`), default `"f1-25-ai-engineer"`.
+    pub agy_mcp_server_name: String,
+    /// Optional: pass `--dangerously-skip-permissions` to `agy` (default `false`; prefer scoped `mcp(f1-25-ai-engineer/*)` in settings.json).
+    pub agy_skip_permissions: bool,
 }
 
 impl Default for AddonConfig {
@@ -271,6 +292,12 @@ impl Default for AddonConfig {
             tts_api_key: String::new(),
             tts_model: "tts-1".to_string(),
             tts_voice: "alloy".to_string(),
+
+            agy_cli_path: "agy".to_string(),
+            agy_model: String::new(),
+            agy_effort: "low".to_string(),
+            agy_mcp_server_name: "f1-25-ai-engineer".to_string(),
+            agy_skip_permissions: false,
         }
     }
 }
@@ -344,6 +371,24 @@ impl AddonConfig {
         self.tts_api_key = self.tts_api_key.trim().to_string();
         self.tts_model = self.tts_model.trim().to_string();
         self.tts_voice = self.tts_voice.trim().to_string();
+
+        self.agy_cli_path = self.agy_cli_path.trim().to_string();
+        if self.agy_cli_path.is_empty() {
+            self.agy_cli_path = "agy".to_string();
+        }
+        self.agy_model = self.agy_model.trim().to_string();
+        self.agy_effort = match self.agy_effort.trim().to_ascii_lowercase().as_str() {
+            "low" => "low".to_string(),
+            "medium" => "medium".to_string(),
+            "high" => "high".to_string(),
+            "xhigh" => "xhigh".to_string(),
+            "max" => "max".to_string(),
+            _ => String::new(),
+        };
+        self.agy_mcp_server_name = self.agy_mcp_server_name.trim().to_string();
+        if self.agy_mcp_server_name.is_empty() {
+            self.agy_mcp_server_name = "f1-25-ai-engineer".to_string();
+        }
     }
 
     /// Resolve the active export root directory (custom path if set, else `<data_dir>/exports`).

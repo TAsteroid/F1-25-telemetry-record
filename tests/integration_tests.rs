@@ -442,9 +442,9 @@ fn decodes_both_2025_and_2026_formats_and_swofty_track() {
     let s26 = build_status_packet(2026, 99, 23, 18, 4, 34.5, 18.2, 2_500_000.0);
     match decode_packet(&s26).unwrap() {
         DecodedPacket::CarStatus(_, s) => {
-            assert_eq!(s.actual_tyre_compound, 18);
-            assert_eq!(s.tyres_age_laps, 4);
-            assert!((s.fuel_in_tank_kg - 34.5).abs() < 1e-3);
+            assert_eq!(s.player.actual_tyre_compound, 18);
+            assert_eq!(s.player.tyres_age_laps, 4);
+            assert!((s.player.fuel_in_tank_kg - 34.5).abs() < 1e-3);
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -1387,4 +1387,213 @@ fn llm_json_parsing_and_chinese_radio_sanitization_work() {
     assert!(safe.len() <= 240);
     assert!(!safe.contains('\n'));
     assert!(!safe.is_empty());
+}
+
+#[test]
+fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
+    for fmt in [2025u16, 2026u16] {
+        let max_cars = if fmt == 2026 { 24 } else { 22 };
+        let player_idx: u8 = 3; // Player is in P4
+
+        // Build full-grid PacketLapData with 6 active cars (P1..P6)
+        let mut lap_buf = vec![0u8; 29 + max_cars * 57 + 2];
+        write_header(&mut lap_buf, fmt, 2, 777, 120.0, 100, player_idx);
+
+        // (car_idx, pos, lap_num, front_ms, leader_ms, pit_status, num_pit_stops, penalties_s)
+        let grid_specs = [
+            (0usize, 1u8, 14u8, 0u32, 0u32, 0u8, 1u8, 0u8), // P1 leader
+            (1, 2, 14, 2_100, 2_100, 0, 1, 0),              // P2 (-3.65s ahead of player)
+            (2, 3, 14, 2_400, 4_500, 0, 1, 5),              // P3 (-1.25s ahead of player, +5s pen)
+            (3, 4, 14, 1_250, 5_750, 0, 1, 0),              // P4 PLAYER
+            (4, 5, 14, 850, 6_600, 1, 1, 0),                // P5 (+0.85s behind player, Pitting)
+            (5, 6, 14, 2_100, 8_700, 0, 0, 0),              // P6 (+2.95s behind player)
+        ];
+        for (idx, pos, lap_num, front_ms, leader_ms, pit, stops, pen) in grid_specs {
+            let b = 29 + idx * 57;
+            let f_min = (front_ms / 60_000) as u8;
+            let f_rem = (front_ms % 60_000) as u16;
+            let l_min = (leader_ms / 60_000) as u8;
+            let l_rem = (leader_ms % 60_000) as u16;
+            lap_buf[b + 14..b + 16].copy_from_slice(&f_rem.to_le_bytes());
+            lap_buf[b + 16] = f_min;
+            lap_buf[b + 17..b + 19].copy_from_slice(&l_rem.to_le_bytes());
+            lap_buf[b + 19] = l_min;
+            lap_buf[b + 32] = pos;
+            lap_buf[b + 33] = lap_num;
+            lap_buf[b + 34] = pit;
+            lap_buf[b + 35] = stops;
+            lap_buf[b + 38] = pen;
+            lap_buf[b + 44] = 4; // on track
+            lap_buf[b + 45] = 2; // active
+        }
+
+        // Build full-grid PacketCarStatusData with distinct tyre compounds/ages per car
+        let stride = if fmt == 2026 { 59 } else { 55 };
+        let mut st_buf = vec![0u8; 29 + max_cars * stride];
+        write_header(&mut st_buf, fmt, 7, 777, 120.0, 100, player_idx);
+        // (car_idx, actual_compound, visual_compound, age_laps)
+        let tyre_specs: [(usize, u8, u8, u8); 6] = [
+            (0, 18, 18, 15), // P1 Hard 15L
+            (1, 18, 18, 18), // P2 Hard 18L
+            (2, 17, 17, 12), // P3 Medium 12L
+            (3, 17, 17, 11), // P4 Player Medium 11L
+            (4, 16, 16, 4),  // P5 Soft 4L
+            (5, 17, 17, 9),  // P6 Medium 9L
+        ];
+        for (idx, actual, visual, age) in tyre_specs {
+            let b = 29 + idx * stride;
+            st_buf[b + 25] = actual;
+            st_buf[b + 26] = visual;
+            st_buf[b + 27] = age;
+        }
+
+        let mut tracker = TelemetryTracker::new();
+        let cfg = AddonConfig::default();
+        tracker.ingest(decode_packet(&st_buf).unwrap(), &cfg);
+        tracker.ingest(decode_packet(&lap_buf).unwrap(), &cfg);
+
+        let summary = tracker.build_summary(&cfg, None);
+        let rp = summary
+            .race_position
+            .expect("race_position should be present");
+        assert_eq!(rp.current_position, 4);
+        assert_eq!(rp.total_active_cars, 6);
+        assert!((rp.delta_to_leader_s - 5.75).abs() < 0.01);
+        assert!((rp.delta_to_car_in_front_s - 1.25).abs() < 0.01);
+
+        // Two cars ahead: P3 (-1.25s) and P2 (-3.65s)
+        assert_eq!(rp.cars_ahead.len(), 2);
+        assert_eq!(rp.cars_ahead[0].relative_position, -1);
+        assert_eq!(rp.cars_ahead[0].position, 3);
+        assert!((rp.cars_ahead[0].delta_seconds - (-1.25)).abs() < 0.01);
+        assert_eq!(rp.cars_ahead[0].penalties_s, 5);
+        assert_eq!(rp.cars_ahead[0].tyres_age_laps, Some(12));
+
+        assert_eq!(rp.cars_ahead[1].relative_position, -2);
+        assert_eq!(rp.cars_ahead[1].position, 2);
+        assert!((rp.cars_ahead[1].delta_seconds - (-3.65)).abs() < 0.01);
+        assert_eq!(rp.cars_ahead[1].tyres_age_laps, Some(18));
+
+        // Two cars behind: P5 (+0.85s, Pitting) and P6 (+2.95s)
+        assert_eq!(rp.cars_behind.len(), 2);
+        assert_eq!(rp.cars_behind[0].relative_position, 1);
+        assert_eq!(rp.cars_behind[0].position, 5);
+        assert!((rp.cars_behind[0].delta_seconds - 0.85).abs() < 0.01);
+        assert_eq!(rp.cars_behind[0].pit_status, "Pitting");
+        assert_eq!(rp.cars_behind[0].tyres_age_laps, Some(4));
+
+        assert_eq!(rp.cars_behind[1].relative_position, 2);
+        assert_eq!(rp.cars_behind[1].position, 6);
+        assert!((rp.cars_behind[1].delta_seconds - 2.95).abs() < 0.01);
+        assert_eq!(rp.cars_behind[1].tyres_age_laps, Some(9));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_cli_stream_json_bridge_persists_session_and_replies_to_radio() {
+    use f1_ai_engineer::config::{EngineerMode, TtsProvider};
+    use f1_ai_engineer::radio_service::submit_radio_question;
+    use f1_ai_engineer::state::AppState;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    let tmp_dir = temp_dir("agy_mock");
+    let script_path = tmp_dir.join("mock_agy.sh");
+    let script = r#"#!/usr/bin/env sh
+if [ "$1" = "--version" ]; then
+  echo "agy 1.9.0-mock"
+  exit 0
+fi
+printf '{"event":"init","conversation_id":"conv-f1-race-99","init":{"cwd":".","tools":[],"permission_mode":"auto"}}\n'
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  printf '{"event":"result","result":{"conversation_id":"conv-f1-race-99","status":"SUCCESS","response":"收到第%d轮呼叫，前车差距1.2秒，本圈可Undercut。","duration_seconds":0.1,"num_turns":%d}}\n' "$turn" "$turn"
+done
+"#;
+    std::fs::write(&script_path, script).unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    // Probe version helper
+    let ver = f1_ai_engineer::agy_cli::probe_agy_cli(&script_path.display().to_string()).unwrap();
+    assert!(ver.contains("1.9.0-mock"));
+
+    let cfg = AddonConfig {
+        engineer_mode: EngineerMode::AntigravityCli,
+        agy_cli_path: script_path.display().to_string(),
+        tts_provider: TtsProvider::TextOnly,
+        ..Default::default()
+    };
+
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.join("data"),
+        tmp_dir.join("cache"),
+        cfg,
+    )));
+
+    // Turn 1
+    submit_radio_question(
+        &state,
+        "voice",
+        "现在前车差多少？要不要Undercut？".to_string(),
+    );
+    for _ in 0..50 {
+        let done = state.lock().unwrap().radio_hub.agy_status.turns_completed >= 1;
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Turn 2 on the SAME warm persistent process
+    submit_radio_question(&state, "voice", "好，准备这圈进站换全雨胎。".to_string());
+    for _ in 0..50 {
+        let done = state.lock().unwrap().radio_hub.agy_status.turns_completed >= 2;
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    {
+        let mut guard = state.lock().unwrap();
+        assert!(guard.radio_hub.agy_status.active);
+        assert_eq!(
+            guard.radio_hub.agy_status.conversation_id.as_deref(),
+            Some("conv-f1-race-99")
+        );
+        assert_eq!(guard.radio_hub.agy_status.turns_completed, 2);
+        let msg1 = guard.radio_hub.pop_outbound().expect("first radio reply");
+        let msg2 = guard.radio_hub.pop_outbound().expect("second radio reply");
+        assert!(msg1.text.contains("第1轮"));
+        assert!(msg2.text.contains("第2轮"));
+    }
+
+    // Reset warm session cleanly
+    {
+        let guard = state.lock().unwrap();
+        guard.agy_bridge.reset_session(Arc::clone(&state));
+    }
+    for _ in 0..40 {
+        let active = state.lock().unwrap().radio_hub.agy_status.active;
+        if !active {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!state.lock().unwrap().radio_hub.agy_status.active);
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .radio_hub
+            .agy_status
+            .conversation_id
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

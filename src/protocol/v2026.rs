@@ -1,6 +1,6 @@
 use crate::protocol::header::{HEADER_SIZE, read_i16};
 use crate::protocol::types::{
-    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot, LapDataPacket,
     MotionExSnapshot, MotionSnapshot, SessionSnapshot,
 };
 use crate::protocol::v2025;
@@ -31,7 +31,7 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
     v2025::parse_session(buf)
 }
 
-pub fn parse_lap_data(buf: &[u8], player_idx: usize) -> Option<LapDataSnapshot> {
+pub fn parse_lap_data(buf: &[u8], player_idx: usize) -> Option<LapDataPacket> {
     v2025::parse_lap_data(buf, player_idx, MAX_CARS_2026)
 }
 
@@ -51,16 +51,8 @@ pub fn parse_car_telemetry(buf: &[u8], player_idx: usize) -> Option<CarTelemetry
     v2025::parse_car_telemetry_common(buf, base)
 }
 
-pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusSnapshot> {
-    if player_idx >= MAX_CARS_2026 {
-        return None;
-    }
-    let min_len = HEADER_SIZE + MAX_CARS_2026 * STATUS_CAR_SIZE_2026;
-    if buf.len() < min_len {
-        return None;
-    }
-    let base = HEADER_SIZE + player_idx * STATUS_CAR_SIZE_2026;
-    v2025::parse_car_status_common(buf, base)
+pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusPacket> {
+    v2025::parse_car_status_grid(buf, player_idx, MAX_CARS_2026, STATUS_CAR_SIZE_2026)
 }
 
 pub fn parse_car_damage(buf: &[u8], player_idx: usize) -> Option<CarDamageSnapshot> {

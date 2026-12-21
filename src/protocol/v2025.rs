@@ -1,7 +1,8 @@
 use crate::protocol::header::{HEADER_SIZE, read_f32, read_i8, read_u8, read_u16, read_u32};
 use crate::protocol::types::{
-    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
-    MotionExSnapshot, MotionSnapshot, SessionSnapshot, WheelValues,
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarStatusSnapshot, CarTelemetrySnapshot,
+    GridCarLapSnapshot, GridCarStatusSnapshot, LapDataPacket, LapDataSnapshot, MotionExSnapshot,
+    MotionSnapshot, SessionSnapshot, WheelValues,
 };
 
 pub const MAX_CARS_2025: usize = 22;
@@ -99,7 +100,37 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
     })
 }
 
-pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<LapDataSnapshot> {
+fn parse_single_lap_data(buf: &[u8], base: usize) -> Option<LapDataSnapshot> {
+    let s1_ms = read_u16(buf, base + 8)? as u32;
+    let s1_min = read_u8(buf, base + 10)? as u32;
+    let s2_ms = read_u16(buf, base + 11)? as u32;
+    let s2_min = read_u8(buf, base + 13)? as u32;
+    let front_ms = read_u16(buf, base + 14)? as u32;
+    let front_min = read_u8(buf, base + 16)? as u32;
+    let leader_ms = read_u16(buf, base + 17)? as u32;
+    let leader_min = read_u8(buf, base + 19)? as u32;
+
+    Some(LapDataSnapshot {
+        last_lap_time_ms: read_u32(buf, base)?,
+        current_lap_time_ms: read_u32(buf, base + 4)?,
+        sector1_time_ms: s1_min * 60_000 + s1_ms,
+        sector2_time_ms: s2_min * 60_000 + s2_ms,
+        delta_to_car_in_front_ms: front_min * 60_000 + front_ms,
+        delta_to_race_leader_ms: leader_min * 60_000 + leader_ms,
+        lap_distance_m: read_f32(buf, base + 20)?,
+        car_position: read_u8(buf, base + 32)?,
+        current_lap_num: read_u8(buf, base + 33)?,
+        pit_status: read_u8(buf, base + 34)?,
+        num_pit_stops: read_u8(buf, base + 35)?,
+        sector: read_u8(buf, base + 36)?,
+        current_lap_invalid: read_u8(buf, base + 37)? != 0,
+        penalties_s: read_u8(buf, base + 38)?,
+        driver_status: read_u8(buf, base + 44)?,
+        result_status: read_u8(buf, base + 45)?,
+    })
+}
+
+pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<LapDataPacket> {
     if player_idx >= max_cars {
         return None;
     }
@@ -107,26 +138,33 @@ pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<
     if buf.len() < min_len {
         return None;
     }
-    let base = HEADER_SIZE + player_idx * LAP_CAR_SIZE;
-    let s1_ms = read_u16(buf, base + 8)? as u32;
-    let s1_min = read_u8(buf, base + 10)? as u32;
-    let s2_ms = read_u16(buf, base + 11)? as u32;
-    let s2_min = read_u8(buf, base + 13)? as u32;
+    let player_base = HEADER_SIZE + player_idx * LAP_CAR_SIZE;
+    let player = parse_single_lap_data(buf, player_base)?;
 
-    Some(LapDataSnapshot {
-        last_lap_time_ms: read_u32(buf, base)?,
-        current_lap_time_ms: read_u32(buf, base + 4)?,
-        sector1_time_ms: s1_min * 60_000 + s1_ms,
-        sector2_time_ms: s2_min * 60_000 + s2_ms,
-        lap_distance_m: read_f32(buf, base + 20)?,
-        current_lap_num: read_u8(buf, base + 33)?,
-        pit_status: read_u8(buf, base + 34)?,
-        num_pit_stops: read_u8(buf, base + 35)?,
-        sector: read_u8(buf, base + 36)?,
-        current_lap_invalid: read_u8(buf, base + 37)? != 0,
-        driver_status: read_u8(buf, base + 44)?,
-        result_status: read_u8(buf, base + 45)?,
-    })
+    let mut grid = Vec::with_capacity(max_cars);
+    for idx in 0..max_cars {
+        let base = HEADER_SIZE + idx * LAP_CAR_SIZE;
+        if let Some(d) = parse_single_lap_data(buf, base)
+            && d.car_position > 0
+            && d.result_status != 0
+            && d.result_status != 1
+        {
+            grid.push(GridCarLapSnapshot {
+                car_index: idx as u8,
+                car_position: d.car_position,
+                current_lap_num: d.current_lap_num,
+                last_lap_time_ms: d.last_lap_time_ms,
+                delta_to_car_in_front_ms: d.delta_to_car_in_front_ms,
+                delta_to_race_leader_ms: d.delta_to_race_leader_ms,
+                pit_status: d.pit_status,
+                num_pit_stops: d.num_pit_stops,
+                penalties_s: d.penalties_s,
+                result_status: d.result_status,
+            });
+        }
+    }
+
+    Some(LapDataPacket { player, grid })
 }
 
 pub fn parse_car_setup(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<CarSetupSnapshot> {
@@ -211,16 +249,42 @@ pub(crate) fn parse_car_telemetry_common(buf: &[u8], base: usize) -> Option<CarT
     })
 }
 
-pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusSnapshot> {
-    if player_idx >= MAX_CARS_2025 {
+pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusPacket> {
+    parse_car_status_grid(buf, player_idx, MAX_CARS_2025, STATUS_CAR_SIZE_2025)
+}
+
+pub(crate) fn parse_car_status_grid(
+    buf: &[u8],
+    player_idx: usize,
+    max_cars: usize,
+    stride: usize,
+) -> Option<CarStatusPacket> {
+    if player_idx >= max_cars {
         return None;
     }
-    let min_len = HEADER_SIZE + MAX_CARS_2025 * STATUS_CAR_SIZE_2025;
+    let min_len = HEADER_SIZE + max_cars * stride;
     if buf.len() < min_len {
         return None;
     }
-    let base = HEADER_SIZE + player_idx * STATUS_CAR_SIZE_2025;
-    parse_car_status_common(buf, base)
+    let player_base = HEADER_SIZE + player_idx * stride;
+    let player = parse_car_status_common(buf, player_base)?;
+    let mut grid = Vec::with_capacity(max_cars);
+    for idx in 0..max_cars {
+        let base = HEADER_SIZE + idx * stride;
+        if let (Some(actual), Some(visual), Some(age)) = (
+            read_u8(buf, base + 25),
+            read_u8(buf, base + 26),
+            read_u8(buf, base + 27),
+        ) {
+            grid.push(GridCarStatusSnapshot {
+                car_index: idx as u8,
+                actual_tyre_compound: actual,
+                visual_tyre_compound: visual,
+                tyres_age_laps: age,
+            });
+        }
+    }
+    Some(CarStatusPacket { player, grid })
 }
 
 /// Shared layout up to offset 50 (identical in 2025 and 2026; 2026 appends ersHarvestLimitPerLap at 50).

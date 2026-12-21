@@ -5,7 +5,7 @@ pub mod v2026;
 
 use header::{HEADER_SIZE, PacketHeader, read_u8, read_u32};
 use types::{
-    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot, LapDataPacket,
     MotionExSnapshot, MotionSnapshot, SessionSnapshot, SwoftyTrackSnapshot,
 };
 
@@ -19,15 +19,15 @@ pub const PACKET_ID_CAR_DAMAGE: u8 = 10;
 pub const PACKET_ID_MOTION_EX: u8 = 13;
 pub const PACKET_ID_SWOFTY_TRACK: u8 = 200;
 
-/// Parsed player-relevant telemetry packet.
+/// Parsed player-relevant telemetry packet (plus grid standings/tyres for strategy).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedPacket {
     Motion(PacketHeader, MotionSnapshot),
     Session(PacketHeader, SessionSnapshot),
-    LapData(PacketHeader, LapDataSnapshot),
+    LapData(PacketHeader, LapDataPacket),
     CarSetup(PacketHeader, CarSetupSnapshot),
     CarTelemetry(PacketHeader, CarTelemetrySnapshot),
-    CarStatus(PacketHeader, CarStatusSnapshot),
+    CarStatus(PacketHeader, CarStatusPacket),
     CarDamage(PacketHeader, CarDamageSnapshot),
     MotionEx(PacketHeader, MotionExSnapshot),
     SwoftyTrack(PacketHeader, SwoftyTrackSnapshot),

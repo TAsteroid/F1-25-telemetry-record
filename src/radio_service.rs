@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::agy_cli::build_agy_radio_prompt;
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, PitStrategyPatch, QueuedAiCommand};
 use crate::llm_client::query_engineer_llm;
 use crate::radio_hub::{
@@ -10,15 +11,26 @@ use crate::state::AppState;
 use crate::voice_io::synthesize_radio_wav;
 
 /// Submit a driver radio / MFD / UI question into the RadioHub.
-/// Depending on `config.engineer_mode`, this queues for MCP (Plan A) and/or spawns an async
-/// DeepSeek / OpenAI-compatible API call (Plan B) that replies directly back to team radio
-/// and executes live MFD/pit actions in-game.
+/// Depending on `config.engineer_mode`, this routes to:
+/// - `AntigravityCli`: warm persistent `agy --input-format stream-json` process (auto-wakes Antigravity + MCP)
+/// - `Both` / `DeepseekApi`: async DeepSeek / OpenAI-compatible API call
+/// - `McpOnly`: MCP inbox + SSE waiting for manual client pickup
 pub fn submit_radio_question(
     state: &Arc<Mutex<AppState>>,
     source: &str,
     prompt_text: String,
 ) -> RadioRequestRecord {
-    let (record, should_call_llm, cfg, cache_dir, summary, hotlap_csv, player_idx, voice_cmds) = {
+    let (
+        record,
+        should_call_agy,
+        should_call_llm,
+        cfg,
+        cache_dir,
+        summary,
+        hotlap_csv,
+        player_idx,
+        voice_cmds,
+    ) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let track = guard.tracker.current_track_display();
         let lap_num = guard
@@ -26,9 +38,11 @@ pub fn submit_radio_question(
             .latest_lap
             .map(|l| l.current_lap_num)
             .unwrap_or(0);
-        let will_call_llm =
-            guard.config.engineer_mode.uses_llm() && !guard.config.llm_api_key.is_empty();
-        let initial_status = if will_call_llm {
+        let will_call_agy = guard.config.engineer_mode.uses_agy_cli();
+        let will_call_llm = !will_call_agy
+            && guard.config.engineer_mode.uses_llm()
+            && !guard.config.llm_api_key.is_empty();
+        let initial_status = if will_call_agy || will_call_llm {
             RadioRequestStatus::ProcessingLlm
         } else {
             RadioRequestStatus::PendingMcp
@@ -49,6 +63,7 @@ pub fn submit_radio_question(
         guard.bump_ui_version();
         (
             rec,
+            will_call_agy,
             will_call_llm,
             cfg,
             cache_dir,
@@ -58,6 +73,22 @@ pub fn submit_radio_question(
             voice_cmds,
         )
     };
+
+    if should_call_agy {
+        let agy_prompt = build_agy_radio_prompt(&cfg, &record.id, source, &prompt_text, &summary);
+        let send_res = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .agy_bridge
+                .send_turn(record.id.clone(), agy_prompt, cfg, Arc::clone(state))
+        };
+        if let Err(err) = send_res {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.radio_hub.mark_error(&record.id, err);
+            guard.bump_ui_version();
+        }
+        return record;
+    }
 
     if should_call_llm {
         let st = Arc::clone(state);
