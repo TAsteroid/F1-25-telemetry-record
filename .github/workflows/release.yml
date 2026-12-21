@@ -1,0 +1,126 @@
+name: Build & Release Swofty Addon
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Test & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  build-windows:
+    name: Build Windows x86_64
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows release binary
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-windows
+          path: target/release/f1-ai-engineer-helper.exe
+
+  build-linux:
+    name: Build Linux x86_64
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Linux release binary
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-linux
+          path: target/release/f1-ai-engineer-helper
+
+  release:
+    name: Package & Publish Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-windows
+          path: stage/bin
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-linux
+          path: stage/bin
+
+      - name: Package .swoftyaddon archive
+        run: |
+          cp swofty.json stage/swofty.json
+          cp README.md stage/README.md
+          chmod +x stage/bin/f1-ai-engineer-helper
+          python3 - <<'PY'
+          import os, zipfile
+
+          out_archive = "tasteroid.ai-engineer-telemetry.swoftyaddon"
+          with zipfile.ZipFile(out_archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, _, files in os.walk("stage"):
+                  for fname in sorted(files):
+                      full = os.path.join(root, fname)
+                      rel = os.path.relpath(full, "stage").replace(os.sep, "/")
+                      zf.write(full, rel)
+          print(f"Packaged {out_archive}")
+          PY
+          python3 -m zipfile -l tasteroid.ai-engineer-telemetry.swoftyaddon
+          sha256sum tasteroid.ai-engineer-telemetry.swoftyaddon > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if ! git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag "$TAG_NAME"
+            git push origin "$TAG_NAME"
+          fi
+          gh release create "$TAG_NAME" \
+            tasteroid.ai-engineer-telemetry.swoftyaddon \
+            SHA256SUMS.txt \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Swofty Addon + MCP Server)" \
+            --notes "## 安装方式（Windows + Swofty Launcher）
+          1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
+          2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在当前 Profile 中启用。
+          3. 在侧边栏打开 **AI Engineer** 页面，进入 **Settings** 选择自定义遥测存储目录（默认采样率 \`5Hz\`，可切换 \`10Hz\` / \`12m\` / \`15m\`）。
+          4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式）。
+
+          ## 核心特性
+          - **双协议自动兼容**：F1 25（2025 格式 22 车）与 2026 Season Pack（2026 格式 24 车、量化 G 值）+ Swofty 自定义赛道 200 号包。
+          - **AI 友好导出**：自动维护 \`latest/summary.json\` 与 \`latest/hotlap.csv\`（含闪回自动裁剪、S3 自动推导、四轮磨损增量、全帧最高/平均胎芯温、进站/换胎/调校变更快照）及 \`sessions/\` 历史归档。
+          - **内置零依赖 MCP Server**：同时支持 Streamable HTTP（\`http://127.0.0.1:20779/mcp\`）与 Stdio（\`f1-ai-engineer-helper.exe --mcp\`），提供 6 个 AI 工程工具与 3 个资源，并内置 AI 调校指令校验与 Diff 队列。"
