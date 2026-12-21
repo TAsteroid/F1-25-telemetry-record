@@ -2,8 +2,8 @@ use crate::protocol::header::{HEADER_SIZE, read_f32, read_i8, read_u8, read_u16,
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarStatusSnapshot, CarTelemetrySnapshot,
     GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataPacket,
-    LapDataSnapshot, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, ParticipantsPacket,
-    SessionSnapshot, WheelValues,
+    LapDataSnapshot, MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID,
+    ParticipantsPacket, SessionSnapshot, WheelValues,
 };
 
 pub const MAX_CARS_2025: usize = 22;
@@ -132,7 +132,12 @@ fn parse_single_lap_data(buf: &[u8], base: usize) -> Option<LapDataSnapshot> {
     })
 }
 
-pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<LapDataPacket> {
+pub fn parse_lap_data(
+    buf: &[u8],
+    player_idx: usize,
+    max_cars: usize,
+    include_grid: bool,
+) -> Option<LapDataPacket> {
     if player_idx >= max_cars {
         return None;
     }
@@ -142,6 +147,13 @@ pub fn parse_lap_data(buf: &[u8], player_idx: usize, max_cars: usize) -> Option<
     }
     let player_base = HEADER_SIZE + player_idx * LAP_CAR_SIZE;
     let player = parse_single_lap_data(buf, player_base)?;
+
+    if !include_grid {
+        return Some(LapDataPacket {
+            player,
+            grid: Vec::new(),
+        });
+    }
 
     let mut grid = Vec::with_capacity(max_cars);
     for idx in 0..max_cars {
@@ -315,23 +327,29 @@ pub(crate) fn parse_car_status_grid(
     }
     let player_base = HEADER_SIZE + player_idx * stride;
     let player = parse_car_status_common(buf, player_base)?;
-    let mut grid = Vec::with_capacity(max_cars);
-    for idx in 0..max_cars {
+    let mut grid = [GridCarStatusSnapshot::default(); MAX_GRID_CARS];
+    let mut grid_len = 0usize;
+    for idx in 0..max_cars.min(MAX_GRID_CARS) {
         let base = HEADER_SIZE + idx * stride;
         if let (Some(actual), Some(visual), Some(age)) = (
             read_u8(buf, base + 25),
             read_u8(buf, base + 26),
             read_u8(buf, base + 27),
         ) {
-            grid.push(GridCarStatusSnapshot {
+            grid[grid_len] = GridCarStatusSnapshot {
                 car_index: idx as u8,
                 actual_tyre_compound: actual,
                 visual_tyre_compound: visual,
                 tyres_age_laps: age,
-            });
+            };
+            grid_len += 1;
         }
     }
-    Some(CarStatusPacket { player, grid })
+    Some(CarStatusPacket {
+        player,
+        grid,
+        grid_len: grid_len as u8,
+    })
 }
 
 /// Shared layout up to offset 50 (identical in 2025 and 2026; 2026 appends ersHarvestLimitPerLap at 50).

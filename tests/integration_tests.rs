@@ -1560,6 +1560,46 @@ fn race_position_and_four_rival_time_deltas_are_computed_accurately() {
         assert_eq!(tm2.relative_position, 2);
         assert_eq!(tm2.driver_name.as_deref(), Some("LECLERC"));
         assert!((tm2.delta_seconds - 2.95).abs() < 0.01);
+
+        // Scenario C: Mid-lap PacketLapData on the SAME lap (Lap 14) must NOT recompute deltas,
+        // and decode_packet_with_options(..., false) must skip parsing the rival grid entirely.
+        let mut mid_lap_buf = lap_buf.clone();
+        // Change player's front delta to 9_999ms on the same Lap 14
+        let pb = 29 + (player_idx as usize) * 57;
+        mid_lap_buf[pb + 14..pb + 16].copy_from_slice(&9_999u16.to_le_bytes());
+        if let Some(DecodedPacket::LapData(_, lp_fast)) =
+            f1_ai_engineer::protocol::decode_packet_with_options(&mid_lap_buf, false)
+        {
+            assert!(lp_fast.grid.is_empty(), "mid-lap fast decode skips grid");
+        } else {
+            panic!("expected LapData packet");
+        }
+        // Even if full grid is passed mid-lap, tracker keeps Lap 14's cached snapshot intact.
+        tracker.ingest(decode_packet(&mid_lap_buf).unwrap(), &cfg);
+        let rp_mid = tracker.build_race_position().unwrap();
+        assert_eq!(rp_mid.current_lap_num, 14);
+        assert!(
+            (rp_mid.cars_ahead[0].delta_seconds - (-1.25)).abs() < 0.01,
+            "mid-lap update must not recalculate cached Lap 14 deltas"
+        );
+
+        // Scenario D: Crossing into Lap 15 refreshes all rival & teammate deltas once for Lap 15.
+        let mut lap15_buf = mid_lap_buf;
+        for (idx, ..) in grid_specs {
+            let b = 29 + idx * 57;
+            lap15_buf[b + 33] = 15; // advance to Lap 15
+        }
+        assert_eq!(
+            f1_ai_engineer::protocol::peek_lap_data_key(&lap15_buf),
+            Some((777, 15))
+        );
+        tracker.ingest(decode_packet(&lap15_buf).unwrap(), &cfg);
+        let rp15 = tracker.build_race_position().unwrap();
+        assert_eq!(rp15.current_lap_num, 15);
+        assert!(
+            (rp15.cars_ahead[0].delta_seconds - (-9.999)).abs() < 0.01,
+            "crossing into Lap 15 should refresh cached deltas"
+        );
     }
 }
 

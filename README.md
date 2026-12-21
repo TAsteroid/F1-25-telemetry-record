@@ -14,9 +14,9 @@
   1. **环境与当前调校**（进站/换胎/调校变动及天气/安全车变化时自动刷新）：赛道、实时天气、赛道/空气温度、**未来天气预报（`weather_forecast`，含未来分钟偏移、降雨概率 `rain_percentage`、温变趋势及预报准确度）**、安全车/虚拟安全车状态、游戏预测进站窗口，以及完整 `PacketCarSetupData` 整包。
   2. **轮胎与底盘诊断**：四轮表温/胎芯温、刹车温度、`wheelSlipRatio`、`wheelSlipAngle`、`suspensionPosition`、`frontAeroHeight`、`rearAeroHeight`（所有四轮字段显式展开为 `rl/rr/fl/fr`）。
   3. **车手输入与弯道动态**（按 `lapDistance` 对齐，支持闪回自动裁剪）：`speed`、`throttle`、`brake`、`steer`、`gear`、`drs`、`gForceLateral`、`gForceLongitudinal`、单圈时间与分段成绩。
-  4. **正赛策略、排名、前后车距与队友差距（v0.3.1 增强）**：
+  4. **正赛策略、排名、前后车距与队友差距（v0.3.2 按圈低开销快照）**：
      - 过终点线自动结算 S1/S2/自动推导 S3、四轮磨损与单圈磨损增量、全帧最高/平均胎芯温、轮胎配方与胎龄、剩余油量/油量圈数、ERS 电量与部署模式，以及每圈排名与车距演化；
-     - **实时排名、前后两位与队友时间差（`race_position`）**：导出当前名次、与领跑者差距、**前两位（P-1 / P-2）与后两位（P+1 / P+2）**，以及**队友（`teammate`，自动按 `PacketParticipantsData` 车队 ID 识别，不限名次距离）** 的带符号时间差（`delta_seconds`）、车手名、轮胎配方/胎龄、进站状态与罚时，方便 AI 精准规划 Undercut / Overcut、双车进站防叠车与分叉策略。
+     - **每圈一次排名、前后两位与队友时间差（`race_position`）**：**仅在每圈过线时计算一次**（圈中 60Hz 帧完全跳过其他 21/23 车解析与排序，零额外性能开销），导出当前名次、与领跑者差距、**前两位（P-1 / P-2）与后两位（P+1 / P+2）**，以及**队友（`teammate`，自动按 `PacketParticipantsData` 车队 ID 识别，不限名次距离）** 的带符号时间差（`delta_seconds`）、车手名、轮胎配方/胎龄、进站状态与罚时，方便 AI 精准规划 Undercut / Overcut、双车进站防叠车与分叉策略。
 - **可配置降采样 & 自定义存储目录**：
   - 默认 **5Hz**（约 400–450 行/圈），可在 Settings 中切换 `5hz` / `10hz` / `distance_12m` / `distance_15m`。
   - 支持在 Settings 中通过 **Windows 原生文件夹选择弹窗** 自定义存储路径。

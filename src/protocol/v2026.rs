@@ -33,8 +33,8 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
     v2025::parse_session(buf)
 }
 
-pub fn parse_lap_data(buf: &[u8], player_idx: usize) -> Option<LapDataPacket> {
-    v2025::parse_lap_data(buf, player_idx, MAX_CARS_2026)
+pub fn parse_lap_data(buf: &[u8], player_idx: usize, include_grid: bool) -> Option<LapDataPacket> {
+    v2025::parse_lap_data(buf, player_idx, MAX_CARS_2026, include_grid)
 }
 
 /// F1 25 2026 Season Pack `PacketParticipantsData` (Packet ID 4, 24 cars * 60B):

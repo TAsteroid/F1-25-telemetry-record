@@ -38,6 +38,12 @@ pub enum DecodedPacket {
 
 /// Decode a raw UDP datagram from F1 25 (format 2025) or F1 25 2026 Season Pack (format 2026).
 pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
+    decode_packet_with_options(buf, true)
+}
+
+/// Decode a raw UDP datagram, optionally skipping full-grid `PacketLapData` parsing on mid-lap frames
+/// (only the player car's 57 bytes are parsed at 60Hz; all 22/24 cars are parsed once per lap).
+pub fn decode_packet_with_options(buf: &[u8], include_lap_grid: bool) -> Option<DecodedPacket> {
     let hdr = PacketHeader::parse(buf)?;
     let player_idx = hdr.player_car_index as usize;
 
@@ -51,8 +57,10 @@ pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
                 v2025::parse_motion(buf, player_idx).map(|m| DecodedPacket::Motion(hdr, m))
             }
             PACKET_ID_SESSION => v2025::parse_session(buf).map(|s| DecodedPacket::Session(hdr, s)),
-            PACKET_ID_LAP_DATA => v2025::parse_lap_data(buf, player_idx, v2025::MAX_CARS_2025)
-                .map(|l| DecodedPacket::LapData(hdr, l)),
+            PACKET_ID_LAP_DATA => {
+                v2025::parse_lap_data(buf, player_idx, v2025::MAX_CARS_2025, include_lap_grid)
+                    .map(|l| DecodedPacket::LapData(hdr, l))
+            }
             PACKET_ID_PARTICIPANTS => {
                 v2025::parse_participants(buf).map(|p| DecodedPacket::Participants(hdr, p))
             }
@@ -75,9 +83,8 @@ pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
                 v2026::parse_motion(buf, player_idx).map(|m| DecodedPacket::Motion(hdr, m))
             }
             PACKET_ID_SESSION => v2026::parse_session(buf).map(|s| DecodedPacket::Session(hdr, s)),
-            PACKET_ID_LAP_DATA => {
-                v2026::parse_lap_data(buf, player_idx).map(|l| DecodedPacket::LapData(hdr, l))
-            }
+            PACKET_ID_LAP_DATA => v2026::parse_lap_data(buf, player_idx, include_lap_grid)
+                .map(|l| DecodedPacket::LapData(hdr, l)),
             PACKET_ID_PARTICIPANTS => {
                 v2026::parse_participants(buf).map(|p| DecodedPacket::Participants(hdr, p))
             }
@@ -99,6 +106,19 @@ pub fn decode_packet(buf: &[u8]) -> Option<DecodedPacket> {
         },
         _ => None,
     }
+}
+
+/// Fast 1-byte peek of `(session_uid, player_current_lap_num)` on a raw `PacketLapData` datagram
+/// so the UDP loop can request full-grid decoding strictly once per lap (zero allocations mid-lap).
+pub fn peek_lap_data_key(buf: &[u8]) -> Option<(u64, u8)> {
+    if buf.len() < HEADER_SIZE || buf[6] != PACKET_ID_LAP_DATA {
+        return None;
+    }
+    let player_idx = buf[27] as usize;
+    let lap_num_offset = HEADER_SIZE + player_idx * v2025::LAP_CAR_SIZE + 33;
+    let lap_num = *buf.get(lap_num_offset)?;
+    let session_uid = u64::from_le_bytes(buf[7..15].try_into().ok()?);
+    Some((session_uid, lap_num))
 }
 
 /// Parse Swofty Core's custom Track packet (ID 200, 98 bytes).

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::command_bridge::poll_pending_command_file;
 use crate::exporter::export_telemetry;
-use crate::protocol::decode_packet;
+use crate::protocol::{decode_packet_with_options, peek_lap_data_key};
 use crate::state::AppState;
 
 /// Background UDP receiver (with optional packet forwarding & periodic command-file polling).
@@ -38,17 +38,25 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
     let mut active_port: Option<u16> = None;
     let mut socket: Option<UdpSocket> = None;
     let mut buf = [0u8; 4096];
-    let mut last_cmd_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_periodic_check = Instant::now() - Duration::from_secs(10);
+    let mut desired_port: u16 = 20777;
+    let mut forward_addr = String::new();
+    // Tracks the `(session_uid, lap_num)` for which full-grid rival/teammate deltas were already parsed.
+    let mut last_grid_lap_key: Option<(u64, u8)> = None;
 
     while !stop.load(Ordering::Relaxed) {
-        let (desired_port, forward_addr, watch_cmd_file) = {
-            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.config.udp_port,
-                guard.config.udp_forward_addr.clone(),
-                guard.config.watch_command_file,
-            )
-        };
+        // Refresh UDP port/forward settings and poll command file once per second (not per packet).
+        if last_periodic_check.elapsed() >= Duration::from_secs(1) {
+            last_periodic_check = Instant::now();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            desired_port = guard.config.udp_port;
+            forward_addr = guard.config.udp_forward_addr.clone();
+            if guard.config.watch_command_file
+                && let Ok(true) = poll_pending_command_file(&mut guard)
+            {
+                guard.bump_ui_version();
+            }
+        }
 
         // Rebind if port changed or socket isn't bound yet.
         if active_port != Some(desired_port) || socket.is_none() {
@@ -74,15 +82,6 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
             }
         }
 
-        // Poll `<export_dir>/commands/pending_setup.json` once per second if enabled.
-        if watch_cmd_file && last_cmd_poll.elapsed() >= Duration::from_secs(1) {
-            last_cmd_poll = Instant::now();
-            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(true) = poll_pending_command_file(&mut guard) {
-                guard.bump_ui_version();
-            }
-        }
-
         let Some(sock) = socket.as_ref() else {
             continue;
         };
@@ -93,12 +92,35 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                     let _ = sock.send_to(&buf[..len], &forward_addr);
                 }
 
-                if let Some(decoded) = decode_packet(&buf[..len]) {
+                // Only parse all 22/24 cars in PacketLapData once per lap; mid-lap 60Hz frames
+                // parse solely the player's 57 bytes with zero grid allocations or sorting.
+                let lap_key = peek_lap_data_key(&buf[..len]);
+                let include_lap_grid = match lap_key {
+                    Some((uid, lap_num)) => {
+                        lap_num > 0 && last_grid_lap_key != Some((uid, lap_num))
+                    }
+                    None => false,
+                };
+
+                if let Some(decoded) = decode_packet_with_options(&buf[..len], include_lap_grid) {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    let cfg = guard.config.clone();
-                    let data_dir = guard.data_dir.clone();
-                    let trigger = guard.tracker.ingest(decoded, &cfg);
+                    let trigger = {
+                        let AppState {
+                            tracker, config, ..
+                        } = &mut *guard;
+                        tracker.ingest(decoded, config)
+                    };
+                    if include_lap_grid
+                        && let Some((uid, lap_num)) = lap_key
+                        && guard.tracker.last_race_position_lap() == Some(lap_num)
+                    {
+                        last_grid_lap_key = Some((uid, lap_num));
+                    } else if guard.tracker.last_race_position_lap().is_none() {
+                        last_grid_lap_key = None;
+                    }
                     if trigger.export_summary || trigger.export_hotlap {
+                        let cfg = guard.config.clone();
+                        let data_dir = guard.data_dir.clone();
                         match export_telemetry(
                             &mut guard.tracker,
                             &cfg,

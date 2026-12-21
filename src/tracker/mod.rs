@@ -9,9 +9,10 @@ use crate::protocol::DecodedPacket;
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot,
     GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataSnapshot,
-    MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, SessionSnapshot, WeatherForecastSample,
-    actual_tyre_compound_name, forecast_accuracy_name, pit_status_name, safety_car_status_name,
-    session_type_name, session_type_short, track_name, visual_tyre_compound_name, weather_name,
+    MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, SessionSnapshot,
+    WeatherForecastSample, actual_tyre_compound_name, forecast_accuracy_name, pit_status_name,
+    safety_car_status_name, session_type_name, session_type_short, track_name,
+    visual_tyre_compound_name, weather_name,
 };
 use crate::tracker::downsample::{LapTraceBuffer, TraceSample, render_trace_csv};
 use crate::tracker::stats::{ActiveLapAccumulator, CompletedLap, LapSummaryRecord};
@@ -151,14 +152,14 @@ pub struct TelemetryTracker {
     pub selected_hotlap_override: Option<u8>,
 
     pub latest_lap: Option<LapDataSnapshot>,
-    pub latest_grid_laps: Vec<GridCarLapSnapshot>,
     pub latest_participants: Vec<GridParticipantSnapshot>,
     pub latest_telemetry: Option<CarTelemetrySnapshot>,
     pub latest_motion: Option<MotionSnapshot>,
     pub latest_motion_ex: Option<MotionExSnapshot>,
     pub latest_status: Option<CarStatusSnapshot>,
-    pub latest_grid_status: Vec<GridCarStatusSnapshot>,
     pub latest_damage: Option<CarDamageSnapshot>,
+    /// Per-lap cached race position, P-2..P+2 rival deltas, and teammate delta (updated once per lap).
+    pub cached_race_position: Option<RacePositionExport>,
 
     pub packets_received: u64,
     pub last_packet_utc: Option<DateTime<Utc>>,
@@ -170,6 +171,12 @@ pub struct TelemetryTracker {
     last_tyre_compound: Option<u8>,
     last_tyre_age: Option<u8>,
     initial_setup_exported: bool,
+    last_race_pos_lap: Option<u8>,
+    last_race_pos_player_lap: Option<LapDataSnapshot>,
+    last_race_pos_grid_laps: Vec<GridCarLapSnapshot>,
+    latest_grid_status: [GridCarStatusSnapshot; MAX_GRID_CARS],
+    latest_grid_status_len: u8,
+    grid_status_received: bool,
 }
 
 impl Default for TelemetryTracker {
@@ -191,14 +198,13 @@ impl TelemetryTracker {
             completed_laps: Vec::new(),
             selected_hotlap_override: None,
             latest_lap: None,
-            latest_grid_laps: Vec::new(),
             latest_participants: Vec::new(),
             latest_telemetry: None,
             latest_motion: None,
             latest_motion_ex: None,
             latest_status: None,
-            latest_grid_status: Vec::new(),
             latest_damage: None,
+            cached_race_position: None,
             packets_received: 0,
             last_packet_utc: None,
             player_car_index: 0,
@@ -208,6 +214,12 @@ impl TelemetryTracker {
             last_tyre_compound: None,
             last_tyre_age: None,
             initial_setup_exported: false,
+            last_race_pos_lap: None,
+            last_race_pos_player_lap: None,
+            last_race_pos_grid_laps: Vec::new(),
+            latest_grid_status: [GridCarStatusSnapshot::default(); MAX_GRID_CARS],
+            latest_grid_status_len: 0,
+            grid_status_received: false,
         }
     }
 
@@ -289,7 +301,15 @@ impl TelemetryTracker {
                 }
             }
             DecodedPacket::Participants(_, p) => {
-                self.latest_participants = p.participants;
+                if self.latest_participants != p.participants {
+                    self.latest_participants = p.participants;
+                    // One-time backfill if Participants arrived right after Lap 1's initial LapData.
+                    if self.cached_race_position.is_some()
+                        && let Some(snap_lap) = self.last_race_pos_player_lap
+                    {
+                        self.cached_race_position = self.compute_race_position(snap_lap);
+                    }
+                }
             }
             DecodedPacket::Session(_, s) => {
                 let first_session = self.session.is_none();
@@ -342,6 +362,16 @@ impl TelemetryTracker {
             DecodedPacket::CarStatus(_, st_pkt) => {
                 let st = st_pkt.player;
                 self.latest_grid_status = st_pkt.grid;
+                self.latest_grid_status_len = st_pkt.grid_len;
+                if !self.grid_status_received && st_pkt.grid_len > 0 {
+                    self.grid_status_received = true;
+                    // One-time backfill if CarStatus arrived after Lap 1's initial LapData.
+                    if self.cached_race_position.is_some()
+                        && let Some(snap_lap) = self.last_race_pos_player_lap
+                    {
+                        self.cached_race_position = self.compute_race_position(snap_lap);
+                    }
+                }
                 let compound_changed = self.last_tyre_compound.is_some_and(|prev| {
                     prev != st.actual_tyre_compound && st.actual_tyre_compound != 0
                 });
@@ -367,7 +397,6 @@ impl TelemetryTracker {
             }
             DecodedPacket::LapData(_, lap_pkt) => {
                 let lap = lap_pkt.player;
-                self.latest_grid_laps = lap_pkt.grid;
                 // Detect pit lane entry / exit transitions.
                 if let Some(prev_pit) = self.last_pit_status {
                     if prev_pit == 0 && lap.pit_status > 0 {
@@ -424,6 +453,19 @@ impl TelemetryTracker {
                         );
                     }
                     Some(_) => {}
+                }
+
+                // Compute rival & teammate time deltas strictly ONCE per lap (on start/finish
+                // crossing or first valid grid frame of the session), avoiding 60Hz work.
+                let need_lap_delta_snapshot = lap.car_position > 0
+                    && !lap_pkt.grid.is_empty()
+                    && (self.cached_race_position.is_none()
+                        || self.last_race_pos_lap != Some(lap.current_lap_num));
+                if need_lap_delta_snapshot {
+                    self.last_race_pos_lap = Some(lap.current_lap_num);
+                    self.last_race_pos_player_lap = Some(lap);
+                    self.last_race_pos_grid_laps = lap_pkt.grid;
+                    self.cached_race_position = self.compute_race_position(lap);
                 }
 
                 self.latest_lap = Some(lap);
@@ -601,16 +643,26 @@ impl TelemetryTracker {
         self.trace_buf.len()
     }
 
-    /// Compute current race position, signed time deltas to the 2 cars ahead (P-1, P-2),
+    /// Return the lap number for which `cached_race_position` was last computed.
+    pub fn last_race_position_lap(&self) -> Option<u8> {
+        self.last_race_pos_lap
+    }
+
+    /// Return the cached per-lap race position, P-2..P+2 rival deltas, and teammate delta
+    /// (O(1) read — recomputed strictly once per lap when crossing the start/finish line).
+    pub fn build_race_position(&self) -> Option<RacePositionExport> {
+        self.cached_race_position.clone()
+    }
+
+    /// Compute race position, signed time deltas to the 2 cars ahead (P-1, P-2),
     /// 2 cars behind (P+1, P+2), and the player's teammate (at any grid position),
     /// enriched with driver name, tyre compound, age, and pit status.
-    pub fn build_race_position(&self) -> Option<RacePositionExport> {
-        let player = self.latest_lap?;
+    fn compute_race_position(&self, player: LapDataSnapshot) -> Option<RacePositionExport> {
         if player.car_position == 0 {
             return None;
         }
 
-        let mut sorted = self.latest_grid_laps.clone();
+        let mut sorted = self.last_race_pos_grid_laps.clone();
         sorted.sort_by_key(|c| c.car_position);
 
         let find_by_pos = |pos: u8| -> Option<GridCarLapSnapshot> {
@@ -622,6 +674,9 @@ impl TelemetryTracker {
                 .iter()
                 .find(|p| p.car_index == car_idx)
         };
+
+        let grid_status_slice =
+            &self.latest_grid_status[..(self.latest_grid_status_len as usize).min(MAX_GRID_CARS)];
 
         // Identify the active teammate among cars actually running in `sorted` (avoids matching
         // zero-filled inactive participant slots when the player is on team_id 0).
@@ -700,8 +755,7 @@ impl TelemetryTracker {
         };
 
         let make_rival = |rel: i8, car: GridCarLapSnapshot, signed_ms: i64| -> RivalGapEntry {
-            let st = self
-                .latest_grid_status
+            let st = grid_status_slice
                 .iter()
                 .find(|s| s.car_index == car.car_index);
             let part = find_participant(car.car_index);

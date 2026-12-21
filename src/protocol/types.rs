@@ -206,8 +206,11 @@ pub struct CarStatusSnapshot {
     pub ers_deploy_mode: u8,
 }
 
+/// Maximum grid car slots across F1 25 (22) and F1 2026 Season Pack (24).
+pub const MAX_GRID_CARS: usize = 24;
+
 /// Lightweight per-car tyre compound/age across the grid (for rival pit strategy context).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GridCarStatusSnapshot {
     pub car_index: u8,
     pub actual_tyre_compound: u8,
@@ -215,11 +218,12 @@ pub struct GridCarStatusSnapshot {
     pub tyres_age_laps: u8,
 }
 
-/// Full parsed `PacketCarStatusData` carrying player detail plus all grid tyre states.
-#[derive(Debug, Clone, PartialEq)]
+/// Full parsed `PacketCarStatusData` carrying player detail plus fixed-size grid tyre states (zero heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarStatusPacket {
     pub player: CarStatusSnapshot,
-    pub grid: Vec<GridCarStatusSnapshot>,
+    pub grid: [GridCarStatusSnapshot; MAX_GRID_CARS],
+    pub grid_len: u8,
 }
 
 pub fn pit_status_name(id: u8) -> &'static str {

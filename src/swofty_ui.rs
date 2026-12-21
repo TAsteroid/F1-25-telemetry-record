@@ -498,7 +498,10 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
         }
         out.push(json!({
             "card": {
-                "title": "Race Position, Rival Gaps (P-2 .. P+2) & Teammate",
+                "title": format!(
+                    "Race Position, Rival Gaps & Teammate (Lap {} Snapshot)",
+                    rp.current_lap_num
+                ),
                 "blocks": [{ "facts": gap_facts }]
             }
         }));
