@@ -20,6 +20,21 @@ impl<T: Copy> WheelValues<T> {
     }
 }
 
+/// Single upcoming weather forecast sample from `PacketSessionData`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeatherForecastSample {
+    pub session_type_id: u8,
+    pub session_type: String,
+    pub time_offset_min: u8,
+    pub weather_id: u8,
+    pub weather: String,
+    pub track_temperature_c: i8,
+    pub track_temp_change: String,
+    pub air_temperature_c: i8,
+    pub air_temp_change: String,
+    pub rain_percentage: u8,
+}
+
 /// Normalized `PacketSessionData` fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
@@ -34,6 +49,12 @@ pub struct SessionSnapshot {
     pub pit_speed_limit_kph: u8,
     pub game_paused: bool,
     pub is_spectating: bool,
+    pub safety_car_status_id: u8,
+    pub forecast_accuracy_id: u8,
+    pub weather_forecast: Vec<WeatherForecastSample>,
+    pub pit_stop_window_ideal_lap: u8,
+    pub pit_stop_window_latest_lap: u8,
+    pub pit_stop_rejoin_position: u8,
 }
 
 /// Full normalized `PacketCarSetupData` for the player's car.
@@ -313,6 +334,33 @@ pub fn ers_deploy_mode_name(id: u8) -> &'static str {
         1 => "Medium",
         2 => "Hotlap",
         3 => "Overtake",
+        _ => "Unknown",
+    }
+}
+
+pub fn safety_car_status_name(id: u8) -> &'static str {
+    match id {
+        0 => "None",
+        1 => "Full Safety Car",
+        2 => "Virtual Safety Car",
+        3 => "Formation Lap",
+        _ => "Unknown",
+    }
+}
+
+pub fn temp_change_name(id: i8) -> &'static str {
+    match id {
+        0 => "up",
+        1 => "down",
+        2 => "no_change",
+        _ => "unknown",
+    }
+}
+
+pub fn forecast_accuracy_name(id: u8) -> &'static str {
+    match id {
+        0 => "Perfect",
+        1 => "Approximate",
         _ => "Unknown",
     }
 }

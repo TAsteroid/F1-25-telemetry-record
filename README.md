@@ -11,7 +11,7 @@
 - **Swofty Launcher 原生托管**：在 Addons 页面一键安装/启停，随启动器自动后台监听 UDP，侧边栏自带 **AI Engineer** 实时面板（`Live` / `Laps & Hotlap` / `AI Commands` / `Settings`）。不修改 `F1_25.exe`、不影响存档、不随游戏小更新失效。
 - **双协议自动兼容**：无缝解析 F1 25（`2025` 格式，22 车）与 2026 Season Pack（`2026` 格式，24 车、量化 `int16` G 值），自动识别 Swofty 自定义赛道名。
 - **四类核心遥测全覆盖**：
-  1. **环境与当前调校**（进站/换胎/调校变动自动记录）：赛道、天气、赛道/空气温度，以及完整 `PacketCarSetupData` 整包。
+  1. **环境与当前调校**（进站/换胎/调校变动及天气/安全车变化时自动刷新）：赛道、实时天气、赛道/空气温度、**未来天气预报（`weather_forecast`，含未来分钟偏移、降雨概率 `rain_percentage`、温变趋势及预报准确度）**、安全车/虚拟安全车状态、游戏预测进站窗口，以及完整 `PacketCarSetupData` 整包。
   2. **轮胎与底盘诊断**：四轮表温/胎芯温、刹车温度、`wheelSlipRatio`、`wheelSlipAngle`、`suspensionPosition`、`frontAeroHeight`、`rearAeroHeight`（所有四轮字段显式展开为 `rl/rr/fl/fr`）。
   3. **车手输入与弯道动态**（按 `lapDistance` 对齐，支持闪回自动裁剪）：`speed`、`throttle`、`brake`、`steer`、`gear`、`drs`、`gForceLateral`、`gForceLongitudinal`、单圈时间与分段成绩。
   4. **正赛策略与损耗**（过终点线自动结算）：S1/S2/自动推导 S3、四轮磨损与单圈磨损增量、全帧最高/平均胎芯温、轮胎配方与胎龄、剩余油量/油量圈数、ERS 电量与部署模式。

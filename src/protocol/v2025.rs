@@ -34,6 +34,50 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
         return None;
     }
     let base = HEADER_SIZE;
+
+    // Offsets from `base` (identical in 2025 and 2026 formats):
+    // 19..124: m_marshalZones[21] (21 * 5B = 105B)
+    // 124: m_safetyCarStatus (u8)
+    // 125: m_networkGame (u8)
+    // 126: m_numWeatherForecastSamples (u8)
+    // 127..639: m_weatherForecastSamples[64] (64 * 8B = 512B)
+    // 639: m_forecastAccuracy (u8)
+    // 653: m_pitStopWindowIdealLap (u8)
+    // 654: m_pitStopWindowLatestLap (u8)
+    // 655: m_pitStopRejoinPosition (u8)
+    let safety_car_status_id = read_u8(buf, base + 124).unwrap_or(0);
+    let forecast_accuracy_id = read_u8(buf, base + 639).unwrap_or(0);
+    let pit_stop_window_ideal_lap = read_u8(buf, base + 653).unwrap_or(0);
+    let pit_stop_window_latest_lap = read_u8(buf, base + 654).unwrap_or(0);
+    let pit_stop_rejoin_position = read_u8(buf, base + 655).unwrap_or(0);
+
+    let mut weather_forecast = Vec::new();
+    if let Some(raw_count) = read_u8(buf, base + 126) {
+        let count = (raw_count as usize).min(64);
+        for i in 0..count {
+            let s = base + 127 + i * 8;
+            if s + 8 > buf.len() {
+                break;
+            }
+            let sess_type_id = buf[s];
+            let w_id = buf[s + 2];
+            weather_forecast.push(crate::protocol::types::WeatherForecastSample {
+                session_type_id: sess_type_id,
+                session_type: crate::protocol::types::session_type_name(sess_type_id).to_string(),
+                time_offset_min: buf[s + 1],
+                weather_id: w_id,
+                weather: crate::protocol::types::weather_name(w_id).to_string(),
+                track_temperature_c: buf[s + 3] as i8,
+                track_temp_change: crate::protocol::types::temp_change_name(buf[s + 4] as i8)
+                    .to_string(),
+                air_temperature_c: buf[s + 5] as i8,
+                air_temp_change: crate::protocol::types::temp_change_name(buf[s + 6] as i8)
+                    .to_string(),
+                rain_percentage: buf[s + 7],
+            });
+        }
+    }
+
     Some(SessionSnapshot {
         weather_id: read_u8(buf, base)?,
         track_temperature_c: read_i8(buf, base + 1)?,
@@ -46,6 +90,12 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
         pit_speed_limit_kph: read_u8(buf, base + 13)?,
         game_paused: read_u8(buf, base + 14)? != 0,
         is_spectating: read_u8(buf, base + 15)? != 0,
+        safety_car_status_id,
+        forecast_accuracy_id,
+        weather_forecast,
+        pit_stop_window_ideal_lap,
+        pit_stop_window_latest_lap,
+        pit_stop_rejoin_position,
     })
 }
 

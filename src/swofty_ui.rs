@@ -7,8 +7,8 @@ use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_f
 use crate::config::{HotlapSelectionMode, SamplingMode};
 use crate::exporter::{export_telemetry, write_mcp_config_example};
 use crate::protocol::types::{
-    actual_tyre_compound_name, ers_deploy_mode_name, format_lap_time_ms, session_type_name,
-    visual_tyre_compound_name, weather_name,
+    actual_tyre_compound_name, ers_deploy_mode_name, forecast_accuracy_name, format_lap_time_ms,
+    safety_car_status_name, session_type_name, visual_tyre_compound_name, weather_name,
 };
 use crate::state::AppState;
 
@@ -98,12 +98,23 @@ impl UiController {
             ),
         };
 
+        let mut hero_pills = vec![udp_pill, mcp_pill];
+        if let Some(s) = &guard.tracker.session
+            && (s.safety_car_status_id == 1 || s.safety_car_status_id == 2)
+        {
+            hero_pills.push(json!({
+                "text": safety_car_status_name(s.safety_car_status_id),
+                "tone": "warn",
+                "icon": "triangle-alert"
+            }));
+        }
+
         let hero = json!({
             "hero": {
                 "title": track_title,
                 "subtitle": subtitle_line,
                 "art": { "monogram": "F1" },
-                "pills": [udp_pill, mcp_pill],
+                "pills": hero_pills,
                 "facts": [
                     { "label": "Export Dir", "value": export_dir.display().to_string() },
                     { "label": "Sampling", "value": cfg.sampling_mode.as_str() },
@@ -378,7 +389,64 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
         }
     });
 
-    vec![tiles, grid]
+    let mut out = vec![tiles, grid];
+
+    if let Some(s) = &guard.tracker.session {
+        let mut strategy_facts = vec![json!({
+            "label": "Safety Car / Track Status",
+            "value": safety_car_status_name(s.safety_car_status_id)
+        })];
+
+        if s.pit_stop_window_ideal_lap > 0 || s.pit_stop_window_latest_lap > 0 {
+            strategy_facts.push(json!({
+                "label": "Game Pit Window",
+                "value": format!(
+                    "Ideal Lap {} · Latest Lap {} · Rejoin P{}",
+                    s.pit_stop_window_ideal_lap,
+                    s.pit_stop_window_latest_lap,
+                    s.pit_stop_rejoin_position
+                )
+            }));
+        }
+
+        let current_sess_forecast: Vec<_> = s
+            .weather_forecast
+            .iter()
+            .filter(|f| f.session_type_id == s.session_type_id)
+            .take(6)
+            .collect();
+        let display_forecast: Vec<_> = if current_sess_forecast.is_empty() {
+            s.weather_forecast.iter().take(6).collect()
+        } else {
+            current_sess_forecast
+        };
+
+        if !display_forecast.is_empty() {
+            let line = display_forecast
+                .iter()
+                .map(|f| {
+                    format!(
+                        "+{}m {} ({}% rain, {}°C)",
+                        f.time_offset_min, f.weather, f.rain_percentage, f.track_temperature_c
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("  →  ");
+            strategy_facts.push(json!({
+                "label": format!("Weather Forecast ({})", forecast_accuracy_name(s.forecast_accuracy_id)),
+                "value": line
+            }));
+        }
+
+        out.push(json!({
+            "card": {
+                "title": "Race Weather Forecast & Strategy Context",
+                "blocks": [{ "facts": strategy_facts }]
+            }
+        }));
+    }
+
+    out
 }
 
 fn build_laps_tab(guard: &AppState) -> Vec<Value> {

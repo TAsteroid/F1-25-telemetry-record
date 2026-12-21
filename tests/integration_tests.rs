@@ -68,11 +68,22 @@ fn write_header(
 }
 
 fn build_session_packet(format: u16, session_uid: u64, track_id: i8, track_temp: i8) -> Vec<u8> {
+    build_session_packet_with_weather(format, session_uid, track_id, 1, track_temp, 0)
+}
+
+fn build_session_packet_with_weather(
+    format: u16,
+    session_uid: u64,
+    track_id: i8,
+    weather_id: u8,
+    track_temp: i8,
+    safety_car: u8,
+) -> Vec<u8> {
     let size = if format == 2026 { 926 } else { 753 };
     let mut buf = vec![0u8; size];
     write_header(&mut buf, format, PACKET_ID_SESSION, session_uid, 1.0, 1, 0);
     let b = HEADER_SIZE;
-    buf[b] = 1; // Light Cloud
+    buf[b] = weather_id;
     buf[b + 1] = track_temp as u8;
     buf[b + 2] = 23u8; // air temp 23C
     buf[b + 3] = 26; // total laps
@@ -80,6 +91,36 @@ fn build_session_packet(format: u16, session_uid: u64, track_id: i8, track_temp:
     buf[b + 6] = 15; // Race
     buf[b + 7] = track_id as u8;
     buf[b + 13] = 80; // pit speed limit
+    // Safety car status at base + 124
+    buf[b + 124] = safety_car;
+    // Weather forecast: 2 samples at base + 126 / base + 127
+    buf[b + 126] = 2;
+    // Sample 0: +10m Light Rain, track 31C (down), air 21C (down), rain 65%
+    let s0 = b + 127;
+    buf[s0] = 15; // Race
+    buf[s0 + 1] = 10; // +10 min
+    buf[s0 + 2] = 3; // Light Rain
+    buf[s0 + 3] = 31u8;
+    buf[s0 + 4] = 1; // down
+    buf[s0 + 5] = 21u8;
+    buf[s0 + 6] = 1; // down
+    buf[s0 + 7] = 65; // 65% rain
+    // Sample 1: +20m Heavy Rain, track 27C (down), air 19C (down), rain 90%
+    let s1 = b + 127 + 8;
+    buf[s1] = 15;
+    buf[s1 + 1] = 20;
+    buf[s1 + 2] = 4; // Heavy Rain
+    buf[s1 + 3] = 27u8;
+    buf[s1 + 4] = 1;
+    buf[s1 + 5] = 19u8;
+    buf[s1 + 6] = 1;
+    buf[s1 + 7] = 90;
+    // Forecast accuracy at base + 639 (0 = Perfect)
+    buf[b + 639] = 0;
+    // Pit stop window at base + 653..656
+    buf[b + 653] = 11; // ideal lap
+    buf[b + 654] = 14; // latest lap
+    buf[b + 655] = 7; // rejoin P7
     buf
 }
 
@@ -415,6 +456,29 @@ fn decodes_both_2025_and_2026_formats_and_swofty_track() {
         }
         other => panic!("unexpected: {other:?}"),
     }
+
+    // Verify weather forecast, safety car, and pit window decode identically in 2025 & 2026
+    for fmt in [2025u16, 2026u16] {
+        let sess_pkt = build_session_packet_with_weather(fmt, 99, 7, 3, 30, 2);
+        match decode_packet(&sess_pkt).unwrap() {
+            DecodedPacket::Session(_, s) => {
+                assert_eq!(s.weather_id, 3);
+                assert_eq!(s.safety_car_status_id, 2);
+                assert_eq!(s.forecast_accuracy_id, 0);
+                assert_eq!(s.weather_forecast.len(), 2);
+                assert_eq!(s.weather_forecast[0].time_offset_min, 10);
+                assert_eq!(s.weather_forecast[0].weather, "Light Rain");
+                assert_eq!(s.weather_forecast[0].rain_percentage, 65);
+                assert_eq!(s.weather_forecast[1].time_offset_min, 20);
+                assert_eq!(s.weather_forecast[1].weather, "Heavy Rain");
+                assert_eq!(s.weather_forecast[1].rain_percentage, 90);
+                assert_eq!(s.pit_stop_window_ideal_lap, 11);
+                assert_eq!(s.pit_stop_window_latest_lap, 14);
+                assert_eq!(s.pit_stop_rejoin_position, 7);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -612,7 +676,21 @@ fn tracker_handles_5hz_downsampling_flashback_pit_and_valid_hotlap_selection() {
         &cfg,
     );
 
+    // Mid-race rain onset + VSC should trigger immediate summary.json export.
+    let trig_sc = tracker.ingest(
+        decode_packet(&build_session_packet_with_weather(2025, uid, 7, 3, 29, 2)).unwrap(),
+        &cfg,
+    );
+    assert!(trig_sc.export_summary);
+
     let summary = tracker.build_summary(&cfg, None);
+    let sess = summary.session.as_ref().unwrap();
+    assert_eq!(sess.weather, "Light Rain");
+    assert_eq!(sess.safety_car_status, "Virtual Safety Car");
+    assert_eq!(sess.forecast_accuracy, "Perfect");
+    assert_eq!(sess.weather_forecast.len(), 2);
+    assert_eq!(sess.weather_forecast[0].rain_percentage, 65);
+    assert_eq!(sess.pit_stop_window.as_ref().unwrap().ideal_lap, 11);
     assert_eq!(summary.total_completed_laps, 2);
     let lap1 = &summary.recent_laps[0];
     assert_eq!(lap1.lap_number, 1);

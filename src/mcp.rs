@@ -80,7 +80,7 @@ pub fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "get_telemetry_summary",
-                "description": "Get the active F1 25 / F1 26 session environment (track, weather, temperatures), full CarSetupData, pit/setup change events, and recent 3-5 laps summary (lap times, S1/S2/S3, four-wheel wear & wear delta, max/avg tyre inner temp, fuel, ERS).",
+                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, game pit stop window, temperatures), full CarSetupData, pit/setup change events, and recent 3-5 laps summary (lap times, S1/S2/S3, four-wheel wear & wear delta, max/avg tyre inner temp, fuel, ERS).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

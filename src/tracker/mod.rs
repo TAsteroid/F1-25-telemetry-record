@@ -8,11 +8,19 @@ use crate::config::{AddonConfig, HotlapSelectionMode};
 use crate::protocol::DecodedPacket;
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, LapDataSnapshot,
-    MotionExSnapshot, MotionSnapshot, SessionSnapshot, actual_tyre_compound_name,
-    session_type_name, session_type_short, track_name, weather_name,
+    MotionExSnapshot, MotionSnapshot, SessionSnapshot, WeatherForecastSample,
+    actual_tyre_compound_name, forecast_accuracy_name, safety_car_status_name, session_type_name,
+    session_type_short, track_name, weather_name,
 };
 use crate::tracker::downsample::{LapTraceBuffer, TraceSample, render_trace_csv};
 use crate::tracker::stats::{ActiveLapAccumulator, CompletedLap, LapSummaryRecord};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PitStopWindowExport {
+    pub ideal_lap: u8,
+    pub latest_lap: u8,
+    pub rejoin_position: u8,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionInfoExport {
@@ -28,6 +36,11 @@ pub struct SessionInfoExport {
     pub weather: String,
     pub track_temperature_c: i8,
     pub air_temperature_c: i8,
+    pub safety_car_status_id: u8,
+    pub safety_car_status: String,
+    pub forecast_accuracy: String,
+    pub weather_forecast: Vec<WeatherForecastSample>,
+    pub pit_stop_window: Option<PitStopWindowExport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,10 +228,20 @@ impl TelemetryTracker {
             }
             DecodedPacket::Session(_, s) => {
                 let first_session = self.session.is_none();
+                let weather_changed = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|prev| prev.weather_id != s.weather_id);
+                let sc_changed = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|prev| prev.safety_car_status_id != s.safety_car_status_id);
                 self.session = Some(s);
                 if first_session && self.car_setup.is_some() && !self.initial_setup_exported {
                     self.record_setup_event("session_initial_setup");
                     self.initial_setup_exported = true;
+                    trigger.export_summary = true;
+                } else if weather_changed || sc_changed {
                     trigger.export_summary = true;
                 }
             }
@@ -520,19 +543,36 @@ impl TelemetryTracker {
             .map(|l| l.summary.clone())
             .collect();
 
-        let session_info = self.session.as_ref().map(|s| SessionInfoExport {
-            session_uid: self.session_uid.unwrap_or(0).to_string(),
-            track_id: s.track_id,
-            track_name: self.current_track_display(),
-            swofty_track_key: self.swofty_track_key.clone(),
-            session_type_id: s.session_type_id,
-            session_type: session_type_name(s.session_type_id).to_string(),
-            track_length_m: s.track_length_m,
-            total_laps: s.total_laps,
-            weather_id: s.weather_id,
-            weather: weather_name(s.weather_id).to_string(),
-            track_temperature_c: s.track_temperature_c,
-            air_temperature_c: s.air_temperature_c,
+        let session_info = self.session.as_ref().map(|s| {
+            let pit_stop_window =
+                if s.pit_stop_window_ideal_lap > 0 || s.pit_stop_window_latest_lap > 0 {
+                    Some(PitStopWindowExport {
+                        ideal_lap: s.pit_stop_window_ideal_lap,
+                        latest_lap: s.pit_stop_window_latest_lap,
+                        rejoin_position: s.pit_stop_rejoin_position,
+                    })
+                } else {
+                    None
+                };
+            SessionInfoExport {
+                session_uid: self.session_uid.unwrap_or(0).to_string(),
+                track_id: s.track_id,
+                track_name: self.current_track_display(),
+                swofty_track_key: self.swofty_track_key.clone(),
+                session_type_id: s.session_type_id,
+                session_type: session_type_name(s.session_type_id).to_string(),
+                track_length_m: s.track_length_m,
+                total_laps: s.total_laps,
+                weather_id: s.weather_id,
+                weather: weather_name(s.weather_id).to_string(),
+                track_temperature_c: s.track_temperature_c,
+                air_temperature_c: s.air_temperature_c,
+                safety_car_status_id: s.safety_car_status_id,
+                safety_car_status: safety_car_status_name(s.safety_car_status_id).to_string(),
+                forecast_accuracy: forecast_accuracy_name(s.forecast_accuracy_id).to_string(),
+                weather_forecast: s.weather_forecast.clone(),
+                pit_stop_window,
+            }
         });
 
         let hotlap_csv_info = self
