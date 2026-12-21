@@ -21,6 +21,7 @@ mkdir -p "$STAGE_DIR/bin"
 
 cp "$ROOT_DIR/swofty.json" "$STAGE_DIR/swofty.json"
 cp "$ROOT_DIR/README.md" "$STAGE_DIR/README.md"
+cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/LICENSE"
 cp "$ROOT_DIR/target/release/f1-ai-engineer-helper" "$STAGE_DIR/bin/f1-ai-engineer-helper"
 cp "$ROOT_DIR/target/$WIN_TARGET/release/f1-ai-engineer-helper.exe" "$STAGE_DIR/bin/f1-ai-engineer-helper.exe"
 chmod +x "$STAGE_DIR/bin/f1-ai-engineer-helper"

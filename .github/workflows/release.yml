@@ -82,6 +82,7 @@ jobs:
         run: |
           cp swofty.json stage/swofty.json
           cp README.md stage/README.md
+          cp LICENSE stage/LICENSE
           chmod +x stage/bin/f1-ai-engineer-helper
           python3 - <<'PY'
           import os, zipfile
