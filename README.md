@@ -18,15 +18,19 @@
 - **可配置降采样 & 自定义存储目录**：
   - 默认 **5Hz**（约 400–450 行/圈），可在 Settings 中切换 `5hz` / `10hz` / `distance_12m` / `distance_15m`。
   - 支持在 Settings 中通过 **Windows 原生文件夹选择弹窗** 自定义存储路径。
-- **游戏内电台直接说话 + MFD 一键呼叫（v0.2.0 新增）**：
+- **游戏内电台直接说话 + MFD 一键呼叫 + 实时 MFD/进站指令执行（v0.2.0 / v0.2.1）**：
   - 随模组附带原生 C++ 引擎插件 `native/ai_engineer_radio.dll`（仅限**单人离线模式**，联机请切回原版 Profile）：
   - **接管原版电台通话键（`swofty::voice`）**：按方向盘/手柄的 F1 25 原生 Talk 键即可直接开口说中/英文提问（原版指令如 `Box this lap` 依然照常生效）；
   - **比赛 MFD 快捷页（`AI ENGINEER`）**：无麦克风时可直接在 MFD 按右键触发 `AI SETUP DIAG` / `AI PIT & WEATHER` / `AI PACE & ERS`；
-  - **工程师语音播回游戏电台（`swofty::radio`）**：AI 回复自动经 Windows SAPI（离线免 Key）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台，并可代发 `Box` 等原生进站指令。
+  - **实时 MFD 与进站策略自动执行（MCP 与 DeepSeek 通用）**：
+    - **赛道实时 MFD**：刹车平衡（`brake_bias_pct`）、开油/收油差速器（`diff_on/off_throttle_pct`）、燃油模式（`target_fuel_mix`），在游戏主线程即时写入生效；
+    - **下一次进站设置**：轮胎配方切换（全雨胎 `Wet` / 半雨胎 `Inter` / 软 / 中 / 硬胎）、前翼角度调整（`next_front_wing_action: up/down/balance`）、本圈进站（`Box`）、策略弹窗确认/保持（`confirm/keep`），通过语音指令队列结合 `speech.line.end` 防冲突顺次下发；
+    - **下一次进站胎压**：`next_tyre_pressure_psi` 通过 Swofty Core `queue_setup_step` 自动挂入下一次进站换胎队列，并在 **AI Commands** 与 MCP `get_command_status` 中回传逐项执行日志。
+  - **工程师语音播回游戏电台（`swofty::radio`）**：AI 回复自动经 Windows SAPI（离线免 Key）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台。
 - **方案 A（Antigravity MCP）+ 方案 B（DeepSeek API）双引擎共存**：
   - 在 Swofty 侧边栏 **Settings → AI Race Engineer & Voice Radio** 中可随时切换模式：`Both`（默认）/ `DeepSeek API` / `MCP Only`；
-  - **DeepSeek / OpenAI 兼容 API**：填入 DeepSeek API Key（支持 `deepseek-chat` / `deepseek-reasoner`），车内喊话后自动带遥测+天气预报分析并语音回播，同时把调校建议推入 **AI Commands** Diff 队列；
-  - **Antigravity / MCP**：提供 8 个 MCP Tools（新增 `get_radio_requests` 读取车手口述呼叫、`reply_to_radio` 语音回复进游戏电台）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流，详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
+  - **DeepSeek / OpenAI 兼容 API**：填入 DeepSeek API Key（支持 `deepseek-chat` / `deepseek-reasoner`），车内喊话后自动带遥测+天气预报分析并语音回播，同时直接执行 MFD/进站动作并将车库调校推入 **AI Commands** Diff 队列；
+  - **Antigravity / MCP**：提供 **9 个 MCP Tools**（含专门的 `execute_mfd_command`、`get_radio_requests`、`reply_to_radio`、`propose_setup_change`）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流，详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
   - **多后端 STT**：默认 Windows 原生离线语音识别（免配置），也可切换为 OpenAI 兼容 STT API（如 SiliconFlow `FunAudioLLM/SenseVoiceSmall`、Groq Whisper）或本地 `whisper-cli.exe` 提升中文 F1 术语识别精度。
 
 ---

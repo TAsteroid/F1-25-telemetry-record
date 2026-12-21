@@ -1,21 +1,24 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::command_bridge::{AiCommandRequest, CarSetupPatch, PitStrategyPatch};
+use crate::command_bridge::{AiCommandRequest, CarSetupPatch, PitStrategyPatch, QueuedAiCommand};
 use crate::llm_client::query_engineer_llm;
-use crate::radio_hub::{OutboundRadioItem, RadioRequestRecord, RadioRequestStatus};
+use crate::radio_hub::{
+    LiveGameActions, OutboundRadioItem, RadioRequestRecord, RadioRequestStatus,
+};
 use crate::state::AppState;
 use crate::voice_io::synthesize_radio_wav;
 
 /// Submit a driver radio / MFD / UI question into the RadioHub.
 /// Depending on `config.engineer_mode`, this queues for MCP (Plan A) and/or spawns an async
-/// DeepSeek / OpenAI-compatible API call (Plan B) that replies directly back to team radio.
+/// DeepSeek / OpenAI-compatible API call (Plan B) that replies directly back to team radio
+/// and executes live MFD/pit actions in-game.
 pub fn submit_radio_question(
     state: &Arc<Mutex<AppState>>,
     source: &str,
     prompt_text: String,
 ) -> RadioRequestRecord {
-    let (record, should_call_llm, cfg, cache_dir, summary, hotlap_csv, player_idx) = {
+    let (record, should_call_llm, cfg, cache_dir, summary, hotlap_csv, player_idx, voice_cmds) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let track = guard.tracker.current_track_display();
         let lap_num = guard
@@ -42,6 +45,7 @@ pub fn submit_radio_question(
         let summary = guard.tracker.build_summary(&cfg, None);
         let hotlap_csv = guard.tracker.render_hotlap_csv(cfg.hotlap_selection);
         let player_idx = guard.tracker.player_car_index;
+        let voice_cmds = guard.radio_hub.available_voice_commands().to_vec();
         guard.bump_ui_version();
         (
             rec,
@@ -51,6 +55,7 @@ pub fn submit_radio_question(
             summary,
             hotlap_csv,
             player_idx,
+            voice_cmds,
         )
     };
 
@@ -61,13 +66,28 @@ pub fn submit_radio_question(
         let _ = thread::Builder::new()
             .name("f1-llm-engineer".to_string())
             .spawn(move || {
-                match query_engineer_llm(&cfg, &question, &summary, hotlap_csv.as_deref()) {
+                match query_engineer_llm(
+                    &cfg,
+                    &question,
+                    &summary,
+                    hotlap_csv.as_deref(),
+                    &voice_cmds,
+                ) {
                     Ok(reply) => {
                         let audio_wav = synthesize_radio_wav(&cfg, &cache_dir, &reply.radio_reply)
                             .ok()
                             .flatten();
 
+                        let mut extra_cmds = reply.run_game_commands;
+                        if let Some(single) = reply.run_game_command
+                            && !single.trim().is_empty()
+                        {
+                            extra_cmds.push(single);
+                        }
+
                         let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+                        let dll_connected = guard.radio_hub.is_dll_connected();
+                        let current_setup = guard.tracker.car_setup.clone();
                         let linked_cmd_id = if reply.car_setup_patch.is_some()
                             || reply.pit_strategy_patch.is_some()
                         {
@@ -78,19 +98,32 @@ pub fn submit_radio_question(
                                 created_at_utc: None,
                                 apply_mode: "next_garage_or_pit".to_string(),
                                 reason: reply.radio_reply.clone(),
-                                car_setup_patch: reply.car_setup_patch,
-                                pit_strategy_patch: reply.pit_strategy_patch,
+                                car_setup_patch: reply.car_setup_patch.clone(),
+                                pit_strategy_patch: reply.pit_strategy_patch.clone(),
                             };
                             let commands_dir = guard.config.commands_dir(&guard.data_dir);
-                            let current_setup = guard.tracker.car_setup.clone();
                             guard
                                 .command_bridge
-                                .submit(cmd_req, current_setup.as_ref(), &commands_dir)
+                                .submit_with_bridge_hint(
+                                    cmd_req,
+                                    current_setup.as_ref(),
+                                    &commands_dir,
+                                    dll_connected,
+                                )
                                 .ok()
                                 .map(|c| c.command_id)
                         } else {
                             None
                         };
+
+                        let live_actions = LiveGameActions::from_patches(
+                            linked_cmd_id.as_deref(),
+                            reply.car_setup_patch.as_ref(),
+                            reply.pit_strategy_patch.as_ref(),
+                            current_setup.as_ref(),
+                            &extra_cmds,
+                            true,
+                        );
 
                         guard.radio_hub.mark_replied(
                             Some(&req_id),
@@ -104,7 +137,7 @@ pub fn submit_radio_question(
                             linked_cmd_id,
                             player_idx,
                             audio_wav,
-                            reply.run_game_command,
+                            live_actions,
                         );
                         guard.bump_ui_version();
                     }
@@ -120,7 +153,8 @@ pub fn submit_radio_question(
     record
 }
 
-/// Reply back to F1 25 team radio (invoked by Antigravity via MCP `reply_to_radio` or REST).
+/// Reply back to F1 25 team radio (invoked by Antigravity via MCP `reply_to_radio` or REST)
+/// and execute any included MFD / pit-stop / voice commands in-game.
 #[allow(clippy::too_many_arguments)]
 pub fn submit_external_radio_reply(
     state: &Arc<Mutex<AppState>>,
@@ -130,7 +164,7 @@ pub fn submit_external_radio_reply(
     detailed_notes: Option<String>,
     car_setup_patch: Option<CarSetupPatch>,
     pit_strategy_patch: Option<PitStrategyPatch>,
-    run_game_command: Option<String>,
+    run_game_commands: Vec<String>,
 ) -> Result<(OutboundRadioItem, Option<String>), String> {
     if radio_reply.trim().is_empty() {
         return Err("radio_reply must not be empty".to_string());
@@ -149,6 +183,8 @@ pub fn submit_external_radio_reply(
         .flatten();
 
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let dll_connected = guard.radio_hub.is_dll_connected();
+    let current_setup = guard.tracker.car_setup.clone();
     let linked_cmd_id = if car_setup_patch.is_some() || pit_strategy_patch.is_some() {
         let cmd_req = AiCommandRequest {
             schema_version: 1,
@@ -157,19 +193,32 @@ pub fn submit_external_radio_reply(
             created_at_utc: None,
             apply_mode: "next_garage_or_pit".to_string(),
             reason: radio_reply.clone(),
-            car_setup_patch,
-            pit_strategy_patch,
+            car_setup_patch: car_setup_patch.clone(),
+            pit_strategy_patch: pit_strategy_patch.clone(),
         };
         let commands_dir = guard.config.commands_dir(&guard.data_dir);
-        let current_setup = guard.tracker.car_setup.clone();
         guard
             .command_bridge
-            .submit(cmd_req, current_setup.as_ref(), &commands_dir)
+            .submit_with_bridge_hint(
+                cmd_req,
+                current_setup.as_ref(),
+                &commands_dir,
+                dll_connected,
+            )
             .ok()
             .map(|c| c.command_id)
     } else {
         None
     };
+
+    let live_actions = LiveGameActions::from_patches(
+        linked_cmd_id.as_deref(),
+        car_setup_patch.as_ref(),
+        pit_strategy_patch.as_ref(),
+        current_setup.as_ref(),
+        &run_game_commands,
+        true,
+    );
 
     let outbound = guard.radio_hub.mark_replied(
         request_id,
@@ -179,8 +228,104 @@ pub fn submit_external_radio_reply(
         linked_cmd_id.clone(),
         player_idx,
         audio_wav,
-        run_game_command,
+        live_actions,
     );
     guard.bump_ui_version();
     Ok((outbound, linked_cmd_id))
+}
+
+/// Stage and dispatch a live MFD / pit-stop command directly to the native DLL
+/// (with an optional spoken radio confirmation).
+pub fn execute_mfd_strategy_command(
+    state: &Arc<Mutex<AppState>>,
+    source: &str,
+    reason: String,
+    pit_strategy_patch: Option<PitStrategyPatch>,
+    run_game_commands: Vec<String>,
+    radio_reply: Option<String>,
+) -> Result<(Option<QueuedAiCommand>, OutboundRadioItem), String> {
+    let (cfg, cache_dir, player_idx) = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.config.clone(),
+            guard.cache_dir.clone(),
+            guard.tracker.player_car_index,
+        )
+    };
+
+    let spoken_text = radio_reply
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let audio_wav = spoken_text
+        .as_deref()
+        .and_then(|t| synthesize_radio_wav(&cfg, &cache_dir, t).ok().flatten());
+
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let dll_connected = guard.radio_hub.is_dll_connected();
+    let current_setup = guard.tracker.car_setup.clone();
+
+    let cmd_record = if pit_strategy_patch.is_some() {
+        let cmd_req = AiCommandRequest {
+            schema_version: 1,
+            command_id: None,
+            source: source.to_string(),
+            created_at_utc: None,
+            apply_mode: "pit_stop_only".to_string(),
+            reason: if reason.trim().is_empty() {
+                "Live MFD / pit strategy command".to_string()
+            } else {
+                reason
+            },
+            car_setup_patch: None,
+            pit_strategy_patch: pit_strategy_patch.clone(),
+        };
+        let commands_dir = guard.config.commands_dir(&guard.data_dir);
+        let rec = guard.command_bridge.submit_with_bridge_hint(
+            cmd_req,
+            current_setup.as_ref(),
+            &commands_dir,
+            dll_connected,
+        )?;
+        if !rec.validation_errors.is_empty() {
+            guard.bump_ui_version();
+            return Err(format!(
+                "MFD command validation failed: {}",
+                rec.validation_errors.join("; ")
+            ));
+        }
+        Some(rec)
+    } else {
+        None
+    };
+
+    let live_actions = LiveGameActions::from_patches(
+        cmd_record.as_ref().map(|c| c.command_id.as_str()),
+        None,
+        pit_strategy_patch.as_ref(),
+        current_setup.as_ref(),
+        &run_game_commands,
+        true,
+    );
+    if live_actions.is_empty() && spoken_text.is_none() {
+        return Err("No executable MFD/pit actions or voice commands were specified.".to_string());
+    }
+
+    let outbound = if let Some(text) = spoken_text {
+        guard.radio_hub.mark_replied(
+            None,
+            source,
+            text,
+            None,
+            cmd_record.as_ref().map(|c| c.command_id.clone()),
+            player_idx,
+            audio_wav,
+            live_actions,
+        )
+    } else {
+        guard
+            .radio_hub
+            .enqueue_live_actions(player_idx, live_actions)
+    };
+    guard.bump_ui_version();
+    Ok((cmd_record, outbound))
 }

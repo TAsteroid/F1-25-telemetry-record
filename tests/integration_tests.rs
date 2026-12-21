@@ -1050,19 +1050,29 @@ fn end_to_end_swofty_rpc_live_udp_custom_dir_and_mcp_http_plus_stdio() {
     );
     assert_eq!(code, 200);
     let tools_json: Value = serde_json::from_str(&tools_body).unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 9);
 
-    // 5b. Test In-Game Radio DLL heartbeat + spoken radio ask -> MCP get_radio_requests -> MCP reply_to_radio -> DLL outbound poll
+    // 5b. Test In-Game Radio DLL heartbeat (with live MFD capabilities) + spoken radio ask -> MCP get_radio_requests -> MCP reply_to_radio -> DLL outbound poll
     let (code, _) = http_request(
         mcp_port,
         "POST",
         "/api/v1/radio/heartbeat",
         Some(
             &json!({
-                "dll_version": "0.2.0",
+                "dll_version": "0.2.1",
                 "voice_armed": true,
                 "radio_available": true,
-                "mfd_available": true
+                "mfd_available": true,
+                "cars_live_available": true,
+                "fuel_mix_available": true,
+                "setup_queue_available": true,
+                "available_voice_commands": [
+                    "Box",
+                    "set full wets",
+                    "set intermediates",
+                    "adjust wing up",
+                    "change wing down"
+                ]
             })
             .to_string(),
         ),
@@ -1142,6 +1152,100 @@ fn end_to_end_swofty_rpc_live_udp_custom_dir_and_mcp_http_plus_stdio() {
     assert_eq!(out_val["has_item"], true);
     assert_eq!(out_val["run_game_command"], "Box");
     assert!(out_val["text"].as_str().unwrap().contains("加2格前翼"));
+
+    // 5c. Test MCP `execute_mfd_command` (Full Wets + Front Wing Up + Box + Brake Bias + Diff + Fuel Mix + Pit PSI)
+    let (code, mfd_call) = http_request(
+        mcp_port,
+        "POST",
+        "/mcp",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "execute_mfd_command",
+                    "arguments": {
+                        "reason": "Heavy rain arriving; box for Full Wets with more front wing",
+                        "target_tyre_compound": "Wet",
+                        "next_front_wing_action": "up",
+                        "box_this_lap": true,
+                        "brake_bias_pct": 56,
+                        "diff_on_throttle_pct": 55,
+                        "target_fuel_mix": "Lean",
+                        "next_tyre_pressure_psi": { "rl": 21.5, "rr": 21.5, "fl": 23.5, "fr": 23.5 },
+                        "radio_reply": "收到，已切换全雨胎、前翼调高、刹车平衡56%、本圈进站。"
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+    let mfd_val: Value = serde_json::from_str(&mfd_call).unwrap();
+    assert_eq!(mfd_val["result"]["isError"], false);
+
+    let (code, mfd_out_body) = http_request(mcp_port, "GET", "/api/v1/radio/outbound", None);
+    assert_eq!(code, 200);
+    let mfd_out: Value = serde_json::from_str(&mfd_out_body).unwrap();
+    assert_eq!(mfd_out["has_item"], true);
+    let live_actions = &mfd_out["live_actions"];
+    let mfd_cmd_id = live_actions["command_id"].as_str().unwrap().to_string();
+    assert!(!mfd_cmd_id.is_empty());
+    assert!((live_actions["brake_bias_ratio"].as_f64().unwrap() - 0.56).abs() < 0.001);
+    assert!((live_actions["diff_on_throttle_ratio"].as_f64().unwrap() - 0.55).abs() < 0.001);
+    assert_eq!(live_actions["fuel_mix"], "lean");
+    let voice_cmds: Vec<&str> = live_actions["voice_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(voice_cmds, vec!["tyre:wet", "wing:up", "Box"]);
+
+    // Native DLL reports execution results back -> command transitions to `applied`
+    let (code, _) = http_request(
+        mcp_port,
+        "POST",
+        "/api/v1/radio/action_result",
+        Some(
+            &json!({
+                "command_id": mfd_cmd_id,
+                "all_ok": true,
+                "results": [
+                    "mfd.brake_bias=56% -> ok",
+                    "mfd.diff_on_throttle=55% -> ok",
+                    "mfd.fuel_mix=lean -> ok",
+                    "voice:'tyre:wet' ('set full wets') -> ok",
+                    "voice:'wing:up' ('adjust wing up') -> ok",
+                    "voice:'Box' ('Box') -> ok"
+                ]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+
+    let (code, status_call) = http_request(
+        mcp_port,
+        "POST",
+        "/mcp",
+        Some(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 23,
+                "method": "tools/call",
+                "params": { "name": "get_command_status", "arguments": {} }
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(code, 200);
+    let status_val: Value = serde_json::from_str(&status_call).unwrap();
+    let status_text = status_val["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(status_text.contains("set full wets"));
+    assert!(status_text.contains("adjust wing up"));
+    assert!(status_text.contains("\"cars_live_available\": true"));
 
     let (code, sum_call) = http_request(
         mcp_port,

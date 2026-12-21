@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, CommandBridge, PitStrategyPatch};
 use crate::mcp::handle_mcp_request;
+use crate::radio_hub::LiveGameActions;
 use crate::radio_service::{submit_external_radio_reply, submit_radio_question};
 use crate::state::AppState;
 use crate::voice_io::{start_mic_recording, stop_mic_and_transcribe};
@@ -209,6 +210,8 @@ struct RadioReplyBody {
     pit_strategy_patch: Option<PitStrategyPatch>,
     #[serde(default)]
     run_game_command: Option<String>,
+    #[serde(default)]
+    run_game_commands: Vec<String>,
 }
 
 fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
@@ -341,11 +344,31 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
             let current_setup = guard.tracker.car_setup.clone();
-            match guard
-                .command_bridge
-                .submit(cmd_req, current_setup.as_ref(), &commands_dir)
-            {
+            let dll_connected = guard.radio_hub.is_dll_connected();
+            let allow_live = !cmd_req.apply_mode.eq_ignore_ascii_case("manual");
+            let player_idx = guard.tracker.player_car_index;
+            match guard.command_bridge.submit_with_bridge_hint(
+                cmd_req,
+                current_setup.as_ref(),
+                &commands_dir,
+                dll_connected,
+            ) {
                 Ok(record) => {
+                    if record.validation_errors.is_empty() && allow_live {
+                        let live_actions = LiveGameActions::from_patches(
+                            Some(&record.command_id),
+                            record.car_setup_patch.as_ref(),
+                            record.pit_strategy_patch.as_ref(),
+                            current_setup.as_ref(),
+                            &[],
+                            true,
+                        );
+                        if !live_actions.is_empty() {
+                            guard
+                                .radio_hub
+                                .enqueue_live_actions(player_idx, live_actions);
+                        }
+                    }
                     guard.bump_ui_version();
                     let status = if record.validation_errors.is_empty() {
                         "200 OK"
@@ -366,12 +389,59 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
         }
         ("POST", "/api/v1/radio/heartbeat") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let available_voice_commands: Vec<String> = body["available_voice_commands"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             guard.radio_hub.record_heartbeat(
-                body["dll_version"].as_str().unwrap_or("0.2.0").to_string(),
+                body["dll_version"].as_str().unwrap_or("0.2.1").to_string(),
                 body["voice_armed"].as_bool().unwrap_or(false),
                 body["radio_available"].as_bool().unwrap_or(false),
                 body["mfd_available"].as_bool().unwrap_or(false),
+                body["cars_live_available"].as_bool().unwrap_or(false),
+                body["fuel_mix_available"].as_bool().unwrap_or(false),
+                body["setup_queue_available"].as_bool().unwrap_or(false),
+                available_voice_commands,
+            );
+            guard.bump_ui_version();
+            send_json(&mut stream, "200 OK", &json!({ "ok": true }));
+        }
+        ("POST", "/api/v1/radio/action_result") => {
+            let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+            let command_id = body["command_id"].as_str().unwrap_or_default().to_string();
+            let all_ok = body["all_ok"].as_bool().unwrap_or(false);
+            let results: Vec<String> = body["results"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !command_id.is_empty() {
+                let commands_dir = guard.config.commands_dir(&guard.data_dir);
+                let _ = guard.command_bridge.record_execution_result(
+                    &command_id,
+                    results.clone(),
+                    all_ok,
+                    &commands_dir,
+                );
+            }
+            guard.radio_hub.broadcast_sse(
+                "mfd_action_result",
+                &json!({
+                    "command_id": command_id,
+                    "all_ok": all_ok,
+                    "results": results,
+                }),
             );
             guard.bump_ui_version();
             send_json(&mut stream, "200 OK", &json!({ "ok": true }));
@@ -439,12 +509,13 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 &json!({
                     "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                     "engineer_mode": guard.config.engineer_mode.as_str(),
+                    "available_voice_commands": guard.radio_hub.available_voice_commands(),
                     "requests": guard.radio_hub.requests
                 }),
             );
         }
         ("POST", "/api/v1/radio/reply") => {
-            let Ok(body) = serde_json::from_slice::<RadioReplyBody>(&req.body) else {
+            let Ok(mut body) = serde_json::from_slice::<RadioReplyBody>(&req.body) else {
                 send_json(
                     &mut stream,
                     "400 Bad Request",
@@ -452,6 +523,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 );
                 return;
             };
+            if let Some(single) = body.run_game_command.take()
+                && !single.trim().is_empty()
+            {
+                body.run_game_commands.push(single);
+            }
             match submit_external_radio_reply(
                 &state,
                 body.request_id.as_deref(),
@@ -460,7 +536,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 body.detailed_notes,
                 body.car_setup_patch,
                 body.pit_strategy_patch,
-                body.run_game_command,
+                body.run_game_commands,
             ) {
                 Ok((outbound, cmd_id)) => send_json(
                     &mut stream,
@@ -485,7 +561,8 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                         "text": o.text,
                         "vehicle": o.vehicle,
                         "has_audio": o.has_audio,
-                        "run_game_command": o.run_game_command
+                        "run_game_command": o.run_game_command,
+                        "live_actions": o.live_actions
                     }),
                 ),
                 None => send_json(&mut stream, "200 OK", &json!({ "has_item": false })),

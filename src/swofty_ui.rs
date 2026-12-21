@@ -602,24 +602,26 @@ fn build_laps_tab(guard: &AppState) -> Vec<Value> {
 }
 
 fn build_commands_tab(guard: &AppState, engine_connected: bool) -> Vec<Value> {
+    let engine_connected = engine_connected || guard.radio_hub.is_dll_connected();
     let export_dir = guard.config.effective_export_dir(&guard.data_dir);
     let mcp_url = format!("http://127.0.0.1:{}/mcp", guard.config.mcp_http_port);
     let pending_file = export_dir.join("commands").join("pending_setup.json");
 
     let bridge_card = json!({
         "card": {
-            "title": "AI Race Engineer MCP & Command Bridge",
+            "title": "AI Race Engineer MCP & Live MFD Bridge",
             "pills": [
                 if engine_connected {
-                    json!({ "text": "Native DLL Bridge Connected", "tone": "good", "dot": true })
+                    json!({ "text": "Native DLL Live MFD Connected", "tone": "good", "dot": true })
                 } else {
-                    json!({ "text": "Staging Mode (No Native DLL)", "tone": "accent", "dot": true })
+                    json!({ "text": "Staging Mode (Start F1 25 via Swofty for Live MFD)", "tone": "accent", "dot": true })
                 }
             ],
             "blocks": [
                 {
                     "facts": [
                         { "label": "Streamable HTTP MCP", "value": mcp_url },
+                        { "label": "Live In-Game MFD Tools", "value": "execute_mfd_command · reply_to_radio · propose_setup_change" },
                         { "label": "File Command Inbox", "value": pending_file.display().to_string() },
                         { "label": "Engine Bridge Queue", "value": export_dir.join("commands").join("command_queue.json").display().to_string() }
                     ]
@@ -641,10 +643,10 @@ fn build_commands_tab(guard: &AppState, engine_connected: bool) -> Vec<Value> {
             bridge_card,
             json!({
                 "card": {
-                    "title": "No AI setup or strategy commands yet",
+                    "title": "No AI setup or MFD commands yet",
                     "blocks": [{
                         "text": {
-                            "text": "Ask your AI Race Engineer to call the MCP tool `propose_setup_change` or drop a JSON patch into commands/pending_setup.json. Validated parameter diffs will appear here.",
+                            "text": "Ask your AI Race Engineer (Antigravity MCP or DeepSeek Radio) to call `execute_mfd_command` / `propose_setup_change` or drop a JSON patch into commands/pending_setup.json. Live MFD/pit actions execute directly in F1 25; garage setup diffs appear here.",
                             "tone": "muted"
                         }
                     }]
@@ -709,6 +711,12 @@ fn build_commands_tab(guard: &AppState, engine_connected: bool) -> Vec<Value> {
             if !cmd.validation_errors.is_empty() {
                 detail_blocks.push(json!({
                     "text": { "text": format!("Validation errors: {}", cmd.validation_errors.join(" | ")), "tone": "bad" }
+                }));
+            }
+            if !cmd.execution_results.is_empty() {
+                detail_blocks.push(json!({ "label": "IN-GAME EXECUTION LOG" }));
+                detail_blocks.push(json!({
+                    "text": { "text": cmd.execution_results.join("\n"), "tone": "good" }
                 }));
             }
             if !diff_facts.is_empty() {
@@ -1091,16 +1099,20 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
         json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), cfg.tts_provider.as_str()) }),
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
-        json!({ "label": "MCP Radio Tools", "value": "get_radio_requests · reply_to_radio" }),
+        json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
     ];
     if let Some(hb) = &guard.radio_hub.dll_heartbeat {
         status_facts.push(json!({
-            "label": "Game Capabilities",
+            "label": "Radio / MFD Capabilities",
             "value": format!(
-                "Voice Takeover: {} · Team Radio: {} · MFD Page: {}",
+                "Voice: {} · Radio: {} · MFD Page: {} · Live Car MFD: {} · Fuel Mix: {} · Pit Pressure: {} ({} voice cmds)",
                 if hb.voice_armed { "ON" } else { "OFF" },
                 if hb.radio_available { "ON" } else { "OFF" },
-                if hb.mfd_available { "ON" } else { "OFF" }
+                if hb.mfd_available { "ON" } else { "OFF" },
+                if hb.cars_live_available { "ON" } else { "OFF" },
+                if hb.fuel_mix_available { "ON" } else { "OFF" },
+                if hb.setup_queue_available { "ON" } else { "OFF" },
+                hb.available_voice_commands.len()
             )
         }));
     }

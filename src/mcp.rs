@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, CommandBridge, PitStrategyPatch};
 use crate::exporter::export_telemetry;
-use crate::radio_hub::RadioRequestStatus;
-use crate::radio_service::submit_external_radio_reply;
+use crate::radio_hub::{LiveGameActions, RadioRequestStatus};
+use crate::radio_service::{execute_mfd_strategy_command, submit_external_radio_reply};
 use crate::state::AppState;
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 2] = ["2025-03-26", "2024-11-05"];
@@ -140,7 +140,7 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "propose_setup_change",
-                "description": "Validate and submit an AI Race Engineer car setup and/or pit-strategy adjustment to the Swofty Launcher AI Command Bridge. Returns range validation, field-by-field diff against current CarSetupData, and engine bridge status.",
+                "description": "Validate and submit an AI Race Engineer car setup and/or pit-strategy adjustment to the Swofty Launcher AI Command Bridge. Live MFD/pit fields (brake bias, diff on/off, fuel mix, next pit tyre compound, front wing adjust, next pit tyre pressures, box this lap) execute automatically in-game when native/ai_engineer_radio.dll is attached and apply_mode is not 'manual'; garage-only fields are staged with exact diffs.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -159,7 +159,7 @@ pub fn tools_list_payload() -> Value {
                         },
                         "pit_strategy_patch": {
                             "type": "object",
-                            "description": "Optional in-race pit/MFD strategy patch: next_tyre_pressure_psi ({rl,rr,fl,fr}), next_front_wing_value, target_tyre_compound, target_ers_deploy_mode (None|Medium|Hotlap|Overtake), target_fuel_mix, box_this_lap."
+                            "description": "Optional in-race MFD & pit strategy patch (auto-executed in-game): next_tyre_pressure_psi ({rl,rr,fl,fr}), next_front_wing_value (0-50), next_front_wing_action (up|down|balance), target_tyre_compound (Soft|Medium|Hard|Inter|Wet), target_fuel_mix (Lean|Standard|Rich|Max), brake_bias_pct (50-70), diff_on_throttle_pct (10-100), diff_off_throttle_pct (10-100), box_this_lap (bool), strategy_prompt_response (confirm|keep), target_ers_deploy_mode (advisory: None|Medium|Hotlap|Overtake)."
                         }
                     },
                     "required": ["reason"],
@@ -167,8 +167,82 @@ pub fn tools_list_payload() -> Value {
                 }
             },
             {
+                "name": "execute_mfd_command",
+                "description": "Directly execute live in-race F1 25 MFD and pit-stop controls via the attached Swofty Native DLL (offline single-player). Supports instant on-track MFD (brake bias, on/off-throttle differential, fuel mix), next pit-stop setup (tyre compound Soft/Medium/Hard/Inter/Wet, front wing up/down/balance, next pit tyre pressures via Swofty queue_setup_step, box this lap), strategy prompt confirm/keep, arbitrary active F1 25 voice commands, and an optional spoken team-radio confirmation.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "reason": {
+                            "type": "string",
+                            "description": "Short rationale logged in AI Commands."
+                        },
+                        "target_tyre_compound": {
+                            "type": "string",
+                            "description": "Next pit-stop tyre compound: Soft, Medium, Hard, Inter, or Wet (Full Wets)."
+                        },
+                        "box_this_lap": {
+                            "type": "boolean",
+                            "description": "When true, calls Box This Lap in-game."
+                        },
+                        "next_front_wing_action": {
+                            "type": "string",
+                            "enum": ["up", "down", "balance"],
+                            "description": "Adjust next pit-stop front wing via F1 25 MFD voice command (up = more downforce, down = less downforce, balance = reset)."
+                        },
+                        "next_front_wing_value": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 50,
+                            "description": "Optional target numeric front wing for next pit stop; auto-derives up/down if next_front_wing_action is omitted."
+                        },
+                        "next_tyre_pressure_psi": {
+                            "type": "object",
+                            "description": "Next pit-stop tyre pressures in PSI ({rl, rr, fl, fr}, 18-32), queued via Swofty Core queue_setup_step to apply automatically when the pit crew fits the tyres."
+                        },
+                        "brake_bias_pct": {
+                            "type": "integer",
+                            "minimum": 50,
+                            "maximum": 70,
+                            "description": "Instant live MFD brake bias percentage (50-70)."
+                        },
+                        "diff_on_throttle_pct": {
+                            "type": "integer",
+                            "minimum": 10,
+                            "maximum": 100,
+                            "description": "Instant live MFD on-throttle differential percentage (10-100)."
+                        },
+                        "diff_off_throttle_pct": {
+                            "type": "integer",
+                            "minimum": 10,
+                            "maximum": 100,
+                            "description": "Instant live MFD off-throttle differential percentage (10-100)."
+                        },
+                        "target_fuel_mix": {
+                            "type": "string",
+                            "enum": ["Lean", "Standard", "Rich", "Max"],
+                            "description": "Instant live MFD fuel mix switch (subject to session availability)."
+                        },
+                        "strategy_prompt_response": {
+                            "type": "string",
+                            "enum": ["confirm", "keep"],
+                            "description": "Respond to an active in-game engineer strategy change prompt."
+                        },
+                        "run_game_commands": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional additional stock F1 25 voice commands (see available_voice_commands in get_command_status)."
+                        },
+                        "radio_reply": {
+                            "type": "string",
+                            "description": "Optional concise spoken confirmation to play over F1 25 team radio (<= 240 UTF-8 bytes)."
+                        }
+                    },
+                    "additionalProperties": false
+                }
+            },
+            {
                 "name": "get_command_status",
-                "description": "Inspect queued/staged/applied AI setup commands, exact diffs, and whether a Phase 2 Swofty Native Engine DLL bridge is connected.",
+                "description": "Inspect queued/staged/applied AI setup & MFD commands, DLL execution results, live Swofty Native DLL capabilities (cars_live, fuel_mix, setup_queue), and active F1 25 voice commands.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -191,7 +265,7 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "reply_to_radio",
-                "description": "Send a concise race-engineer reply directly back to F1 25's in-game team radio (synthesizes TTS WAV audio automatically if enabled) and optionally stage car_setup_patch / pit_strategy_patch or trigger a stock game command like 'Box'.",
+                "description": "Send a concise race-engineer reply directly back to F1 25's in-game team radio (synthesizes TTS WAV audio automatically if enabled) and execute any included MFD/pit-stop actions (tyre compound, box this lap, front wing adjust, next pit tyre pressures, brake bias, differential, fuel mix) or stock voice commands.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -209,15 +283,20 @@ pub fn tools_list_payload() -> Value {
                         },
                         "car_setup_patch": {
                             "type": "object",
-                            "description": "Optional partial CarSetupData changes to stage in AI Commands."
+                            "description": "Optional partial CarSetupData changes to stage in AI Commands (live MFD sliders also apply on track)."
                         },
                         "pit_strategy_patch": {
                             "type": "object",
-                            "description": "Optional pit-stop / ERS / compound strategy patch."
+                            "description": "Optional in-race MFD & pit strategy patch (auto-executed in-game): next_tyre_pressure_psi, next_front_wing_value, next_front_wing_action (up|down|balance), target_tyre_compound (Soft|Medium|Hard|Inter|Wet), target_fuel_mix, brake_bias_pct, diff_on_throttle_pct, diff_off_throttle_pct, box_this_lap, strategy_prompt_response."
                         },
                         "run_game_command": {
                             "type": "string",
-                            "description": "Optional F1 25 stock voice command to execute in-game (e.g. 'Box')."
+                            "description": "Optional single F1 25 stock voice command (legacy; prefer run_game_commands)."
+                        },
+                        "run_game_commands": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional ordered list of F1 25 stock voice commands or canonical tokens (e.g. ['tyre:wet', 'wing:up', 'Box'])."
                         }
                     },
                     "required": ["radio_reply"],
@@ -370,15 +449,38 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
             let current_setup = guard.tracker.car_setup.clone();
+            let dll_connected = guard.radio_hub.is_dll_connected();
+            let allow_live = !req.apply_mode.eq_ignore_ascii_case("manual");
+            let player_idx = guard.tracker.player_car_index;
             let record = guard
                 .command_bridge
-                .submit(req, current_setup.as_ref(), &commands_dir)
+                .submit_with_bridge_hint(req, current_setup.as_ref(), &commands_dir, dll_connected)
                 .map_err(|e| (-32603, e))?;
             let is_err = !record.validation_errors.is_empty();
-            let engine_connected = CommandBridge::is_engine_bridge_connected(&commands_dir);
+            let mut queued_live_actions = None;
+            if !is_err && allow_live {
+                let live_actions = LiveGameActions::from_patches(
+                    Some(&record.command_id),
+                    record.car_setup_patch.as_ref(),
+                    record.pit_strategy_patch.as_ref(),
+                    current_setup.as_ref(),
+                    &[],
+                    true,
+                );
+                if !live_actions.is_empty() {
+                    queued_live_actions = Some(live_actions.clone());
+                    guard
+                        .radio_hub
+                        .enqueue_live_actions(player_idx, live_actions);
+                }
+            }
+            let engine_connected =
+                dll_connected || CommandBridge::is_engine_bridge_connected(&commands_dir);
             guard.bump_ui_version();
             let text = serde_json::to_string_pretty(&json!({
                 "engine_bridge_connected": engine_connected,
+                "queued_for_in_game_execution": queued_live_actions.is_some(),
+                "live_actions": queued_live_actions,
                 "command": record
             }))
             .map_err(|e| (-32603, e.to_string()))?;
@@ -387,12 +489,140 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 "isError": is_err
             }))
         }
+        "execute_mfd_command" => {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP live MFD / pit strategy command")
+                .to_string();
+            let radio_reply = args
+                .get("radio_reply")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let run_game_commands: Vec<String> = args
+                .get("run_game_commands")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let next_tyre_pressure_psi = args
+                .get("next_tyre_pressure_psi")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .map_err(|e| (-32602, format!("Invalid next_tyre_pressure_psi: {e}")))?;
+
+            let pit_patch = PitStrategyPatch {
+                next_tyre_pressure_psi,
+                next_front_wing_value: args
+                    .get("next_front_wing_value")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+                next_front_wing_action: args
+                    .get("next_front_wing_action")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                target_tyre_compound: args
+                    .get("target_tyre_compound")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                target_ers_deploy_mode: None,
+                target_fuel_mix: args
+                    .get("target_fuel_mix")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                brake_bias_pct: args
+                    .get("brake_bias_pct")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8),
+                diff_on_throttle_pct: args
+                    .get("diff_on_throttle_pct")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8),
+                diff_off_throttle_pct: args
+                    .get("diff_off_throttle_pct")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u8),
+                box_this_lap: args.get("box_this_lap").and_then(Value::as_bool),
+                strategy_prompt_response: args
+                    .get("strategy_prompt_response")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+            let has_pit_fields = pit_patch.next_tyre_pressure_psi.is_some()
+                || pit_patch.next_front_wing_value.is_some()
+                || pit_patch.next_front_wing_action.is_some()
+                || pit_patch.target_tyre_compound.is_some()
+                || pit_patch.target_fuel_mix.is_some()
+                || pit_patch.brake_bias_pct.is_some()
+                || pit_patch.diff_on_throttle_pct.is_some()
+                || pit_patch.diff_off_throttle_pct.is_some()
+                || pit_patch.box_this_lap.is_some()
+                || pit_patch.strategy_prompt_response.is_some();
+
+            let (cmd_record, outbound) = execute_mfd_strategy_command(
+                state,
+                "mcp:execute_mfd_command",
+                reason,
+                if has_pit_fields {
+                    Some(pit_patch)
+                } else {
+                    None
+                },
+                run_game_commands,
+                radio_reply,
+            )
+            .map_err(|e| (-32602, e))?;
+
+            let dll_connected = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.radio_hub.is_dll_connected()
+            };
+            let text = serde_json::to_string_pretty(&json!({
+                "dll_connected": dll_connected,
+                "queued_for_in_game_execution": true,
+                "outbound": outbound,
+                "command": cmd_record
+            }))
+            .map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }))
+        }
         "get_command_status" => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
-            let status = guard.command_bridge.status_export(&commands_dir);
+            let mut status = guard.command_bridge.status_export(&commands_dir);
+            let dll_connected = guard.radio_hub.is_dll_connected();
+            if dll_connected {
+                status.engine_bridge_connected = true;
+                status.engine_bridge_note =
+                    "Swofty Native DLL (ai_engineer_radio.dll) is connected and executing live MFD, pit tyre/wing/pressure, and radio commands."
+                        .to_string();
+            }
+            let hb = guard.radio_hub.dll_heartbeat.as_ref();
+            let payload = json!({
+                "status": status,
+                "native_dll": {
+                    "connected": dll_connected,
+                    "dll_version": hb.map(|h| h.dll_version.as_str()).unwrap_or(""),
+                    "voice_armed": hb.map(|h| h.voice_armed).unwrap_or(false),
+                    "radio_available": hb.map(|h| h.radio_available).unwrap_or(false),
+                    "mfd_available": hb.map(|h| h.mfd_available).unwrap_or(false),
+                    "cars_live_available": hb.map(|h| h.cars_live_available).unwrap_or(false),
+                    "fuel_mix_available": hb.map(|h| h.fuel_mix_available).unwrap_or(false),
+                    "setup_queue_available": hb.map(|h| h.setup_queue_available).unwrap_or(false),
+                    "available_voice_commands": guard.radio_hub.available_voice_commands()
+                }
+            });
             let text =
-                serde_json::to_string_pretty(&status).map_err(|e| (-32603, e.to_string()))?;
+                serde_json::to_string_pretty(&payload).map_err(|e| (-32603, e.to_string()))?;
             Ok(json!({
                 "content": [{ "type": "text", "text": text }],
                 "isError": false
@@ -414,6 +644,7 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                 "engineer_mode": guard.config.engineer_mode.as_str(),
                 "pending_count": guard.radio_hub.pending_count(),
+                "available_voice_commands": guard.radio_hub.available_voice_commands(),
                 "requests": items
             }))
             .map_err(|e| (-32603, e.to_string()))?;
@@ -433,10 +664,21 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 .get("detailed_notes")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let run_game_command = args
-                .get("run_game_command")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let mut run_game_commands: Vec<String> = args
+                .get("run_game_commands")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(single) = args.get("run_game_command").and_then(Value::as_str)
+                && !single.trim().is_empty()
+            {
+                run_game_commands.push(single.to_string());
+            }
             let car_setup_patch: Option<CarSetupPatch> = args
                 .get("car_setup_patch")
                 .filter(|v| !v.is_null())
@@ -458,7 +700,7 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 detailed_notes,
                 car_setup_patch,
                 pit_strategy_patch,
-                run_game_command,
+                run_game_commands,
             )
             .map_err(|e| (-32602, e))?;
 

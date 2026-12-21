@@ -2,9 +2,9 @@
   "schema_version": 1,
   "id": "tasteroid.ai-engineer-telemetry",
   "name": "F1 25 AI Engineer Telemetry",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "TAsteroid",
-  "description": "Exports downsampled F1 25 / F1 26 UDP telemetry, built-in MCP server (Antigravity), DeepSeek API race engineer, and in-game voice radio / MFD integration.",
+  "description": "Exports downsampled F1 25 / F1 26 UDP telemetry, built-in MCP server (Antigravity), DeepSeek API race engineer, in-game voice radio / MFD integration, and live MFD / pit-stop execution.",
   "license": "MIT",
   "kind": ["native", "ui"],
   "category": "utility",
@@ -29,6 +29,14 @@
       "type": "toggle",
       "label": "Play AI Replies on Team Radio",
       "description": "Play AI Engineer replies back over F1 25's in-game team radio channel.",
+      "default": true,
+      "binds": "native"
+    },
+    {
+      "id": "enable_live_mfd_control",
+      "type": "toggle",
+      "label": "Allow AI Live MFD & Pit Control",
+      "description": "Allow MCP / DeepSeek AI Engineer to execute in-race MFD & pit-stop settings (brake bias, diff, fuel mix, pit tyres, front wing, pit tyre pressures, Box).",
       "default": true,
       "binds": "native"
     }

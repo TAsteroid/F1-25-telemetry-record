@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry.
-// Bridges F1 25's native voice recogniser, MFD quick actions, and team radio channel
-// with the companion Rust Launcher Helper (127.0.0.1:20779).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.2.1).
+// Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
+// and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
+// next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -13,8 +14,11 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -32,39 +37,94 @@
 #include <swofty/json.hpp>
 #include <swofty/mfd.hpp>
 #include <swofty/mixin.hpp>
+#include <swofty/systems/cars.hpp>
 #include <swofty/systems/radio.hpp>
+#include <swofty/systems/speech.hpp>
 #include <swofty/systems/voice.hpp>
 
+namespace cars = swofty::cars;
 namespace ev = swofty::events;
 namespace mfd = swofty::hud::mfd;
 namespace rd = swofty::radio;
+namespace sp = swofty::speech;
 namespace vc = swofty::voice;
 
 SWOFTY_SETTING(bool, enable_voice_takeover, true);
 SWOFTY_SETTING(bool, enable_radio_playback, true);
+SWOFTY_SETTING(bool, enable_live_mfd_control, true);
 
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
+constexpr const char *DLL_VERSION = "0.2.1";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
-    enum class Kind { ListenStart, ListenStop, AskText };
+    enum class Kind { ListenStart, ListenStop, AskText, ReportActionResult };
     Kind kind;
     std::string source;
     std::string text;
 };
 
+struct QueuedVoiceStep {
+    std::string token;
+    bool retried_after_box = false;
+};
+
+struct PendingActionBatch {
+    std::string command_id;
+    float brake_bias_ratio = 0.0f;
+    float diff_on_throttle_ratio = 0.0f;
+    float diff_off_throttle_ratio = 0.0f;
+    std::string fuel_mix;
+    std::array<float, 4> pit_tyre_pressure_psi{0.0f, 0.0f, 0.0f, 0.0f}; // [rl, rr, fl, fr]
+    std::deque<QueuedVoiceStep> voice_steps;
+    bool immediate_done = false;
+    bool all_ok = true;
+    std::vector<std::string> results;
+};
+
 std::mutex g_mu;
 std::condition_variable g_cv;
 std::deque<WorkerTask> g_tasks;
+
+std::mutex g_action_mu;
+std::deque<PendingActionBatch> g_action_batches;
+std::atomic<bool> g_has_pending_actions{false};
+
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_voice_armed{false};
 std::atomic<uint16_t> g_api_port{DEFAULT_API_PORT};
+std::atomic<int32_t> g_last_player_car_idx{-1};
+
+// Speech playback tracking so multi-command voice sequences wait for engineer VO to finish.
+std::atomic<bool> g_speech_active{false};
+std::atomic<int64_t> g_speech_started_ms{0};
+std::atomic<int64_t> g_last_speech_end_ms{0};
+std::atomic<int64_t> g_last_voice_run_ms{0};
+
 std::filesystem::path g_addon_dir;
 uint32_t g_cmd_setup_id = 0;
 uint32_t g_cmd_pit_id = 0;
 uint32_t g_cmd_pace_id = 0;
+uint32_t g_frame_token = 0;
+
+int64_t now_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string to_lower_ascii(std::string_view in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
 
 std::filesystem::path detect_addon_dir()
 {
@@ -144,7 +204,6 @@ std::string sanitize_radio_text(std::string_view raw)
     while (!clean.empty() && clean.back() == ' ')
         clean.pop_back();
 
-    // Truncate cleanly on UTF-8 character boundary within SWOFTY_RADIO_TEXT_BYTES (240).
     constexpr size_t kMaxBytes = rd::TEXT_BYTES;
     if (clean.size() > kMaxBytes) {
         size_t cut = kMaxBytes;
@@ -165,7 +224,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.2.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;
@@ -241,11 +300,395 @@ void enqueue_task(WorkerTask task)
 {
     {
         std::lock_guard<std::mutex> lock(g_mu);
-        if (g_tasks.size() < 32) {
+        if (g_tasks.size() < 48) {
             g_tasks.push_back(std::move(task));
         }
     }
     g_cv.notify_one();
+}
+
+void enqueue_action_batch(PendingActionBatch batch)
+{
+    bool has_work = batch.brake_bias_ratio > 0.0f || batch.diff_on_throttle_ratio > 0.0f ||
+                    batch.diff_off_throttle_ratio > 0.0f || !batch.fuel_mix.empty() || !batch.voice_steps.empty();
+    for (float p : batch.pit_tyre_pressure_psi) {
+        if (p > 0.0f) {
+            has_work = true;
+            break;
+        }
+    }
+    if (!has_work)
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(g_action_mu);
+        if (g_action_batches.size() < 16) {
+            g_action_batches.push_back(std::move(batch));
+            g_has_pending_actions.store(true, std::memory_order_release);
+        }
+    }
+}
+
+const char *car_result_name(swofty::Result r)
+{
+    switch (r) {
+    case swofty::Result::ok: return "ok";
+    case swofty::Result::late: return "late";
+    case swofty::Result::unavailable: return "unavailable";
+    case swofty::Result::invalid: return "invalid";
+    default: return "error";
+    }
+}
+
+std::optional<cars::live::Car> find_player_car()
+{
+    if (!cars::live::available())
+        return std::nullopt;
+    auto all = cars::live::cars();
+    for (const auto &car : all) {
+        if (auto ctrl = car.control(); ctrl && ctrl->mode == swofty::sessions::Control::human) {
+            g_last_player_car_idx.store(static_cast<int32_t>(car.index()), std::memory_order_relaxed);
+            return car;
+        }
+    }
+    for (const auto &car : all) {
+        if (!car.is_ai()) {
+            g_last_player_car_idx.store(static_cast<int32_t>(car.index()), std::memory_order_relaxed);
+            return car;
+        }
+    }
+    int32_t cached = g_last_player_car_idx.load(std::memory_order_relaxed);
+    if (cached >= 0) {
+        for (const auto &car : all) {
+            if (static_cast<int32_t>(car.index()) == cached) {
+                return car;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+bool setup_queue_available()
+{
+    auto t = swofty::detail::live_car_ops();
+    return t && t->version >= 5 && t->setup_slider && t->queue_setup_step;
+}
+
+std::string find_matching_voice_phrase(const std::vector<std::string> &cmds,
+                                       const std::vector<std::string_view> &must_contain_any,
+                                       const std::vector<std::string_view> &must_not_contain = {})
+{
+    for (const auto &cmd : cmds) {
+        std::string low = to_lower_ascii(cmd);
+        bool banned = false;
+        for (auto ex : must_not_contain) {
+            if (low.find(ex) != std::string::npos || cmd.find(ex) != std::string::npos) {
+                banned = true;
+                break;
+            }
+        }
+        if (banned)
+            continue;
+        for (auto needle : must_contain_any) {
+            if (low.find(needle) != std::string::npos || cmd.find(needle) != std::string::npos) {
+                return cmd;
+            }
+        }
+    }
+    return {};
+}
+
+// Resolve canonical intent token (e.g. "tyre:wet", "wing:up", "Box") against active F1 25 voice commands.
+std::vector<std::string> resolve_voice_candidates(const std::string &token, const std::vector<std::string> &live_cmds)
+{
+    std::vector<std::string> out;
+    auto push_unique = [&](std::string s) {
+        if (s.empty())
+            return;
+        for (const auto &existing : out) {
+            if (to_lower_ascii(existing) == to_lower_ascii(s))
+                return;
+        }
+        out.push_back(std::move(s));
+    };
+
+    std::string low = to_lower_ascii(token);
+    if (low == "box" || low == "box this lap") {
+        // "Box" is the language-independent XML keyword name in F1 25.
+        push_unique("Box");
+        push_unique(find_matching_voice_phrase(live_cmds, {"box", "进站"}));
+        push_unique("box this lap");
+    } else if (low == "tyre:wet") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"full wet", "full wets", "全雨", "大雨"}, {"inter"}));
+        push_unique(find_matching_voice_phrase(live_cmds, {"wet"}, {"inter"}));
+        push_unique("set full wets");
+        push_unique("FullWet");
+    } else if (low == "tyre:inter") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"inter", "半雨", "中性雨"}));
+        push_unique("set intermediates");
+        push_unique("Intermediate");
+    } else if (low == "tyre:soft") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"soft", "软胎"}, {"super", "ultra", "hyper"}));
+        push_unique("set soft tyres");
+        push_unique("Soft");
+    } else if (low == "tyre:medium") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"medium", "中性胎", "黄胎"}));
+        push_unique("set medium tyres");
+        push_unique("Medium");
+    } else if (low == "tyre:hard") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"hard", "硬胎", "白胎"}));
+        push_unique("set hard tyres");
+        push_unique("Hard");
+    } else if (low == "wing:up") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"wing up", "more wing", "increase front wing", "前翼调高", "增加前翼"}));
+        push_unique("adjust wing up");
+    } else if (low == "wing:down") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"wing down", "less wing", "decrease front wing", "前翼调低", "减少前翼"}));
+        push_unique("change wing down");
+    } else if (low == "wing:balance") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"wing balance", "reset wing", "平衡前翼", "重置前翼"}));
+        push_unique("set wing balance");
+    } else if (low == "strategy:confirm") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"confirm", "确认"}));
+        push_unique("confirm change");
+    } else if (low == "strategy:keep") {
+        push_unique(find_matching_voice_phrase(live_cmds, {"keep", "保持"}));
+        push_unique("keep current");
+    } else {
+        push_unique(token);
+        push_unique(find_matching_voice_phrase(live_cmds, {low}));
+    }
+    return out;
+}
+
+void execute_immediate_mfd_actions(PendingActionBatch &batch)
+{
+    bool needs_car = batch.brake_bias_ratio > 0.0f || batch.diff_on_throttle_ratio > 0.0f ||
+                     batch.diff_off_throttle_ratio > 0.0f || !batch.fuel_mix.empty();
+    bool has_pit_psi = false;
+    for (float p : batch.pit_tyre_pressure_psi) {
+        if (p > 0.0f) {
+            has_pit_psi = true;
+            needs_car = true;
+        }
+    }
+    if (!needs_car) {
+        batch.immediate_done = true;
+        return;
+    }
+
+    auto car_opt = find_player_car();
+    if (!car_opt) {
+        batch.all_ok = false;
+        batch.results.push_back("cars.live: player car not on track or swofty_core cars::live unavailable");
+        batch.immediate_done = true;
+        return;
+    }
+    const cars::live::Car &car = *car_opt;
+
+    if (batch.brake_bias_ratio > 0.0f) {
+        auto r = car.set(cars::live::Field::brakes_bias, batch.brake_bias_ratio);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "mfd.brake_bias=%.0f%% -> %s", batch.brake_bias_ratio * 100.0f,
+                      car_result_name(r));
+        batch.results.emplace_back(buf);
+        if (r != swofty::Result::ok)
+            batch.all_ok = false;
+    }
+
+    if (batch.diff_on_throttle_ratio > 0.0f) {
+        auto r = car.set(cars::live::Field::diff_on_throttle, batch.diff_on_throttle_ratio);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "mfd.diff_on_throttle=%.0f%% -> %s", batch.diff_on_throttle_ratio * 100.0f,
+                      car_result_name(r));
+        batch.results.emplace_back(buf);
+        if (r != swofty::Result::ok)
+            batch.all_ok = false;
+    }
+
+    if (batch.diff_off_throttle_ratio > 0.0f) {
+        auto r = car.set(cars::live::Field::diff_off_throttle, batch.diff_off_throttle_ratio);
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "mfd.diff_off_throttle=%.0f%% -> %s", batch.diff_off_throttle_ratio * 100.0f,
+                      car_result_name(r));
+        batch.results.emplace_back(buf);
+        if (r != swofty::Result::ok)
+            batch.all_ok = false;
+    }
+
+    if (!batch.fuel_mix.empty()) {
+        std::optional<cars::live::FuelMix> mix;
+        if (batch.fuel_mix == "lean")
+            mix = cars::live::FuelMix::lean;
+        else if (batch.fuel_mix == "standard")
+            mix = cars::live::FuelMix::standard;
+        else if (batch.fuel_mix == "rich")
+            mix = cars::live::FuelMix::rich;
+        else if (batch.fuel_mix == "max")
+            mix = cars::live::FuelMix::max;
+
+        if (mix) {
+            auto r = cars::live::set_fuel_mix(car.index(), *mix);
+            batch.results.push_back("mfd.fuel_mix=" + batch.fuel_mix + " -> " + car_result_name(r));
+            if (r != swofty::Result::ok)
+                batch.all_ok = false;
+        }
+    }
+
+    if (has_pit_psi) {
+        // Swofty slider mapping (swofty_api.h): 0=FR, 1=FL, 2=RR, 3=RL.
+        // Incoming pit_tyre_pressure_psi uses UDP order: [0]=RL, [1]=RR, [2]=FL, [3]=FR.
+        struct CornerMap {
+            const char *name;
+            size_t udp_idx;
+            cars::events::SetupSlider slider;
+        };
+        constexpr CornerMap kCorners[4] = {
+            {"fr", 3, cars::events::SetupSlider::tyre_pressure_0},
+            {"fl", 2, cars::events::SetupSlider::tyre_pressure_1},
+            {"rr", 1, cars::events::SetupSlider::tyre_pressure_2},
+            {"rl", 0, cars::events::SetupSlider::tyre_pressure_3},
+        };
+        for (const auto &c : kCorners) {
+            float target_psi = batch.pit_tyre_pressure_psi[c.udp_idx];
+            if (target_psi <= 0.0f)
+                continue;
+            auto st = cars::live::setup_slider(car.index(), c.slider);
+            if (!st || st->steps <= 0 || st->max <= st->min) {
+                batch.results.push_back(std::string("pit.psi_") + c.name + " -> unavailable");
+                batch.all_ok = false;
+                continue;
+            }
+            double norm = (static_cast<double>(target_psi) - st->min) / (st->max - st->min);
+            norm = std::clamp(norm, 0.0, 1.0);
+            int32_t step = std::clamp<int32_t>(static_cast<int32_t>(std::lround(norm * st->steps)), 0, st->steps);
+            auto r = cars::live::queue_setup_step(car.index(), c.slider, step);
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "pit.psi_%s=%.1fpsi (step %d/%d) -> %s", c.name, target_psi, step,
+                          st->steps, car_result_name(r));
+            batch.results.emplace_back(buf);
+            if (r != swofty::Result::ok)
+                batch.all_ok = false;
+        }
+    }
+
+    batch.immediate_done = true;
+}
+
+void report_batch_finished(const PendingActionBatch &batch)
+{
+    if (batch.results.empty() && batch.command_id.empty())
+        return;
+
+    std::string json = std::string(R"({"command_id":")") + json_escape(batch.command_id) +
+                       R"(","all_ok":)" + (batch.all_ok ? "true" : "false") + R"(,"results":[)";
+    for (size_t i = 0; i < batch.results.size(); ++i) {
+        if (i > 0)
+            json.push_back(',');
+        json.push_back('"');
+        json += json_escape(batch.results[i]);
+        json.push_back('"');
+    }
+    json += "]}";
+    enqueue_task({WorkerTask::Kind::ReportActionResult, "mfd", std::move(json)});
+}
+
+// Per-frame flow-thread callback: executes immediate cars::live writes and speech-paced voice commands.
+void on_game_frame(double, void *)
+{
+    if (!g_has_pending_actions.load(std::memory_order_acquire))
+        return;
+    if (!enable_live_mfd_control.get()) {
+        std::lock_guard<std::mutex> lock(g_action_mu);
+        g_action_batches.clear();
+        g_has_pending_actions.store(false, std::memory_order_release);
+        return;
+    }
+
+    PendingActionBatch finished_batch;
+    bool has_finished = false;
+
+    {
+        std::lock_guard<std::mutex> lock(g_action_mu);
+        if (g_action_batches.empty()) {
+            g_has_pending_actions.store(false, std::memory_order_release);
+            return;
+        }
+
+        PendingActionBatch &batch = g_action_batches.front();
+        if (!batch.immediate_done) {
+            execute_immediate_mfd_actions(batch);
+        }
+
+        if (!batch.voice_steps.empty()) {
+            int64_t t = now_ms();
+            bool speech_busy = g_speech_active.load(std::memory_order_relaxed) &&
+                               (t - g_speech_started_ms.load(std::memory_order_relaxed) < 5500);
+            bool cooling_down = (t - g_last_speech_end_ms.load(std::memory_order_relaxed) < 450) ||
+                                (t - g_last_voice_run_ms.load(std::memory_order_relaxed) < 750);
+
+            if (!speech_busy && !cooling_down) {
+                QueuedVoiceStep step = std::move(batch.voice_steps.front());
+                batch.voice_steps.pop_front();
+
+                if (!vc::available()) {
+                    batch.all_ok = false;
+                    batch.results.push_back("voice:'" + step.token + "' -> unavailable");
+                } else {
+                    auto live_cmds = vc::commands();
+                    auto candidates = resolve_voice_candidates(step.token, live_cmds);
+                    vc::Result last_res = vc::Result::not_active;
+                    std::string executed_phrase;
+                    for (const auto &cand : candidates) {
+                        last_res = vc::run(cand);
+                        if (last_res == vc::Result::ok) {
+                            executed_phrase = cand;
+                            break;
+                        }
+                    }
+
+                    if (last_res == vc::Result::ok) {
+                        g_last_voice_run_ms.store(t, std::memory_order_relaxed);
+                        batch.results.push_back("voice:'" + step.token + "' ('" + executed_phrase + "') -> ok");
+                        swofty::log("[ai-engineer] vc::run('%s' via '%s') -> ok", step.token.c_str(),
+                                    executed_phrase.c_str());
+                    } else {
+                        // In some F1 lists, tyre/wing commands appear after calling "Box".
+                        // If "Box" is queued ahead in this batch, defer once and retry right after "Box".
+                        bool box_ahead = false;
+                        for (const auto &rem : batch.voice_steps) {
+                            if (to_lower_ascii(rem.token) == "box") {
+                                box_ahead = true;
+                                break;
+                            }
+                        }
+                        if (box_ahead && !step.retried_after_box &&
+                            (step.token.starts_with("tyre:") || step.token.starts_with("wing:"))) {
+                            step.retried_after_box = true;
+                            batch.voice_steps.push_back(std::move(step));
+                        } else {
+                            batch.all_ok = false;
+                            batch.results.push_back("voice:'" + step.token + "' -> " + vc::name(last_res));
+                            swofty::log("[ai-engineer] vc::run('%s') -> %s", step.token.c_str(), vc::name(last_res));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (batch.immediate_done && batch.voice_steps.empty()) {
+            finished_batch = std::move(batch);
+            g_action_batches.pop_front();
+            has_finished = true;
+            if (g_action_batches.empty()) {
+                g_has_pending_actions.store(false, std::memory_order_release);
+            }
+        }
+    }
+
+    if (has_finished) {
+        report_batch_finished(finished_batch);
+    }
 }
 
 void on_voice_listen(void *, int on)
@@ -262,7 +705,6 @@ void process_task(const WorkerTask &task)
         break;
     }
     case WorkerTask::Kind::ListenStop: {
-        // Stopping mic and transcribing via STT can take a few seconds.
         HttpResponse resp = localhost_http(L"POST", L"/api/v1/radio/listen", R"({"listening":false})", 15000);
         if (resp.status == 200 && !resp.body.empty()) {
             swofty::json::Error err;
@@ -282,14 +724,15 @@ void process_task(const WorkerTask &task)
         localhost_http(L"POST", L"/api/v1/radio/ask", payload, 5000);
         break;
     }
+    case WorkerTask::Kind::ReportActionResult: {
+        localhost_http(L"POST", L"/api/v1/radio/action_result", task.text, 3000);
+        break;
+    }
     }
 }
 
 void poll_outbound_radio()
 {
-    if (!enable_radio_playback.get())
-        return;
-
     HttpResponse resp = localhost_http(L"GET", L"/api/v1/radio/outbound", "", 1500);
     if (resp.status != 200 || resp.body.empty())
         return;
@@ -306,45 +749,99 @@ void poll_outbound_radio()
     std::string text = sanitize_radio_text(val["text"].as_string(""));
     int vehicle_idx = static_cast<int>(val["vehicle"].as_int(0));
     bool has_audio = val["has_audio"].as_bool(false);
-    std::string run_cmd(val["run_game_command"].as_string(""));
+    std::string legacy_cmd(val["run_game_command"].as_string(""));
 
-    std::string rel_audio;
-    if (has_audio && !id_str.empty() && !g_addon_dir.empty()) {
-        std::wstring clip_path = L"/api/v1/radio/clip/" + std::wstring(id_str.begin(), id_str.end());
-        HttpResponse wav = localhost_http(L"GET", clip_path, "", 4000);
-        if (wav.status == 200 && wav.body.size() > 44) {
-            std::error_code ec;
-            auto radio_dir = g_addon_dir / "radio";
-            std::filesystem::create_directories(radio_dir, ec);
-            std::string fname = "reply_" + id_str + ".wav";
-            auto full_path = radio_dir / fname;
-            std::ofstream out(full_path, std::ios::binary | std::ios::trunc);
-            if (out) {
-                out.write(wav.body.data(), static_cast<std::streamsize>(wav.body.size()));
-                out.close();
-                rel_audio = "radio/" + fname;
-                prune_old_radio_clips(radio_dir);
+    if (enable_radio_playback.get() && !text.empty()) {
+        std::string rel_audio;
+        if (has_audio && !id_str.empty() && !g_addon_dir.empty()) {
+            std::wstring clip_path = L"/api/v1/radio/clip/" + std::wstring(id_str.begin(), id_str.end());
+            HttpResponse wav = localhost_http(L"GET", clip_path, "", 4000);
+            if (wav.status == 200 && wav.body.size() > 44) {
+                std::error_code ec;
+                auto radio_dir = g_addon_dir / "radio";
+                std::filesystem::create_directories(radio_dir, ec);
+                std::string fname = "reply_" + id_str + ".wav";
+                auto full_path = radio_dir / fname;
+                std::ofstream out(full_path, std::ios::binary | std::ios::trunc);
+                if (out) {
+                    out.write(wav.body.data(), static_cast<std::streamsize>(wav.body.size()));
+                    out.close();
+                    rel_audio = "radio/" + fname;
+                    prune_old_radio_clips(radio_dir);
+                }
+            }
+        }
+
+        if (rd::available()) {
+            rd::Message msg;
+            msg.text = text;
+            msg.vehicle = static_cast<uint8_t>(vehicle_idx >= 0 && vehicle_idx <= 21 ? vehicle_idx : 0);
+            msg.role = rd::Role::engineer;
+            msg.category = rd::Category::strategy;
+            msg.audio = rel_audio;
+            rd::Posted posted = rd::post(msg);
+            if (!posted.ok()) {
+                swofty::log("[ai-engineer] radio post failed: %s", rd::name(posted.result));
             }
         }
     }
 
-    if (!text.empty() && rd::available()) {
-        rd::Message msg;
-        msg.text = text;
-        msg.vehicle = static_cast<uint8_t>(vehicle_idx >= 0 && vehicle_idx <= 21 ? vehicle_idx : 0);
-        msg.role = rd::Role::engineer;
-        msg.category = rd::Category::strategy;
-        msg.audio = rel_audio;
-        rd::Posted posted = rd::post(msg);
-        if (!posted.ok()) {
-            swofty::log("[ai-engineer] radio post failed: %s", rd::name(posted.result));
+    PendingActionBatch batch;
+    const auto &actions = val["live_actions"];
+    if (actions.is_object()) {
+        batch.command_id = std::string(actions["command_id"].as_string(""));
+        batch.brake_bias_ratio = static_cast<float>(actions["brake_bias_ratio"].as_double(0.0));
+        batch.diff_on_throttle_ratio = static_cast<float>(actions["diff_on_throttle_ratio"].as_double(0.0));
+        batch.diff_off_throttle_ratio = static_cast<float>(actions["diff_off_throttle_ratio"].as_double(0.0));
+        batch.fuel_mix = std::string(actions["fuel_mix"].as_string(""));
+
+        const auto &psi = actions["pit_tyre_pressure_psi"];
+        if (psi.is_array()) {
+            for (size_t i = 0; i < 4 && i < psi.size(); ++i) {
+                batch.pit_tyre_pressure_psi[i] = static_cast<float>(psi[i].as_double(0.0));
+            }
+        }
+
+        const auto &vcmds = actions["voice_commands"];
+        if (vcmds.is_array()) {
+            for (size_t i = 0; i < vcmds.size(); ++i) {
+                std::string_view c = vcmds[i].as_string("");
+                if (!c.empty()) {
+                    batch.voice_steps.push_back(QueuedVoiceStep{std::string(c), false});
+                }
+            }
         }
     }
-
-    if (!run_cmd.empty() && vc::available()) {
-        vc::Result r = vc::run(run_cmd);
-        swofty::log("[ai-engineer] vc::run('%s') -> %s", run_cmd.c_str(), vc::name(r));
+    if (batch.voice_steps.empty() && !legacy_cmd.empty()) {
+        batch.voice_steps.push_back(QueuedVoiceStep{legacy_cmd, false});
     }
+
+    enqueue_action_batch(std::move(batch));
+}
+
+void send_heartbeat()
+{
+    g_api_port.store(resolve_api_port());
+    auto cmds = vc::available() ? vc::commands() : std::vector<std::string>{};
+
+    std::string hb = std::string(R"({"dll_version":")") + DLL_VERSION + R"(","voice_armed":)" +
+                     (g_voice_armed.load() ? "true" : "false") + R"(,"radio_available":)" +
+                     (rd::available() ? "true" : "false") + R"(,"mfd_available":)" +
+                     (mfd::available() ? "true" : "false") + R"(,"cars_live_available":)" +
+                     (cars::live::available() ? "true" : "false") + R"(,"fuel_mix_available":)" +
+                     (cars::live::set_fuel_mix_available() ? "true" : "false") + R"(,"setup_queue_available":)" +
+                     (setup_queue_available() ? "true" : "false") + R"(,"available_voice_commands":[)";
+
+    size_t limit = std::min<size_t>(cmds.size(), 64);
+    for (size_t i = 0; i < limit; ++i) {
+        if (i > 0)
+            hb.push_back(',');
+        hb.push_back('"');
+        hb += json_escape(cmds[i]);
+        hb.push_back('"');
+    }
+    hb += "]}";
+    localhost_http(L"POST", L"/api/v1/radio/heartbeat", hb, 1000);
 }
 
 void worker_loop()
@@ -357,7 +854,7 @@ void worker_loop()
         bool has_task = false;
         {
             std::unique_lock<std::mutex> lock(g_mu);
-            g_cv.wait_for(lock, std::chrono::milliseconds(250), [] {
+            g_cv.wait_for(lock, std::chrono::milliseconds(200), [] {
                 return !g_tasks.empty() || !g_running.load();
             });
             if (!g_running.load())
@@ -377,15 +874,10 @@ void worker_loop()
         auto now = std::chrono::steady_clock::now();
         if (now - last_hb >= std::chrono::seconds(4)) {
             last_hb = now;
-            g_api_port.store(resolve_api_port());
-            std::string hb = std::string(R"({"dll_version":"0.2.0","voice_armed":)") +
-                             (g_voice_armed.load() ? "true" : "false") + R"(,"radio_available":)" +
-                             (rd::available() ? "true" : "false") + R"(,"mfd_available":)" +
-                             (mfd::available() ? "true" : "false") + "}";
-            localhost_http(L"POST", L"/api/v1/radio/heartbeat", hb, 1000);
+            send_heartbeat();
         }
 
-        if (now - last_poll >= std::chrono::milliseconds(400)) {
+        if (now - last_poll >= std::chrono::milliseconds(300)) {
             last_poll = now;
             poll_outbound_radio();
         }
@@ -399,7 +891,7 @@ SWOFTY_ON_LOAD
     g_addon_dir = detect_addon_dir();
     g_api_port.store(resolve_api_port());
 
-    swofty::log("[ai-engineer] native radio bridge v0.2.0 loading (port=%u)",
+    swofty::log("[ai-engineer] native radio & live MFD bridge v%s loading (port=%u)", DLL_VERSION,
                 static_cast<unsigned>(g_api_port.load()));
 
     if (enable_voice_takeover.get() && vc::available()) {
@@ -446,6 +938,17 @@ SWOFTY_ON_LOAD
         });
     }
 
+    if (sp::live()) {
+        ev::on<sp::events::Line>().after([](const sp::events::Line &, const ev::Context &) {
+            g_speech_active.store(true, std::memory_order_relaxed);
+            g_speech_started_ms.store(now_ms(), std::memory_order_relaxed);
+        });
+        ev::on<sp::events::Ended>().after([](const sp::events::Ended &, const ev::Context &) {
+            g_speech_active.store(false, std::memory_order_relaxed);
+            g_last_speech_end_ms.store(now_ms(), std::memory_order_relaxed);
+        });
+    }
+
     if (mfd::available()) {
         ev::on<mfd::events::Row>().after([](const mfd::events::Row &e, const ev::Context &) {
             if (mfd::addon(e) != ADDON_ID || !e.pressed)
@@ -462,6 +965,11 @@ SWOFTY_ON_LOAD
                               "Give me a concise race engineer update on pace, tyre temps, fuel delta, and ERS deployment."});
             }
         });
+    }
+
+    if (ev::available()) {
+        ev::Result fr = ev::on_frame(&on_game_frame, nullptr, &g_frame_token);
+        swofty::log("[ai-engineer] flow-thread MFD executor on_frame -> %s", ev::name(fr));
     }
 
     if (!g_running.exchange(true)) {

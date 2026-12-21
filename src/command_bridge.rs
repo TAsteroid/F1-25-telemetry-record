@@ -42,15 +42,53 @@ pub struct CarSetupPatch {
     pub fuel_load_kg: Option<f32>,
 }
 
+impl CarSetupPatch {
+    /// Returns true if any garage-only fields (not live-executable via MFD/pit APIs) are specified.
+    pub fn has_garage_only_fields(&self) -> bool {
+        self.front_wing.is_some()
+            || self.rear_wing.is_some()
+            || self.front_camber.is_some()
+            || self.rear_camber.is_some()
+            || self.front_toe.is_some()
+            || self.rear_toe.is_some()
+            || self.front_suspension.is_some()
+            || self.rear_suspension.is_some()
+            || self.front_anti_roll_bar.is_some()
+            || self.rear_anti_roll_bar.is_some()
+            || self.front_ride_height.is_some()
+            || self.rear_ride_height.is_some()
+            || self.brake_pressure_pct.is_some()
+            || self.engine_braking_pct.is_some()
+            || self.tyre_pressure_psi.is_some()
+            || self.ballast.is_some()
+            || self.fuel_load_kg.is_some()
+    }
+}
+
 /// Partial pit-stop and MFD strategy patch intended for in-race adjustments.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PitStrategyPatch {
     pub next_tyre_pressure_psi: Option<WheelPatch>,
     pub next_front_wing_value: Option<f32>,
+    /// Explicit front-wing pit adjustment action: `"up"`, `"down"`, or `"balance"`.
+    #[serde(default)]
+    pub next_front_wing_action: Option<String>,
     pub target_tyre_compound: Option<String>,
     pub target_ers_deploy_mode: Option<String>,
     pub target_fuel_mix: Option<String>,
+    /// Instant live MFD brake bias percentage (50..70).
+    #[serde(default)]
+    pub brake_bias_pct: Option<u8>,
+    /// Instant live MFD on-throttle differential percentage (10..100).
+    #[serde(default)]
+    pub diff_on_throttle_pct: Option<u8>,
+    /// Instant live MFD off-throttle differential percentage (10..100).
+    #[serde(default)]
+    pub diff_off_throttle_pct: Option<u8>,
     pub box_this_lap: Option<bool>,
+    /// Respond to the game engineer's strategy change prompt: `"confirm"` or `"keep"`.
+    #[serde(default)]
+    pub strategy_prompt_response: Option<String>,
 }
 
 /// Incoming AI Race Engineer command (from MCP `propose_setup_change`, REST, or `pending_setup.json`).
@@ -99,9 +137,9 @@ pub struct SetupDiffItem {
 pub enum CommandStatus {
     /// Validated and staged for manual application or future Swofty Native Engine DLL consumption.
     StagedManualOrDll,
-    /// Validated and queued while a Phase 2 Native Engine DLL bridge is actively connected.
+    /// Validated and queued while the Swofty Native Engine DLL bridge is actively connected.
     QueuedForEngineBridge,
-    /// Marked applied (by user confirmation in UI or by Phase 2 Engine DLL).
+    /// Marked applied (by user confirmation in UI or by the Native Engine DLL).
     Applied,
     /// Rejected due to validation errors or user dismissal.
     Rejected,
@@ -118,6 +156,8 @@ pub struct QueuedAiCommand {
     pub status: CommandStatus,
     pub validation_errors: Vec<String>,
     pub diffs: Vec<SetupDiffItem>,
+    #[serde(default)]
+    pub execution_results: Vec<String>,
     pub car_setup_patch: Option<CarSetupPatch>,
     pub pit_strategy_patch: Option<PitStrategyPatch>,
 }
@@ -183,6 +223,17 @@ impl CommandBridge {
         current_setup: Option<&CarSetupSnapshot>,
         commands_dir: &Path,
     ) -> Result<QueuedAiCommand, String> {
+        let engine_connected = Self::is_engine_bridge_connected(commands_dir);
+        self.submit_with_bridge_hint(req, current_setup, commands_dir, engine_connected)
+    }
+
+    pub fn submit_with_bridge_hint(
+        &mut self,
+        req: AiCommandRequest,
+        current_setup: Option<&CarSetupSnapshot>,
+        commands_dir: &Path,
+        dll_connected: bool,
+    ) -> Result<QueuedAiCommand, String> {
         self.next_seq += 1;
         let now = Utc::now();
         let errors = validate_command(&req);
@@ -191,7 +242,7 @@ impl CommandBridge {
             .command_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("ai-{}-{:03}", now.format("%Y%m%d%H%M%S"), self.next_seq));
-        let engine_connected = Self::is_engine_bridge_connected(commands_dir);
+        let engine_connected = dll_connected || Self::is_engine_bridge_connected(commands_dir);
 
         let status = if !errors.is_empty() {
             CommandStatus::Rejected
@@ -211,6 +262,7 @@ impl CommandBridge {
             status,
             validation_errors: errors,
             diffs,
+            execution_results: Vec::new(),
             car_setup_patch: req.car_setup_patch,
             pit_strategy_patch: req.pit_strategy_patch,
         };
@@ -223,6 +275,35 @@ impl CommandBridge {
 
         self.persist(commands_dir)?;
         Ok(record)
+    }
+
+    /// Record execution feedback sent back by `native/ai_engineer_radio.dll`.
+    /// Marks the command `Applied` when all live actions succeeded and no garage-only setup fields remain.
+    pub fn record_execution_result(
+        &mut self,
+        command_id: &str,
+        results: Vec<String>,
+        all_ok: bool,
+        commands_dir: &Path,
+    ) -> Result<bool, String> {
+        let mut found = false;
+        for cmd in &mut self.commands {
+            if cmd.command_id == command_id {
+                cmd.execution_results.extend(results.clone());
+                let has_garage_only = cmd
+                    .car_setup_patch
+                    .as_ref()
+                    .is_some_and(CarSetupPatch::has_garage_only_fields);
+                if all_ok && !has_garage_only {
+                    cmd.status = CommandStatus::Applied;
+                }
+                found = true;
+            }
+        }
+        if found {
+            self.persist(commands_dir)?;
+        }
+        Ok(found)
     }
 
     pub fn mark_applied(&mut self, command_id: &str, commands_dir: &Path) -> Result<bool, String> {
@@ -436,11 +517,56 @@ pub fn validate_command(req: &AiCommandRequest) -> Vec<String> {
             50.0,
             &mut errors,
         );
+        if let Some(action) = &p.next_front_wing_action {
+            let lower = action.trim().to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "up" | "down" | "balance" | "increase" | "decrease" | "reset"
+            ) {
+                errors.push(format!(
+                    "next_front_wing_action '{action}' must be one of up, down, balance"
+                ));
+            }
+        }
+        check_u8("pit.brake_bias_pct", p.brake_bias_pct, 50, 70, &mut errors);
+        check_u8(
+            "pit.diff_on_throttle_pct",
+            p.diff_on_throttle_pct,
+            10,
+            100,
+            &mut errors,
+        );
+        check_u8(
+            "pit.diff_off_throttle_pct",
+            p.diff_off_throttle_pct,
+            10,
+            100,
+            &mut errors,
+        );
         if let Some(mode) = &p.target_ers_deploy_mode {
             let lower = mode.to_ascii_lowercase();
             if !matches!(lower.as_str(), "none" | "medium" | "hotlap" | "overtake") {
                 errors.push(format!(
                     "target_ers_deploy_mode '{mode}' must be one of None, Medium, Hotlap, Overtake"
+                ));
+            }
+        }
+        if let Some(mix) = &p.target_fuel_mix {
+            let lower = mix.trim().to_ascii_lowercase();
+            if !matches!(lower.as_str(), "lean" | "standard" | "rich" | "max") {
+                errors.push(format!(
+                    "target_fuel_mix '{mix}' must be one of Lean, Standard, Rich, Max"
+                ));
+            }
+        }
+        if let Some(resp) = &p.strategy_prompt_response {
+            let lower = resp.trim().to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "confirm" | "keep" | "confirm_change" | "keep_current"
+            ) {
+                errors.push(format!(
+                    "strategy_prompt_response '{resp}' must be one of confirm, keep"
                 ));
             }
         }
@@ -663,6 +789,32 @@ pub fn compute_diffs(
             p.next_front_wing_value,
             1,
         );
+        if let Some(action) = &p.next_front_wing_action {
+            diffs.push(SetupDiffItem {
+                field: "pit.next_front_wing_action".to_string(),
+                current_value: "-".to_string(),
+                proposed_value: action.clone(),
+                delta: "mfd".to_string(),
+            });
+        }
+        push_u8_diff(
+            &mut diffs,
+            "mfd.brake_bias_pct",
+            current.map(|c| c.brake_bias_pct),
+            p.brake_bias_pct,
+        );
+        push_u8_diff(
+            &mut diffs,
+            "mfd.diff_on_throttle_pct",
+            current.map(|c| c.on_throttle_diff_pct),
+            p.diff_on_throttle_pct,
+        );
+        push_u8_diff(
+            &mut diffs,
+            "mfd.diff_off_throttle_pct",
+            current.map(|c| c.off_throttle_diff_pct),
+            p.diff_off_throttle_pct,
+        );
         if let Some(c) = &p.target_tyre_compound {
             diffs.push(SetupDiffItem {
                 field: "pit.target_tyre_compound".to_string(),
@@ -681,7 +833,7 @@ pub fn compute_diffs(
         }
         if let Some(f) = &p.target_fuel_mix {
             diffs.push(SetupDiffItem {
-                field: "pit.target_fuel_mix".to_string(),
+                field: "mfd.target_fuel_mix".to_string(),
                 current_value: "-".to_string(),
                 proposed_value: f.clone(),
                 delta: "set".to_string(),
@@ -693,6 +845,14 @@ pub fn compute_diffs(
                 current_value: "-".to_string(),
                 proposed_value: box_now.to_string(),
                 delta: "set".to_string(),
+            });
+        }
+        if let Some(resp) = &p.strategy_prompt_response {
+            diffs.push(SetupDiffItem {
+                field: "pit.strategy_prompt_response".to_string(),
+                current_value: "-".to_string(),
+                proposed_value: resp.clone(),
+                delta: "voice".to_string(),
             });
         }
     }
