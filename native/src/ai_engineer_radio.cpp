@@ -3,6 +3,9 @@
 // Bridges F1 25's native voice recogniser, MFD quick actions, and team radio channel
 // with the companion Rust Launcher Helper (127.0.0.1:20779).
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif

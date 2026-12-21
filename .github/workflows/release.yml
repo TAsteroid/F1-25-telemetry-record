@@ -48,7 +48,7 @@ jobs:
         shell: cmd
         run: |
           mkdir target\native
-          cl /nologo /std:c++latest /O2 /EHsc /MT /LD /W3 /Inative\include native\src\ai_engineer_radio.cpp /Fe:target\native\ai_engineer_radio.dll /link winhttp.lib
+          cl /nologo /std:c++latest /Zc:preprocessor /DNOMINMAX /O2 /EHsc /MT /LD /W3 /Inative\include native\src\ai_engineer_radio.cpp /Fe:target\native\ai_engineer_radio.dll /link winhttp.lib
       - uses: actions/upload-artifact@v4
         with:
           name: bin-windows

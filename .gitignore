@@ -1,5 +1,6 @@
 /target
 /dist
+/radio
 /bin/*.exe
 /bin/f1-ai-engineer-helper
 *.swoftyaddon
