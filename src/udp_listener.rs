@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::command_bridge::poll_pending_command_file;
-use crate::exporter::export_telemetry;
+use crate::exporter::{prepare_export, write_prepared_export};
 use crate::protocol::{decode_packet_with_options, peek_lap_data_key};
 use crate::state::AppState;
 
@@ -39,6 +39,7 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
     let mut socket: Option<UdpSocket> = None;
     let mut buf = [0u8; 4096];
     let mut last_periodic_check = Instant::now() - Duration::from_secs(10);
+    let mut last_ui_bump = Instant::now() - Duration::from_secs(10);
     let mut desired_port: u16 = 20777;
     let mut forward_addr = String::new();
     // Tracks the `(session_uid, lap_num)` for which full-grid rival/teammate deltas were already parsed.
@@ -55,6 +56,7 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                 && let Ok(true) = poll_pending_command_file(&mut guard)
             {
                 guard.bump_ui_version();
+                last_ui_bump = Instant::now();
             }
         }
 
@@ -70,12 +72,14 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                     guard.udp_bound_port = Some(desired_port);
                     guard.udp_error = None;
                     guard.bump_ui_version();
+                    last_ui_bump = Instant::now();
                 }
                 Err(err) => {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.udp_bound_port = None;
                     guard.udp_error = Some(format!("Failed to bind UDP :{desired_port}: {err}"));
                     guard.bump_ui_version();
+                    last_ui_bump = Instant::now();
                     thread::sleep(Duration::from_millis(800));
                     continue;
                 }
@@ -103,57 +107,128 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                 };
 
                 if let Some(decoded) = decode_packet_with_options(&buf[..len], include_lap_grid) {
-                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if lap_key.is_some() {
-                        guard.tracker.store_raw_lap_packet(&buf[..len]);
-                    }
-                    let trigger = {
-                        let AppState {
-                            tracker, config, ..
-                        } = &mut *guard;
-                        tracker.ingest(decoded, config)
-                    };
-                    if include_lap_grid
-                        && let Some((uid, lap_num)) = lap_key
-                        && guard.tracker.last_race_position_lap() == Some(lap_num)
-                    {
-                        last_grid_lap_key = Some((uid, lap_num));
-                    } else if guard.tracker.last_race_position_lap().is_none() {
-                        last_grid_lap_key = None;
-                    }
-                    if trigger.export_summary || trigger.export_hotlap {
-                        let cfg = guard.config.clone();
-                        let data_dir = guard.data_dir.clone();
-                        match export_telemetry(
-                            &mut guard.tracker,
-                            &cfg,
-                            &data_dir,
-                            trigger.export_summary,
-                            trigger.export_hotlap,
-                            trigger.completed_lap,
-                        ) {
-                            Ok(report) => {
-                                guard.last_export_path = Some(report.latest_summary_path);
-                                guard.last_export_error = None;
-                            }
-                            Err(err) => {
-                                guard.last_export_error = Some(err);
+                    let (prepared_export, prepare_err, completed_lap, auto_trigger, should_bump) = {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut trigger = {
+                            let AppState {
+                                tracker, config, ..
+                            } = &mut *guard;
+                            tracker.ingest(decoded, config)
+                        };
+                        // Store raw lap bytes *after* ingest so a new-session LapData packet
+                        // doesn't get wiped by `reset_for_new_session`.
+                        if lap_key.is_some() {
+                            guard.tracker.store_raw_lap_packet(&buf[..len]);
+                        }
+                        if include_lap_grid
+                            && let Some((uid, lap_num)) = lap_key
+                            && guard.tracker.last_race_position_lap() == Some(lap_num)
+                        {
+                            last_grid_lap_key = Some((uid, lap_num));
+                        } else if guard.tracker.last_race_position_lap().is_none() {
+                            last_grid_lap_key = None;
+                        }
+
+                        if trigger.auto_strategy.is_some() {
+                            guard.tracker.refresh_race_position_now();
+                            trigger.export_summary = true;
+                        }
+
+                        let mut prepared = None;
+                        let mut prep_err = None;
+                        if trigger.export_summary || trigger.export_hotlap {
+                            let AppState {
+                                tracker,
+                                config,
+                                data_dir,
+                                ..
+                            } = &mut *guard;
+                            match prepare_export(
+                                tracker,
+                                config,
+                                data_dir,
+                                trigger.export_summary,
+                                trigger.export_hotlap,
+                                trigger.completed_lap,
+                            ) {
+                                Ok(p) => prepared = Some(p),
+                                Err(err) => prep_err = Some(err),
                             }
                         }
+
+                        let immediate = trigger.export_summary
+                            || trigger.export_hotlap
+                            || trigger.completed_lap.is_some()
+                            || trigger.auto_strategy.is_some();
+                        let bump =
+                            immediate || last_ui_bump.elapsed() >= Duration::from_millis(200);
+                        if bump && prepared.is_none() && prep_err.is_none() {
+                            guard.bump_ui_version();
+                            last_ui_bump = Instant::now();
+                        }
+
+                        (
+                            prepared,
+                            prep_err,
+                            trigger.completed_lap,
+                            trigger.auto_strategy,
+                            bump,
+                        )
+                    };
+
+                    // Perform disk I/O outside `AppState` lock to avoid blocking HTTP/UI threads.
+                    let export_result = prepared_export.map(write_prepared_export);
+
+                    if export_result.is_some()
+                        || prepare_err.is_some()
+                        || completed_lap.is_some()
+                        || auto_trigger.is_some()
+                    {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(err) = prepare_err {
+                            guard.last_export_error = Some(err);
+                        } else if let Some(res) = export_result {
+                            match res {
+                                Ok(report) => {
+                                    guard.last_export_path = Some(report.latest_summary_path);
+                                    guard.last_export_error = None;
+                                }
+                                Err(err) => {
+                                    guard.last_export_error = Some(err);
+                                }
+                            }
+                        }
+                        if let Some(lap_num) = completed_lap {
+                            let track = guard.tracker.current_track_display();
+                            let total_laps = guard.tracker.completed_laps.len();
+                            guard.radio_hub.broadcast_sse(
+                                "lap_completed",
+                                &serde_json::json!({
+                                    "lap_number": lap_num,
+                                    "track": track,
+                                    "total_completed_laps": total_laps
+                                }),
+                            );
+                        }
+                        if let Some(ref auto_trig) = auto_trigger {
+                            guard.radio_hub.broadcast_sse(
+                                "auto_strategy_trigger",
+                                &serde_json::json!({
+                                    "source": auto_trig.source_tag(),
+                                    "trigger": auto_trig,
+                                }),
+                            );
+                        }
+                        if should_bump {
+                            guard.bump_ui_version();
+                            last_ui_bump = Instant::now();
+                        }
                     }
-                    if let Some(lap_num) = trigger.completed_lap {
-                        let track = guard.tracker.current_track_display();
-                        let total_laps = guard.tracker.completed_laps.len();
-                        guard.radio_hub.broadcast_sse(
-                            "lap_completed",
-                            &serde_json::json!({
-                                "lap_number": lap_num,
-                                "track": track,
-                                "total_completed_laps": total_laps
-                            }),
-                        );
+
+                    if let Some(auto_trig) = auto_trigger {
+                        let _ =
+                            crate::radio_service::submit_auto_strategy_briefing(&state, auto_trig);
                     }
-                    guard.bump_ui_version();
                 }
             }
             Err(err)
@@ -163,6 +238,7 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.udp_error = Some(format!("UDP recv error: {err}"));
                 guard.bump_ui_version();
+                last_ui_bump = Instant::now();
                 thread::sleep(Duration::from_millis(250));
             }
         }

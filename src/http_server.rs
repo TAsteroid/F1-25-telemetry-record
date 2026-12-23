@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -15,6 +15,17 @@ use crate::radio_hub::LiveGameActions;
 use crate::radio_service::{submit_external_radio_reply, submit_radio_question};
 use crate::state::AppState;
 use crate::voice_io::{start_mic_recording, stop_mic_and_transcribe};
+
+const MAX_HTTP_CONNS: usize = 64;
+const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Localhost-only HTTP/1.1 server hosting Streamable HTTP MCP (`/mcp`), SSE (`/api/v1/events`),
 /// REST `/api/v1/*`, and the in-game Native Radio DLL bridge (`/api/v1/radio/*`).
@@ -45,6 +56,7 @@ impl HttpMcpServer {
 fn run_http_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
     let mut active_port: Option<u16> = None;
     let mut listener: Option<TcpListener> = None;
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     while !stop.load(Ordering::Relaxed) {
         let (enabled, desired_port) = {
@@ -95,12 +107,25 @@ fn run_http_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
         };
 
         match l.accept() {
-            Ok((stream, _addr)) => {
+            Ok((mut stream, _addr)) => {
+                if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_CONNS {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    send_json(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        &json!({ "error": "Too many concurrent HTTP connections" }),
+                    );
+                    continue;
+                }
+                let conn_guard = ConnGuard(Arc::clone(&active_conns));
                 let st = Arc::clone(&state);
                 let stop_c = Arc::clone(&stop);
                 let _ = thread::Builder::new()
                     .name("f1-mcp-conn".to_string())
-                    .spawn(move || handle_connection(stream, st, stop_c));
+                    .spawn(move || {
+                        let _guard = conn_guard;
+                        handle_connection(stream, st, stop_c);
+                    });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(30));
@@ -112,13 +137,21 @@ fn run_http_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
     }
 }
 
-/// Write `radio/api_port.txt` in the addon working directory so the native DLL discovers custom ports.
+/// Write `radio/api_port.txt` relative to the installed addon directory (`<addon>/bin/helper.exe`)
+/// only when `swofty.json` is present there, avoiding polluting arbitrary working directories/tests.
 fn write_port_hint(port: u16) {
-    if let Ok(cwd) = std::env::current_dir() {
-        let dir = cwd.join("radio");
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("api_port.txt"), port.to_string());
+    let Some(addon_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent()?.parent().map(std::path::Path::to_path_buf))
+    else {
+        return;
+    };
+    if !addon_dir.join("swofty.json").is_file() {
+        return;
     }
+    let dir = addon_dir.join("radio");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("api_port.txt"), port.to_string());
 }
 
 struct ParsedHttpRequest {
@@ -163,27 +196,50 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
         .unwrap_or_else(|| (full_target.to_string(), String::new()));
 
     let mut content_length: usize = 0;
+    let mut is_chunked = false;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
         }
     }
-    if content_length > 4 * 1024 * 1024 {
+    if content_length > MAX_HTTP_BODY_BYTES {
         return None;
     }
 
     let body_start = header_end + 4;
-    let mut body = buf[body_start..].to_vec();
-    while body.len() < content_length {
-        let n = stream.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
+    let body = if is_chunked {
+        let mut raw = buf[body_start..].to_vec();
+        loop {
+            if let Some(decoded) = try_decode_chunked(&raw)? {
+                break decoded;
+            }
+            if raw.len() > MAX_HTTP_BODY_BYTES {
+                return None;
+            }
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..n]);
         }
-        body.extend_from_slice(&chunk[..n]);
-    }
-    body.truncate(content_length);
+    } else {
+        let mut fixed = buf[body_start..].to_vec();
+        while fixed.len() < content_length {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            fixed.extend_from_slice(&chunk[..n]);
+        }
+        fixed.truncate(content_length);
+        fixed
+    };
 
     Some(ParsedHttpRequest {
         method,
@@ -191,6 +247,45 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
         query,
         body,
     })
+}
+
+/// Returns:
+/// - `Some(Some(decoded))` when full chunked payload including terminating `0\r\n...\r\n` arrived
+/// - `Some(None)` when more bytes are still needed
+/// - `None` when the chunk framing is malformed
+fn try_decode_chunked(raw: &[u8]) -> Option<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Some(None);
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += rel_crlf + 2;
+        if size == 0 {
+            if raw.len() >= pos + 2 && &raw[pos..pos + 2] == b"\r\n" {
+                return Some(Some(out));
+            }
+            // Optional trailing headers terminated by `\r\n\r\n`.
+            if raw[pos..].windows(4).any(|w| w == b"\r\n\r\n") {
+                return Some(Some(out));
+            }
+            return Some(None);
+        }
+        if out.len().saturating_add(size) > MAX_HTTP_BODY_BYTES {
+            return None;
+        }
+        if raw.len() < pos + size + 2 {
+            return Some(None);
+        }
+        if &raw[pos + size..pos + size + 2] != b"\r\n" {
+            return None;
+        }
+        out.extend_from_slice(&raw[pos..pos + size]);
+        pos += size + 2;
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -271,6 +366,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
         ("GET", "/api/v1/health") => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
+            let dll_connected = guard.radio_hub.is_dll_connected();
             let payload = json!({
                 "status": "ok",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -278,11 +374,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 "udp_error": guard.udp_error,
                 "mcp_port": guard.mcp_bound_port,
                 "engineer_mode": guard.config.engineer_mode.as_str(),
-                "radio_dll_connected": guard.radio_hub.is_dll_connected(),
+                "radio_dll_connected": dll_connected,
                 "agy_cli": guard.radio_hub.agy_status,
                 "packets_received": guard.tracker.packets_received,
                 "completed_laps": guard.tracker.completed_laps.len(),
-                "engine_bridge_connected": CommandBridge::is_engine_bridge_connected(&commands_dir),
+                "engine_bridge_connected": dll_connected || CommandBridge::is_engine_bridge_connected(&commands_dir),
                 "export_dir": guard.config.effective_export_dir(&guard.data_dir)
             });
             send_json(&mut stream, "200 OK", &payload);
@@ -330,7 +426,9 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
         ("GET", "/api/v1/commands/status") => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
-            let status = guard.command_bridge.status_export(&commands_dir);
+            let status = guard
+                .command_bridge
+                .status_export_with_dll(&commands_dir, guard.radio_hub.is_dll_connected());
             let body = serde_json::to_vec_pretty(&status).unwrap_or_default();
             send_response(&mut stream, "200 OK", "application/json", &body);
         }
@@ -402,7 +500,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 .unwrap_or_default();
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             guard.radio_hub.record_heartbeat(
-                body["dll_version"].as_str().unwrap_or("0.2.1").to_string(),
+                body["dll_version"]
+                    .as_str()
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string(),
                 body["voice_armed"].as_bool().unwrap_or(false),
                 body["radio_available"].as_bool().unwrap_or(false),
                 body["mfd_available"].as_bool().unwrap_or(false),

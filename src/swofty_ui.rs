@@ -8,8 +8,9 @@ use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_f
 use crate::config::{EngineerMode, HotlapSelectionMode, SamplingMode, SttProvider, TtsProvider};
 use crate::exporter::{export_telemetry, write_mcp_config_example};
 use crate::protocol::types::{
-    actual_tyre_compound_name, ers_deploy_mode_name, forecast_accuracy_name, format_lap_time_ms,
-    safety_car_status_name, session_type_name, visual_tyre_compound_name, weather_name,
+    actual_tyre_compound_name, ers_deploy_mode_name_for_format, forecast_accuracy_name,
+    format_lap_time_ms, fuel_mix_name, safety_car_status_name, session_type_name,
+    visual_tyre_compound_name, weather_name,
 };
 use crate::radio_hub::RadioRequestStatus;
 use crate::radio_service::submit_radio_question;
@@ -258,6 +259,9 @@ impl UiController {
                 Some("ai_voice_settings_form") => {
                     return apply_ai_voice_settings_submit(state, &submit["values"]);
                 }
+                Some("auto_strategy_settings_form") => {
+                    return apply_auto_strategy_settings_submit(state, &submit["values"]);
+                }
                 Some("radio_ask_form") => {
                     let prompt = submit["values"]["prompt"]
                         .as_str()
@@ -330,7 +334,11 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     let (fuel_val, fuel_hint) = match guard.tracker.latest_status {
         Some(st) => (
             format!("{:.1} kg", st.fuel_in_tank_kg),
-            format!("{:+.2} laps remaining", st.fuel_remaining_laps),
+            format!(
+                "{:+.2} laps rem · {}",
+                st.fuel_remaining_laps,
+                fuel_mix_name(st.fuel_mix)
+            ),
         ),
         None => ("-".to_string(), "Fuel telemetry pending".to_string()),
     };
@@ -338,10 +346,17 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     let (ers_val, ers_progress, ers_hint) = match guard.tracker.latest_status {
         Some(st) => {
             let pct = (st.ers_store_energy_j / 4_000_000.0).clamp(0.0, 1.0);
+            let dep_mj = st.ers_deployed_this_lap_j / 1_000_000.0;
+            let harv_mj = (st.ers_harvested_mguk_j + st.ers_harvested_mguh_j) / 1_000_000.0;
             (
                 format!("{:.0}%", pct * 100.0),
                 pct,
-                format!("Mode: {}", ers_deploy_mode_name(st.ers_deploy_mode)),
+                format!(
+                    "{} · Dep {:.2} / Harv {:.2} MJ",
+                    ers_deploy_mode_name_for_format(st.ers_deploy_mode, guard.tracker.udp_format),
+                    dep_mj,
+                    harv_mj
+                ),
             )
         }
         None => ("-".to_string(), 0.0, "ERS pending".to_string()),
@@ -430,6 +445,71 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
 
     let mut out = vec![tiles, grid];
 
+    if let Some(d) = guard.tracker.latest_damage {
+        let mut fault_flags = Vec::new();
+        if d.drs_fault {
+            fault_flags.push("DRS FAULT");
+        }
+        if d.ers_fault {
+            fault_flags.push("ERS FAULT");
+        }
+        if d.engine_blown {
+            fault_flags.push("ENGINE BLOWN");
+        }
+        if d.engine_seized {
+            fault_flags.push("ENGINE SEIZED");
+        }
+        let faults_text = if fault_flags.is_empty() {
+            "None (OK)".to_string()
+        } else {
+            fault_flags.join(" · ")
+        };
+        let damage_facts = vec![
+            json!({
+                "label": "Aero (FLW / FRW / RW)",
+                "value": format!("{}% / {}% / {}%", d.front_left_wing_damage_pct, d.front_right_wing_damage_pct, d.rear_wing_damage_pct)
+            }),
+            json!({
+                "label": "Body (Floor / Diffuser / Sidepod)",
+                "value": format!("{}% / {}% / {}%", d.floor_damage_pct, d.diffuser_damage_pct, d.sidepod_damage_pct)
+            }),
+            json!({
+                "label": "Tyre Damage (FL/FR/RL/RR)",
+                "value": format!("{}% / {}% / {}% / {}%", d.tyres_damage_pct[2], d.tyres_damage_pct[3], d.tyres_damage_pct[0], d.tyres_damage_pct[1])
+            }),
+            json!({
+                "label": "Blisters / Brakes (FL/FR/RL/RR)",
+                "value": format!(
+                    "Blister {}·{}·{}·{}% | Brake {}·{}·{}·{}%",
+                    d.tyre_blisters_pct[2], d.tyre_blisters_pct[3], d.tyre_blisters_pct[0], d.tyre_blisters_pct[1],
+                    d.brakes_damage_pct[2], d.brakes_damage_pct[3], d.brakes_damage_pct[0], d.brakes_damage_pct[1]
+                )
+            }),
+            json!({
+                "label": "System Faults",
+                "value": faults_text
+            }),
+            json!({
+                "label": "Gearbox / Engine Dmg",
+                "value": format!("GBX {}% · ENG {}%", d.gearbox_damage_pct, d.engine_damage_pct)
+            }),
+            json!({
+                "label": "PU Wear (ICE / MGU-H / MGU-K)",
+                "value": format!("{}% / {}% / {}%", d.engine_ice_wear_pct, d.engine_mguh_wear_pct, d.engine_mguk_wear_pct)
+            }),
+            json!({
+                "label": "PU Wear (ES / CE / TC)",
+                "value": format!("{}% / {}% / {}%", d.engine_es_wear_pct, d.engine_ce_wear_pct, d.engine_tc_wear_pct)
+            }),
+        ];
+        out.push(json!({
+            "card": {
+                "title": "Car Damage & Power Unit Durability",
+                "blocks": [{ "facts": damage_facts }]
+            }
+        }));
+    }
+
     if let Some(rp) = guard.tracker.build_race_position() {
         let format_rival_value = |rival: &crate::tracker::RivalGapEntry| -> String {
             let name_prefix = rival
@@ -437,14 +517,26 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
                 .as_deref()
                 .map(|n| format!("{n} · "))
                 .unwrap_or_default();
+            let lap_tag = if rival.laps_delta != 0 {
+                format!(" ({:+}L)", rival.laps_delta)
+            } else {
+                String::new()
+            };
+            let status_tag = if !rival.result_status.is_empty() && rival.result_status != "Active" {
+                format!(" · {}", rival.result_status)
+            } else {
+                String::new()
+            };
             format!(
-                "{}{:+.3}s · {} (age {}L) · {} · {} stops{}",
+                "{}{:+.3}s{} · {} (age {}L) · {} · {} stops{}{}",
                 name_prefix,
                 rival.delta_seconds,
+                lap_tag,
                 rival.visual_tyre_compound.as_deref().unwrap_or("?"),
                 rival.tyres_age_laps.unwrap_or(0),
                 rival.pit_status,
                 rival.num_pit_stops,
+                status_tag,
                 if rival.penalties_s > 0 {
                     format!(" · +{}s pen", rival.penalties_s)
                 } else {
@@ -510,7 +602,13 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     if let Some(s) = &guard.tracker.session {
         let mut strategy_facts = vec![json!({
             "label": "Safety Car / Track Status",
-            "value": safety_car_status_name(s.safety_car_status_id)
+            "value": format!(
+                "{} (SC: {} · VSC: {} · RF: {})",
+                safety_car_status_name(s.safety_car_status_id),
+                s.num_safety_car_periods,
+                s.num_virtual_safety_car_periods,
+                s.num_red_flag_periods
+            )
         })];
 
         if s.pit_stop_window_ideal_lap > 0 || s.pit_stop_window_latest_lap > 0 {
@@ -656,8 +754,8 @@ fn build_laps_tab(guard: &AppState) -> Vec<Value> {
                             { "label": "Wear Delta (FL/FR/RL/RR)", "value": format!("+{:.2}% / +{:.2}% / +{:.2}% / +{:.2}%", s.tyres.wear_delta_pct.fl, s.tyres.wear_delta_pct.fr, s.tyres.wear_delta_pct.rl, s.tyres.wear_delta_pct.rr) },
                             { "label": "Core Max (FL/FR/RL/RR)", "value": format!("{}°C / {}°C / {}°C / {}°C", s.tyres.inner_temp_max_c.fl, s.tyres.inner_temp_max_c.fr, s.tyres.inner_temp_max_c.rl, s.tyres.inner_temp_max_c.rr) },
                             { "label": "Core Avg (FL/FR/RL/RR)", "value": format!("{:.1}°C / {:.1}°C / {:.1}°C / {:.1}°C", s.tyres.inner_temp_avg_c.fl, s.tyres.inner_temp_avg_c.fr, s.tyres.inner_temp_avg_c.rl, s.tyres.inner_temp_avg_c.rr) },
-                            { "label": "Fuel", "value": format!("{:.2} kg ({:+.2} laps)", s.strategy.fuel_in_tank_kg, s.strategy.fuel_remaining_laps) },
-                            { "label": "ERS", "value": format!("{:.1}% ({})", s.strategy.ers_store_pct, s.strategy.ers_deploy_mode) }
+                            { "label": "Fuel", "value": format!("{:.2} kg ({:+.2} laps) · {} · Used {:.2} kg", s.strategy.fuel_in_tank_kg, s.strategy.fuel_remaining_laps, if s.strategy.fuel_mix.is_empty() { "-" } else { s.strategy.fuel_mix.as_str() }, s.strategy.fuel_used_kg) },
+                            { "label": "ERS", "value": format!("{:.1}% ({}) · Dep {:.2} / Harv {:.2} / Net {:+.2} MJ (N:{:.0}% M:{:.0}% H:{:.0}% O:{:.0}%)", s.strategy.ers_store_pct, s.strategy.ers_deploy_mode, s.strategy.ers_deployed_mj, s.strategy.ers_harvested_total_mj, s.strategy.ers_net_energy_mj, s.strategy.ers_deploy_mode_pct.none, s.strategy.ers_deploy_mode_pct.medium, s.strategy.ers_deploy_mode_pct.hotlap, s.strategy.ers_deploy_mode_pct.overtake) }
                         ]
                     },
                     {
@@ -1195,6 +1293,14 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                         },
                         {
                             "text": {
+                                "id": "tts_model",
+                                "label": "Cloud TTS Model",
+                                "value": cfg.tts_model,
+                                "placeholder": "tts-1"
+                            }
+                        },
+                        {
+                            "text": {
                                 "id": "tts_voice",
                                 "label": "Cloud TTS Voice",
                                 "value": cfg.tts_voice,
@@ -1207,7 +1313,102 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         }
     });
 
-    vec![folder_card, form, ai_voice_card]
+    let auto_strategy_card = json!({
+        "card": {
+            "title": "Auto Race Strategy Briefings (v0.4.0)",
+            "blocks": [{
+                "form": {
+                    "id": "auto_strategy_settings_form",
+                    "columns": 2,
+                    "apply": "Save Auto Strategy Settings",
+                    "fields": [
+                        {
+                            "toggle": {
+                                "id": "auto_strategy_enabled",
+                                "label": "Enable Auto Race Strategy Briefings",
+                                "value": cfg.auto_strategy_enabled,
+                                "help": "Automatically triggers AI Engineer briefings during Race / Race 2 / Race 3 sessions."
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "auto_strategy_lap_interval",
+                                "label": "Periodic Lap Interval (0 = off)",
+                                "value": cfg.auto_strategy_lap_interval,
+                                "min": 0,
+                                "max": 50,
+                                "step": 1,
+                                "unit": "laps",
+                                "help": "Brief every N completed laps (suppressed for 30s after any emergency briefing)."
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "auto_strategy_on_safety_car",
+                                "label": "Trigger on Safety Car / VSC",
+                                "value": cfg.auto_strategy_on_safety_car
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "auto_strategy_on_red_flag",
+                                "label": "Trigger on Red Flag",
+                                "value": cfg.auto_strategy_on_red_flag
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "auto_strategy_on_damage",
+                                "label": "Trigger on New Car Damage / Faults",
+                                "value": cfg.auto_strategy_on_damage
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "auto_strategy_damage_threshold_pct",
+                                "label": "Damage Jump Threshold",
+                                "value": cfg.auto_strategy_damage_threshold_pct,
+                                "min": 1,
+                                "max": 50,
+                                "step": 1,
+                                "unit": "%",
+                                "help": "Minimum aero/tyre damage jump (%) to trigger an incident briefing (15s cooldown)."
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "auto_strategy_on_final_laps",
+                                "label": "Trigger Entering Final Laps",
+                                "value": cfg.auto_strategy_on_final_laps
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "auto_strategy_final_laps_count",
+                                "label": "Final Laps Countdown",
+                                "value": cfg.auto_strategy_final_laps_count,
+                                "min": 1,
+                                "max": 20,
+                                "step": 1,
+                                "unit": "laps",
+                                "help": "Fires once when remaining laps <= N (and total laps > N)."
+                            }
+                        },
+                        {
+                            "toggle": {
+                                "id": "auto_strategy_allow_mfd_actions",
+                                "label": "Allow MFD / Pit Actions in Auto Strategy",
+                                "value": cfg.auto_strategy_allow_mfd_actions,
+                                "help": "Off by default (advisory only). Turn on only if you want automatic briefings to execute Box/MFD controls."
+                            }
+                        }
+                    ]
+                }
+            }]
+        }
+    });
+
+    vec![folder_card, form, ai_voice_card, auto_strategy_card]
 }
 
 fn build_radio_tab(guard: &AppState) -> Vec<Value> {
@@ -1241,8 +1442,45 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         json!({ "text": format!("DeepSeek Ready ({})", cfg.llm_model), "tone": "good" })
     };
 
+    let auto_strat_summary = if cfg.auto_strategy_enabled {
+        format!(
+            "ON · Every {}L · SC:{} · RF:{} · Dmg:{} (≥{}%) · Final:{} ({}L) · MFD:{}",
+            cfg.auto_strategy_lap_interval,
+            if cfg.auto_strategy_on_safety_car {
+                "ON"
+            } else {
+                "OFF"
+            },
+            if cfg.auto_strategy_on_red_flag {
+                "ON"
+            } else {
+                "OFF"
+            },
+            if cfg.auto_strategy_on_damage {
+                "ON"
+            } else {
+                "OFF"
+            },
+            cfg.auto_strategy_damage_threshold_pct,
+            if cfg.auto_strategy_on_final_laps {
+                "ON"
+            } else {
+                "OFF"
+            },
+            cfg.auto_strategy_final_laps_count,
+            if cfg.auto_strategy_allow_mfd_actions {
+                "AUTO"
+            } else {
+                "ADVISORY"
+            }
+        )
+    } else {
+        "OFF".to_string()
+    };
+
     let mut status_facts = vec![
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
+        json!({ "label": "Auto Race Strategy", "value": auto_strat_summary }),
         json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), cfg.tts_provider.as_str()) }),
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
         json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
@@ -1475,6 +1713,9 @@ fn apply_ai_voice_settings_submit(
     if let Some(s) = values["tts_api_key"].as_str() {
         cfg.tts_api_key = s.to_string();
     }
+    if let Some(s) = values["tts_model"].as_str() {
+        cfg.tts_model = s.to_string();
+    }
     if let Some(s) = values["tts_voice"].as_str() {
         cfg.tts_voice = s.to_string();
     }
@@ -1483,16 +1724,69 @@ fn apply_ai_voice_settings_submit(
     let cfg_clone = cfg.clone();
     let data_dir = guard.data_dir.clone();
     cfg_clone.save(&data_dir)?;
+    let _ = write_mcp_config_example(&cfg_clone, &data_dir);
     guard.bump_ui_version();
 
     Ok(json!({ "notice": "AI Race Engineer & Voice settings saved." }))
+}
+
+fn json_as_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64)
+    })
+}
+
+fn apply_auto_strategy_settings_submit(
+    state: &Arc<Mutex<AppState>>,
+    values: &Value,
+) -> Result<Value, String> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = &mut guard.config;
+
+    if let Some(b) = values["auto_strategy_enabled"].as_bool() {
+        cfg.auto_strategy_enabled = b;
+    }
+    if let Some(n) = json_as_u64(&values["auto_strategy_lap_interval"]) {
+        cfg.auto_strategy_lap_interval = n.clamp(0, 50) as u8;
+    }
+    if let Some(b) = values["auto_strategy_on_safety_car"].as_bool() {
+        cfg.auto_strategy_on_safety_car = b;
+    }
+    if let Some(b) = values["auto_strategy_on_red_flag"].as_bool() {
+        cfg.auto_strategy_on_red_flag = b;
+    }
+    if let Some(b) = values["auto_strategy_on_damage"].as_bool() {
+        cfg.auto_strategy_on_damage = b;
+    }
+    if let Some(n) = json_as_u64(&values["auto_strategy_damage_threshold_pct"]) {
+        cfg.auto_strategy_damage_threshold_pct = n.clamp(1, 50) as u8;
+    }
+    if let Some(b) = values["auto_strategy_on_final_laps"].as_bool() {
+        cfg.auto_strategy_on_final_laps = b;
+    }
+    if let Some(n) = json_as_u64(&values["auto_strategy_final_laps_count"]) {
+        cfg.auto_strategy_final_laps_count = n.clamp(1, 20) as u8;
+    }
+    if let Some(b) = values["auto_strategy_allow_mfd_actions"].as_bool() {
+        cfg.auto_strategy_allow_mfd_actions = b;
+    }
+
+    cfg.sanitize();
+    let cfg_clone = cfg.clone();
+    let data_dir = guard.data_dir.clone();
+    cfg_clone.save(&data_dir)?;
+    guard.bump_ui_version();
+
+    Ok(json!({ "notice": "Auto Race Strategy settings saved." }))
 }
 
 fn apply_settings_submit(state: &Arc<Mutex<AppState>>, values: &Value) -> Result<Value, String> {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = &mut guard.config;
 
-    if let Some(p) = values["udp_port"].as_u64() {
+    if let Some(p) = json_as_u64(&values["udp_port"]) {
         cfg.udp_port = p.clamp(1024, 65535) as u16;
     }
     if let Some(s) = values["sampling_mode"].as_str()
@@ -1500,7 +1794,7 @@ fn apply_settings_submit(state: &Arc<Mutex<AppState>>, values: &Value) -> Result
     {
         cfg.sampling_mode = mode;
     }
-    if let Some(w) = values["recent_laps_window"].as_u64() {
+    if let Some(w) = json_as_u64(&values["recent_laps_window"]) {
         cfg.recent_laps_window = (w as usize).clamp(1, 20);
     }
     if let Some(s) = values["hotlap_selection"].as_str()
@@ -1517,7 +1811,7 @@ fn apply_settings_submit(state: &Arc<Mutex<AppState>>, values: &Value) -> Result
     if let Some(en) = values["mcp_http_enabled"].as_bool() {
         cfg.mcp_http_enabled = en;
     }
-    if let Some(p) = values["mcp_http_port"].as_u64() {
+    if let Some(p) = json_as_u64(&values["mcp_http_port"]) {
         cfg.mcp_http_port = p.clamp(1024, 65535) as u16;
     }
     if let Some(b) = values["save_per_lap_csv"].as_bool() {
@@ -1685,7 +1979,9 @@ pub fn handle_cli_command(state: &Arc<Mutex<AppState>>, args: &[String]) -> Resu
         "commands" => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
-            let status = guard.command_bridge.status_export(&commands_dir);
+            let status = guard
+                .command_bridge
+                .status_export_with_dll(&commands_dir, guard.radio_hub.is_dll_connected());
             Ok(json!(
                 serde_json::to_string_pretty(&status).unwrap_or_default()
             ))

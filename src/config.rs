@@ -259,6 +259,26 @@ pub struct AddonConfig {
     pub agy_mcp_server_name: String,
     /// Optional: pass `--dangerously-skip-permissions` to `agy` (default `false`; prefer scoped `mcp(f1-25-ai-engineer/*)` in settings.json).
     pub agy_skip_permissions: bool,
+
+    // --- v0.4.0 Auto Race Strategy Briefings ---
+    /// Master switch for automatic race strategy briefings during races/sprints.
+    pub auto_strategy_enabled: bool,
+    /// Trigger every N completed laps (`0` = disabled, range `0..=50`).
+    pub auto_strategy_lap_interval: u8,
+    /// Trigger when Full Safety Car or Virtual Safety Car deploys.
+    pub auto_strategy_on_safety_car: bool,
+    /// Trigger when a Red Flag is shown.
+    pub auto_strategy_on_red_flag: bool,
+    /// Trigger on sudden aero/tyre damage spikes, DRS/ERS faults, or engine blown/seized.
+    pub auto_strategy_on_damage: bool,
+    /// Damage delta threshold in percentage points (`1..=50`).
+    pub auto_strategy_damage_threshold_pct: u8,
+    /// Trigger once when entering the final N laps.
+    pub auto_strategy_on_final_laps: bool,
+    /// Remaining laps threshold for final-laps briefing (`1..=20`).
+    pub auto_strategy_final_laps_count: u8,
+    /// Allow auto-strategy briefings to execute live MFD/pit/Box actions (`false` = advisory only).
+    pub auto_strategy_allow_mfd_actions: bool,
 }
 
 impl Default for AddonConfig {
@@ -298,6 +318,16 @@ impl Default for AddonConfig {
             agy_effort: "low".to_string(),
             agy_mcp_server_name: "f1-25-ai-engineer".to_string(),
             agy_skip_permissions: false,
+
+            auto_strategy_enabled: true,
+            auto_strategy_lap_interval: 10,
+            auto_strategy_on_safety_car: true,
+            auto_strategy_on_red_flag: true,
+            auto_strategy_on_damage: true,
+            auto_strategy_damage_threshold_pct: 10,
+            auto_strategy_on_final_laps: true,
+            auto_strategy_final_laps_count: 5,
+            auto_strategy_allow_mfd_actions: false,
         }
     }
 }
@@ -389,6 +419,11 @@ impl AddonConfig {
         if self.agy_mcp_server_name.is_empty() {
             self.agy_mcp_server_name = "f1-25-ai-engineer".to_string();
         }
+
+        self.auto_strategy_lap_interval = self.auto_strategy_lap_interval.min(50);
+        self.auto_strategy_damage_threshold_pct =
+            self.auto_strategy_damage_threshold_pct.clamp(1, 50);
+        self.auto_strategy_final_laps_count = self.auto_strategy_final_laps_count.clamp(1, 20);
     }
 
     /// Resolve the active export root directory (custom path if set, else `<data_dir>/exports`).

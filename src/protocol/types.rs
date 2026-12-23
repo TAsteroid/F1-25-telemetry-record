@@ -55,6 +55,29 @@ pub struct SessionSnapshot {
     pub pit_stop_window_ideal_lap: u8,
     pub pit_stop_window_latest_lap: u8,
     pub pit_stop_rejoin_position: u8,
+    #[serde(default)]
+    pub num_safety_car_periods: u8,
+    #[serde(default)]
+    pub num_virtual_safety_car_periods: u8,
+    #[serde(default)]
+    pub num_red_flag_periods: u8,
+}
+
+/// Decoded `PacketEventData` (Packet ID 3) events relevant to strategy and flashback handling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EventSnapshot {
+    RedFlag,
+    SafetyCar {
+        /// 0 = No SC, 1 = Full SC, 2 = VSC, 3 = Formation Lap SC
+        safety_car_type: u8,
+        /// 0 = Deployed, 1 = Returning, 2 = Returned, 3 = Resume Race
+        event_type: u8,
+    },
+    Flashback {
+        flashback_frame_identifier: u32,
+        flashback_session_time: f32,
+    },
+    Other([u8; 4]),
 }
 
 /// Full normalized `PacketCarSetupData` for the player's car.
@@ -187,23 +210,50 @@ pub struct LapDataPacket {
     pub grid: Vec<GridCarLapSnapshot>,
 }
 
-/// Normalized `PacketCarDamageData` for the player's car.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Normalized full 46-byte `PacketCarDamageData` for the player's car (2025/2026 shared layout).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct CarDamageSnapshot {
     pub tyres_wear_pct: [f32; 4],
+    pub tyres_damage_pct: [u8; 4],
+    pub brakes_damage_pct: [u8; 4],
+    pub tyre_blisters_pct: [u8; 4],
+    pub front_left_wing_damage_pct: u8,
+    pub front_right_wing_damage_pct: u8,
+    pub rear_wing_damage_pct: u8,
+    pub floor_damage_pct: u8,
+    pub diffuser_damage_pct: u8,
+    pub sidepod_damage_pct: u8,
+    pub drs_fault: bool,
+    pub ers_fault: bool,
+    pub gearbox_damage_pct: u8,
+    pub engine_damage_pct: u8,
+    pub engine_mguh_wear_pct: u8,
+    pub engine_es_wear_pct: u8,
+    pub engine_ce_wear_pct: u8,
+    pub engine_ice_wear_pct: u8,
+    pub engine_mguk_wear_pct: u8,
+    pub engine_tc_wear_pct: u8,
+    pub engine_blown: bool,
+    pub engine_seized: bool,
 }
 
 /// Normalized `PacketCarStatusData` for the player's car.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct CarStatusSnapshot {
+    pub fuel_mix: u8,
     pub front_brake_bias: u8,
     pub fuel_in_tank_kg: f32,
+    pub fuel_capacity_kg: f32,
     pub fuel_remaining_laps: f32,
     pub actual_tyre_compound: u8,
     pub visual_tyre_compound: u8,
     pub tyres_age_laps: u8,
     pub ers_store_energy_j: f32,
     pub ers_deploy_mode: u8,
+    pub ers_harvested_mguk_j: f32,
+    pub ers_harvested_mguh_j: f32,
+    pub ers_harvest_limit_j: Option<f32>,
+    pub ers_deployed_this_lap_j: f32,
 }
 
 /// Maximum grid car slots across F1 25 (22) and F1 2026 Season Pack (24).
@@ -410,6 +460,42 @@ pub fn ers_deploy_mode_name(id: u8) -> &'static str {
         1 => "Medium",
         2 => "Hotlap",
         3 => "Overtake",
+        _ => "Unknown",
+    }
+}
+
+pub fn ers_deploy_mode_name_for_format(id: u8, udp_format: u16) -> &'static str {
+    if id == 3 && udp_format == 2026 {
+        "Boost"
+    } else {
+        ers_deploy_mode_name(id)
+    }
+}
+
+pub fn fuel_mix_name(id: u8) -> &'static str {
+    match id {
+        0 => "Lean",
+        1 => "Standard",
+        2 => "Rich",
+        3 => "Max",
+        _ => "Unknown",
+    }
+}
+
+pub fn is_race_session(session_type_id: u8) -> bool {
+    matches!(session_type_id, 15..=17)
+}
+
+pub fn result_status_name(id: u8) -> &'static str {
+    match id {
+        0 => "Invalid",
+        1 => "Inactive",
+        2 => "Active",
+        3 => "Finished",
+        4 => "DNF",
+        5 => "Disqualified",
+        6 => "Not Classified",
+        7 => "Retired",
         _ => "Unknown",
     }
 }

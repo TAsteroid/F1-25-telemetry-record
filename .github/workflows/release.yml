@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.4.0)"
         required: true
-        default: "v0.2.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -131,19 +131,18 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Voice Radio + DeepSeek API + Antigravity MCP)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Auto Strategy + CarDamage/PU + Fuel/ERS + agy CLI + MCP)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
           3. 在侧边栏打开 **AI Engineer → Settings**：
              - 选择自定义遥测导出目录（默认采样率 \`5Hz\`）；
-             - 在 **AI Race Engineer & Voice Radio** 卡片中选择模式：**Both（MCP + DeepSeek）** / **DeepSeek API** / **MCP Only**，填入你的 DeepSeek API Key 即可车内直接语音对话；
-             - STT 默认 Windows 原生离线识别，也可切换为 SiliconFlow SenseVoice / Groq Whisper / 本地 Whisper CLI。
+             - 在 **AI Race Engineer & Voice Radio** 卡片中选择模式：**Antigravity CLI (\`agy\`)** / **Both** / **DeepSeek API** / **MCP Only**；
+             - 在 **Auto Race Strategy Briefings** 卡片中按需调整定期圈数间隔、SC/VSC、红旗、车损阈值、最后 N 圈以及是否允许自动播报执行 MFD 动作（默认仅口播建议）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 核心特性
-          - **游戏内电台直接说话 + MFD 一键呼叫**：按原版电台键自由提问（同时保留 \`Box this lap\` 等原生指令），或在比赛 MFD \`AI ENGINEER\` 页按右键触发调校/进站/节奏分析。
-          - **方案 A + B 双引擎并存**：
-            - **Antigravity / MCP**：提供 8 个 MCP Tools（含 \`get_radio_requests\` 与 \`reply_to_radio\`）、4 个 Resources 及 \`GET /api/v1/events\` SSE 实时事件流；
-            - **DeepSeek / OpenAI 兼容 API**：自动汇总遥测与天气预报分析，通过 Windows SAPI 合成 16-bit PCM 语音直接播回 F1 25 车队电台，并自动把调校建议推入 **AI Commands** Diff 队列。
-          - **全量遥测 + 天气预报 + 安全车**：自动导出 \`latest/summary.json\` 与 \`latest/hotlap.csv\`（兼容 2025 / 2026 双格式及 Swofty 自定义赛道 200 号包）。"
+          ## 核心特性（v0.4.0）
+          - **自动正赛策略播报**：正赛/冲刺赛自动触发周期汇报、SC/VSC、红旗（提醒免费换胎修翼）、新增车损/系统故障/爆缸卡死、最后 N 圈冲刺/防守，默认服务端拦截自动 MFD/进站指令确保安全。
+          - **全量 46B 车损与动力单元耐久 + 实时燃油/ERS**：完整导出六处空力面、四轮损伤/起泡/刹车损伤、DRS/ERS 故障、六大 PU 磨损（严格匹配官方字节序）及单圈耗油、ERS 释放/回收/净能耗与部署模式占比（兼容 2025 55B / 2026 59B）。
+          - **游戏内电台 + MFD + 三引擎并存**：提供 **9 个 MCP Tools**（含 \`execute_mfd_command\`、\`get_radio_requests\`、\`reply_to_radio\`）、4 个 Resources 及 \`GET /api/v1/events\` SSE 事件流（含 \`auto_strategy_trigger\`）。
+          - **可靠性与安全性加固**：\`agy\` 回合超时与优先级合并、HTTP Chunked 解码与并发上限、原生 DLL 独立轮询/任务线程及 \`DllMain\` 安全卸载。"

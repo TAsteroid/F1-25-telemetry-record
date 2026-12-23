@@ -7,21 +7,87 @@ use serde::{Deserialize, Serialize};
 use crate::config::{AddonConfig, HotlapSelectionMode};
 use crate::protocol::DecodedPacket;
 use crate::protocol::types::{
-    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot,
+    CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, EventSnapshot,
     GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataSnapshot,
     MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, SessionSnapshot,
-    WeatherForecastSample, actual_tyre_compound_name, forecast_accuracy_name, pit_status_name,
+    WeatherForecastSample, WheelValues, actual_tyre_compound_name, ers_deploy_mode_name_for_format,
+    forecast_accuracy_name, fuel_mix_name, is_race_session, pit_status_name, result_status_name,
     safety_car_status_name, session_type_name, session_type_short, track_name,
     visual_tyre_compound_name, weather_name,
 };
 use crate::tracker::downsample::{LapTraceBuffer, TraceSample, render_trace_csv};
-use crate::tracker::stats::{ActiveLapAccumulator, CompletedLap, LapSummaryRecord};
+use crate::tracker::stats::{
+    ActiveLapAccumulator, CompletedLap, ERS_MAX_ENERGY_J, LapSummaryRecord,
+};
+
+const SC_RED_FLAG_COOLDOWN_S: f32 = 20.0;
+const DAMAGE_COOLDOWN_S: f32 = 15.0;
+const EMERGENCY_SUPPRESS_INTERVAL_S: f32 = 30.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PitStopWindowExport {
     pub ideal_lap: u8,
     pub latest_lap: u8,
     pub rejoin_position: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AeroDamageExport {
+    pub front_left_wing_pct: u8,
+    pub front_right_wing_pct: u8,
+    pub rear_wing_pct: u8,
+    pub floor_pct: u8,
+    pub diffuser_pct: u8,
+    pub sidepod_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemFaultsExport {
+    pub drs_fault: bool,
+    pub ers_fault: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerUnitDurabilityExport {
+    pub gearbox_damage_pct: u8,
+    pub engine_damage_pct: u8,
+    pub ice_wear_pct: u8,
+    pub mguh_wear_pct: u8,
+    pub mguk_wear_pct: u8,
+    pub es_wear_pct: u8,
+    pub ce_wear_pct: u8,
+    pub tc_wear_pct: u8,
+    pub engine_blown: bool,
+    pub engine_seized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarDamageExport {
+    pub tyres_wear_pct: WheelValues<f32>,
+    pub tyres_damage_pct: WheelValues<u8>,
+    pub brakes_damage_pct: WheelValues<u8>,
+    pub tyre_blisters_pct: WheelValues<u8>,
+    pub aero: AeroDamageExport,
+    pub faults: SystemFaultsExport,
+    pub power_unit: PowerUnitDurabilityExport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FuelAndErsExport {
+    pub fuel_mix_id: u8,
+    pub fuel_mix: String,
+    pub fuel_in_tank_kg: f32,
+    pub fuel_capacity_kg: f32,
+    pub fuel_remaining_laps: f32,
+    pub ers_store_energy_j: f32,
+    pub ers_store_pct: f32,
+    pub ers_deploy_mode_id: u8,
+    pub ers_deploy_mode: String,
+    pub ers_deployed_this_lap_mj: f32,
+    pub ers_harvested_mguk_this_lap_mj: f32,
+    pub ers_harvested_mguh_this_lap_mj: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ers_harvest_limit_per_lap_mj: Option<f32>,
 }
 
 /// Strategy-relevant gap and tyre info for a nearby rival car (P-2, P-1, P+1, P+2) or teammate.
@@ -40,6 +106,11 @@ pub struct RivalGapEntry {
     /// Signed time delta relative to player in seconds (negative = ahead, positive = behind).
     pub delta_seconds: f32,
     pub delta_ms: i64,
+    /// Whole-lap delta relative to player (`target_lap - player_lap`, non-zero indicates lapped car).
+    #[serde(default)]
+    pub laps_delta: i16,
+    #[serde(default)]
+    pub result_status: String,
     pub current_lap_num: u8,
     pub last_lap_time_ms: u32,
     pub pit_status: String,
@@ -87,6 +158,12 @@ pub struct SessionInfoExport {
     pub air_temperature_c: i8,
     pub safety_car_status_id: u8,
     pub safety_car_status: String,
+    #[serde(default)]
+    pub num_safety_car_periods: u8,
+    #[serde(default)]
+    pub num_virtual_safety_car_periods: u8,
+    #[serde(default)]
+    pub num_red_flag_periods: u8,
     pub forecast_accuracy: String,
     pub weather_forecast: Vec<WeatherForecastSample>,
     pub pit_stop_window: Option<PitStopWindowExport>,
@@ -122,6 +199,10 @@ pub struct SummaryExport {
     pub session: Option<SessionInfoExport>,
     #[serde(default)]
     pub race_position: Option<RacePositionExport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel_and_ers: Option<FuelAndErsExport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub car_damage: Option<CarDamageExport>,
     pub car_setup: Option<CarSetupSnapshot>,
     pub setup_and_pit_events: Vec<SetupPitEvent>,
     pub hotlap_csv_info: Option<HotlapCsvInfo>,
@@ -130,12 +211,113 @@ pub struct SummaryExport {
     pub recent_laps: Vec<LapSummaryRecord>,
 }
 
+/// Automatic race-strategy briefing trigger emitted during races/sprints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AutoStrategyTrigger {
+    LapInterval {
+        completed_lap: u8,
+        total_laps: u8,
+        interval: u8,
+    },
+    SafetyCar {
+        lap: u8,
+        total_laps: u8,
+        is_vsc: bool,
+    },
+    RedFlag {
+        lap: u8,
+        total_laps: u8,
+    },
+    CarDamage {
+        lap: u8,
+        total_laps: u8,
+        detail: String,
+        #[serde(default)]
+        terminal: bool,
+    },
+    FinalLaps {
+        completed_lap: u8,
+        remaining_laps: u8,
+        total_laps: u8,
+    },
+}
+
+impl AutoStrategyTrigger {
+    pub fn source_tag(&self) -> &'static str {
+        match self {
+            Self::LapInterval { .. } => "auto_strategy:lap_interval",
+            Self::SafetyCar { is_vsc: false, .. } => "auto_strategy:safety_car",
+            Self::SafetyCar { is_vsc: true, .. } => "auto_strategy:vsc",
+            Self::RedFlag { .. } => "auto_strategy:red_flag",
+            Self::CarDamage { .. } => "auto_strategy:car_damage",
+            Self::FinalLaps { .. } => "auto_strategy:final_laps",
+        }
+    }
+
+    pub fn priority(&self) -> u8 {
+        auto_strategy_source_priority(self.source_tag())
+    }
+}
+
+pub fn auto_strategy_source_priority(source: &str) -> u8 {
+    match source {
+        "auto_strategy:red_flag" => 5,
+        "auto_strategy:safety_car" => 4,
+        "auto_strategy:vsc" | "auto_strategy:car_damage" => 3,
+        "auto_strategy:final_laps" => 2,
+        "auto_strategy:lap_interval" => 1,
+        _ => 0,
+    }
+}
+
 /// Actions recommended by the tracker after ingesting a UDP packet.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TrackerTrigger {
     pub export_summary: bool,
     pub export_hotlap: bool,
     pub completed_lap: Option<u8>,
+    pub auto_strategy: Option<AutoStrategyTrigger>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DamageBaseline {
+    fl_wing: u8,
+    fr_wing: u8,
+    rear_wing: u8,
+    floor: u8,
+    diffuser: u8,
+    sidepod: u8,
+    last_tyres_damage: [u8; 4],
+    drs_fault: bool,
+    ers_fault: bool,
+    engine_blown: bool,
+    engine_seized: bool,
+}
+
+impl DamageBaseline {
+    fn from_snapshot(d: CarDamageSnapshot) -> Self {
+        Self {
+            fl_wing: d.front_left_wing_damage_pct,
+            fr_wing: d.front_right_wing_damage_pct,
+            rear_wing: d.rear_wing_damage_pct,
+            floor: d.floor_damage_pct,
+            diffuser: d.diffuser_damage_pct,
+            sidepod: d.sidepod_damage_pct,
+            last_tyres_damage: d.tyres_damage_pct,
+            drs_fault: d.drs_fault,
+            ers_fault: d.ers_fault,
+            engine_blown: d.engine_blown,
+            engine_seized: d.engine_seized,
+        }
+    }
+}
+
+fn cooldown_elapsed(last: Option<f32>, now_s: f32, cooldown_s: f32) -> bool {
+    match last {
+        None => true,
+        Some(prev) => now_s < prev || (now_s - prev) >= cooldown_s,
+    }
 }
 
 /// Stateful telemetry aggregator for the active F1 25 / F1 26 session.
@@ -179,6 +361,21 @@ pub struct TelemetryTracker {
     latest_grid_status: [GridCarStatusSnapshot; MAX_GRID_CARS],
     latest_grid_status_len: u8,
     grid_status_received: bool,
+
+    // Auto-strategy state machine (reset per session).
+    prev_safety_car_status_id: Option<u8>,
+    prev_num_sc_periods: Option<u8>,
+    prev_num_vsc_periods: Option<u8>,
+    prev_num_red_flag_periods: Option<u8>,
+    damage_baseline: Option<DamageBaseline>,
+    prev_lap_distance_m: Option<f32>,
+    last_full_sc_trigger_time_s: Option<f32>,
+    last_vsc_trigger_time_s: Option<f32>,
+    last_red_flag_trigger_time_s: Option<f32>,
+    last_damage_trigger_time_s: Option<f32>,
+    last_emergency_trigger_time_s: Option<f32>,
+    last_auto_lap_interval_fired: Option<u8>,
+    final_laps_fired: bool,
 }
 
 impl Default for TelemetryTracker {
@@ -224,6 +421,19 @@ impl TelemetryTracker {
             latest_grid_status: [GridCarStatusSnapshot::default(); MAX_GRID_CARS],
             latest_grid_status_len: 0,
             grid_status_received: false,
+            prev_safety_car_status_id: None,
+            prev_num_sc_periods: None,
+            prev_num_vsc_periods: None,
+            prev_num_red_flag_periods: None,
+            damage_baseline: None,
+            prev_lap_distance_m: None,
+            last_full_sc_trigger_time_s: None,
+            last_vsc_trigger_time_s: None,
+            last_red_flag_trigger_time_s: None,
+            last_damage_trigger_time_s: None,
+            last_emergency_trigger_time_s: None,
+            last_auto_lap_interval_fired: None,
+            final_laps_fired: false,
         }
     }
 
@@ -269,6 +479,7 @@ impl TelemetryTracker {
             DecodedPacket::Motion(h, _)
             | DecodedPacket::Session(h, _)
             | DecodedPacket::LapData(h, _)
+            | DecodedPacket::Event(h, _)
             | DecodedPacket::Participants(h, _)
             | DecodedPacket::CarSetup(h, _)
             | DecodedPacket::CarTelemetry(h, _)
@@ -315,6 +526,44 @@ impl TelemetryTracker {
                     }
                 }
             }
+            DecodedPacket::Event(_, ev) => match ev {
+                EventSnapshot::RedFlag => {
+                    if self.can_auto_strategize_red_flag(config)
+                        && cooldown_elapsed(
+                            self.last_red_flag_trigger_time_s,
+                            hdr.session_time,
+                            SC_RED_FLAG_COOLDOWN_S,
+                        )
+                    {
+                        self.fire_red_flag(&mut trigger, hdr.session_time);
+                    }
+                }
+                EventSnapshot::SafetyCar {
+                    safety_car_type,
+                    event_type,
+                } => {
+                    if event_type == 0 && (safety_car_type == 1 || safety_car_type == 2) {
+                        let is_vsc = safety_car_type == 2;
+                        self.maybe_fire_safety_car(config, &mut trigger, hdr.session_time, is_vsc);
+                    }
+                }
+                EventSnapshot::Flashback {
+                    flashback_frame_identifier,
+                    ..
+                } => {
+                    self.active_lap.on_flashback();
+                    if self
+                        .active_lap
+                        .start_frame_id
+                        .is_some_and(|sf| flashback_frame_identifier < sf)
+                    {
+                        self.active_lap.start_frame_id = Some(flashback_frame_identifier);
+                    }
+                    self.last_damage_trigger_time_s = None;
+                    self.last_emergency_trigger_time_s = None;
+                }
+                EventSnapshot::Other(_) => {}
+            },
             DecodedPacket::Session(_, s) => {
                 let first_session = self.session.is_none();
                 let weather_changed = self
@@ -325,13 +574,60 @@ impl TelemetryTracker {
                     .session
                     .as_ref()
                     .is_some_and(|prev| prev.safety_car_status_id != s.safety_car_status_id);
+
+                // Reset Lap 1 fuel/ERS accumulators cleanly when exiting Formation Lap (3 -> 0).
+                if self.prev_safety_car_status_id == Some(3) && s.safety_car_status_id == 0 {
+                    let cur_fuel = self.latest_status.map(|st| st.fuel_in_tank_kg);
+                    self.active_lap
+                        .reset_fuel_and_ers(cur_fuel, Some(hdr.frame_identifier));
+                }
+
+                let prev_sc_status = self.prev_safety_car_status_id;
+                let prev_sc_cnt = self.prev_num_sc_periods;
+                let prev_vsc_cnt = self.prev_num_vsc_periods;
+                let prev_rf_cnt = self.prev_num_red_flag_periods;
+
+                let sc_status_id = s.safety_car_status_id;
+                let num_sc = s.num_safety_car_periods;
+                let num_vsc = s.num_virtual_safety_car_periods;
+                let num_rf = s.num_red_flag_periods;
+
+                self.prev_safety_car_status_id = Some(sc_status_id);
+                self.prev_num_sc_periods = Some(num_sc);
+                self.prev_num_vsc_periods = Some(num_vsc);
+                self.prev_num_red_flag_periods = Some(num_rf);
                 self.session = Some(s);
+
                 if first_session && self.car_setup.is_some() && !self.initial_setup_exported {
                     self.record_setup_event("session_initial_setup");
                     self.initial_setup_exported = true;
                     trigger.export_summary = true;
                 } else if weather_changed || sc_changed {
                     trigger.export_summary = true;
+                }
+
+                // Cold-start seeding: do not fire SC/VSC/RedFlag on the very first Session packet.
+                if !first_session {
+                    let rf_inc = prev_rf_cnt.is_some_and(|p| num_rf > p);
+                    let full_sc_now = prev_sc_status.is_some_and(|p| p != 1) && sc_status_id == 1
+                        || prev_sc_cnt.is_some_and(|p| num_sc > p);
+                    let vsc_now = prev_sc_status.is_some_and(|p| p != 2) && sc_status_id == 2
+                        || prev_vsc_cnt.is_some_and(|p| num_vsc > p);
+
+                    if rf_inc
+                        && self.can_auto_strategize_red_flag(config)
+                        && cooldown_elapsed(
+                            self.last_red_flag_trigger_time_s,
+                            hdr.session_time,
+                            SC_RED_FLAG_COOLDOWN_S,
+                        )
+                    {
+                        self.fire_red_flag(&mut trigger, hdr.session_time);
+                    } else if full_sc_now {
+                        self.maybe_fire_safety_car(config, &mut trigger, hdr.session_time, false);
+                    } else if vsc_now {
+                        self.maybe_fire_safety_car(config, &mut trigger, hdr.session_time, true);
+                    }
                 }
             }
             DecodedPacket::CarSetup(_, setup) => {
@@ -362,6 +658,7 @@ impl TelemetryTracker {
             DecodedPacket::CarDamage(_, dmg) => {
                 self.latest_damage = Some(dmg);
                 self.active_lap.observe_wear(dmg.tyres_wear_pct);
+                self.evaluate_damage_trigger(dmg, config, hdr.session_time, &mut trigger);
             }
             DecodedPacket::CarStatus(_, st_pkt) => {
                 let st = st_pkt.player;
@@ -386,6 +683,10 @@ impl TelemetryTracker {
                 self.last_tyre_compound = Some(st.actual_tyre_compound);
                 self.last_tyre_age = Some(st.tyres_age_laps);
 
+                let driving = self.is_actively_driving();
+                self.active_lap
+                    .observe_car_status(st, hdr.frame_identifier, driving);
+
                 if compound_changed || age_reset {
                     self.record_setup_event("tyre_change");
                     trigger.export_summary = true;
@@ -401,6 +702,9 @@ impl TelemetryTracker {
             }
             DecodedPacket::LapData(_, lap_pkt) => {
                 let lap = lap_pkt.player;
+                let prev_dist = self.prev_lap_distance_m;
+                self.prev_lap_distance_m = Some(lap.lap_distance_m);
+
                 // Detect pit lane entry / exit transitions.
                 if let Some(prev_pit) = self.last_pit_status {
                     if prev_pit == 0 && lap.pit_status > 0 {
@@ -413,6 +717,8 @@ impl TelemetryTracker {
                 }
                 self.last_pit_status = Some(lap.pit_status);
 
+                let cur_fuel = self.latest_status.map(|s| s.fuel_in_tank_kg);
+
                 // Detect lap transition.
                 match self.active_lap.lap_number {
                     None => {
@@ -420,6 +726,8 @@ impl TelemetryTracker {
                             self.active_lap.start_lap(
                                 lap.current_lap_num,
                                 self.latest_damage.map(|d| d.tyres_wear_pct),
+                                cur_fuel,
+                                Some(hdr.frame_identifier),
                             );
                         }
                     }
@@ -435,6 +743,7 @@ impl TelemetryTracker {
                                 self.latest_damage,
                                 self.latest_status,
                                 config.sampling_mode,
+                                self.udp_format,
                                 finished_trace,
                             );
                             let finished_lap_num = completed.summary.lap_number;
@@ -446,17 +755,63 @@ impl TelemetryTracker {
                         self.active_lap.start_lap(
                             lap.current_lap_num,
                             self.latest_damage.map(|d| d.tyres_wear_pct),
+                            cur_fuel,
+                            Some(hdr.frame_identifier),
                         );
                     }
                     Some(prev_lap) if lap.current_lap_num < prev_lap && lap.current_lap_num > 0 => {
                         // Session restart or flashback across start/finish line.
                         self.trace_buf.reset();
+                        self.completed_laps
+                            .retain(|l| l.summary.lap_number < lap.current_lap_num);
+                        self.last_race_pos_lap = None;
+                        if self
+                            .last_auto_lap_interval_fired
+                            .is_some_and(|l| l >= lap.current_lap_num)
+                        {
+                            self.last_auto_lap_interval_fired = None;
+                        }
+                        if let Some(s) = &self.session {
+                            let remaining = s.total_laps.saturating_sub(lap.current_lap_num - 1);
+                            if remaining > config.auto_strategy_final_laps_count {
+                                self.final_laps_fired = false;
+                            }
+                        }
+                        self.last_damage_trigger_time_s = None;
+                        self.last_emergency_trigger_time_s = None;
                         self.active_lap.start_lap(
                             lap.current_lap_num,
                             self.latest_damage.map(|d| d.tyres_wear_pct),
+                            cur_fuel,
+                            Some(hdr.frame_identifier),
                         );
                     }
-                    Some(_) => {}
+                    Some(_) => {
+                        // Detect Lap 1 crossing start line (negative pre-start distance -> >= 0.0).
+                        if lap.current_lap_num == 1
+                            && prev_dist.is_some_and(|d| d < 0.0)
+                            && lap.lap_distance_m >= 0.0
+                        {
+                            self.active_lap
+                                .reset_fuel_and_ers(cur_fuel, Some(hdr.frame_identifier));
+                        }
+                        // Same-lap flashback detection: reset invalid/sector flags before re-observing.
+                        if let Some(pd) = prev_dist
+                            && lap.lap_distance_m >= 0.0
+                            && lap.lap_distance_m + 20.0 < pd
+                        {
+                            self.active_lap.on_flashback();
+                            if self
+                                .active_lap
+                                .start_frame_id
+                                .is_some_and(|sf| hdr.frame_identifier < sf)
+                            {
+                                self.active_lap.start_frame_id = Some(hdr.frame_identifier);
+                            }
+                            self.last_damage_trigger_time_s = None;
+                            self.last_emergency_trigger_time_s = None;
+                        }
+                    }
                 }
 
                 // Compute rival & teammate time deltas strictly ONCE per lap (on start/finish
@@ -473,6 +828,16 @@ impl TelemetryTracker {
                 }
 
                 self.latest_lap = Some(lap);
+
+                if let Some(finished_lap_num) = trigger.completed_lap {
+                    self.evaluate_lap_completion_trigger(
+                        finished_lap_num,
+                        config,
+                        hdr.session_time,
+                        &mut trigger,
+                    );
+                }
+
                 if self.is_actively_driving() {
                     self.active_lap.observe_lap_progress(
                         lap.sector1_time_ms,
@@ -485,7 +850,344 @@ impl TelemetryTracker {
             DecodedPacket::Ignored(_) => {}
         }
 
+        if trigger.auto_strategy.is_some() {
+            trigger.export_summary = true;
+        }
+
         trigger
+    }
+
+    fn set_auto_strategy(trigger: &mut TrackerTrigger, candidate: AutoStrategyTrigger) {
+        let replace = trigger
+            .auto_strategy
+            .as_ref()
+            .is_none_or(|cur| candidate.priority() >= cur.priority());
+        if replace {
+            trigger.auto_strategy = Some(candidate);
+        }
+    }
+
+    fn is_race_auto_enabled(&self, config: &AddonConfig) -> bool {
+        config.auto_strategy_enabled
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| is_race_session(s.session_type_id))
+    }
+
+    fn can_auto_strategize_common(&self, config: &AddonConfig, allow_garage: bool) -> bool {
+        if !self.is_race_auto_enabled(config) {
+            return false;
+        }
+        if let Some(s) = &self.session {
+            if s.game_paused || s.is_spectating || s.safety_car_status_id == 3 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if let Some(lap) = self.latest_lap {
+            if lap.result_status != 2 && lap.result_status != 0 {
+                return false;
+            }
+            if !allow_garage && lap.driver_status == 0 {
+                return false;
+            }
+            if lap.current_lap_num == 1 && lap.lap_distance_m < 0.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn can_auto_strategize_red_flag(&self, config: &AddonConfig) -> bool {
+        config.auto_strategy_on_red_flag && self.can_auto_strategize_common(config, true)
+    }
+
+    fn fire_red_flag(&mut self, trigger: &mut TrackerTrigger, session_time_s: f32) {
+        let (lap, total_laps) = self.current_lap_and_total();
+        self.last_red_flag_trigger_time_s = Some(session_time_s);
+        self.last_emergency_trigger_time_s = Some(session_time_s);
+        Self::set_auto_strategy(trigger, AutoStrategyTrigger::RedFlag { lap, total_laps });
+    }
+
+    fn maybe_fire_safety_car(
+        &mut self,
+        config: &AddonConfig,
+        trigger: &mut TrackerTrigger,
+        session_time_s: f32,
+        is_vsc: bool,
+    ) {
+        if !config.auto_strategy_on_safety_car || !self.can_auto_strategize_common(config, false) {
+            return;
+        }
+        let last_slot = if is_vsc {
+            &mut self.last_vsc_trigger_time_s
+        } else {
+            &mut self.last_full_sc_trigger_time_s
+        };
+        if !cooldown_elapsed(*last_slot, session_time_s, SC_RED_FLAG_COOLDOWN_S) {
+            return;
+        }
+        *last_slot = Some(session_time_s);
+        self.last_emergency_trigger_time_s = Some(session_time_s);
+        let (lap, total_laps) = self.current_lap_and_total();
+        Self::set_auto_strategy(
+            trigger,
+            AutoStrategyTrigger::SafetyCar {
+                lap,
+                total_laps,
+                is_vsc,
+            },
+        );
+    }
+
+    fn evaluate_damage_trigger(
+        &mut self,
+        dmg: CarDamageSnapshot,
+        config: &AddonConfig,
+        session_time_s: f32,
+        trigger: &mut TrackerTrigger,
+    ) {
+        let Some(mut base) = self.damage_baseline else {
+            // Cold-start seeding: do not trigger on pre-existing damage at attach time.
+            self.damage_baseline = Some(DamageBaseline::from_snapshot(dmg));
+            return;
+        };
+
+        // Always reset aero baselines downward (e.g. pit wing replacement or flashback).
+        let mut aero_deltas = Vec::new();
+        let aero_checks = [
+            ("FL wing", dmg.front_left_wing_damage_pct, &mut base.fl_wing),
+            (
+                "FR wing",
+                dmg.front_right_wing_damage_pct,
+                &mut base.fr_wing,
+            ),
+            ("Rear wing", dmg.rear_wing_damage_pct, &mut base.rear_wing),
+            ("Floor", dmg.floor_damage_pct, &mut base.floor),
+            ("Diffuser", dmg.diffuser_damage_pct, &mut base.diffuser),
+            ("Sidepod", dmg.sidepod_damage_pct, &mut base.sidepod),
+        ];
+        let threshold = config.auto_strategy_damage_threshold_pct.max(1);
+        for (name, cur, prev_ref) in aero_checks {
+            if cur < *prev_ref {
+                *prev_ref = cur;
+            } else if cur.saturating_sub(*prev_ref) >= threshold {
+                aero_deltas.push((name, cur, cur.saturating_sub(*prev_ref)));
+            }
+        }
+
+        // Four-wheel tyre damage: ONLY sudden single-step jumps or punctures (== 100%)
+        // so gradual wear coupled with m_tyresWear does not cause false alarms every stint.
+        let wheel_names = ["RL tyre", "RR tyre", "FL tyre", "FR tyre"];
+        let mut tyre_spikes = Vec::new();
+        for (i, wname) in wheel_names.iter().enumerate() {
+            let cur = dmg.tyres_damage_pct[i];
+            let prev = base.last_tyres_damage[i];
+            let jump = cur.saturating_sub(prev);
+            if (cur == 100 && prev < 100) || jump >= threshold {
+                tyre_spikes.push((*wname, cur, jump));
+            }
+            base.last_tyres_damage[i] = cur;
+        }
+
+        // Clear fault flags if repaired/rewound.
+        if !dmg.drs_fault {
+            base.drs_fault = false;
+        }
+        if !dmg.ers_fault {
+            base.ers_fault = false;
+        }
+        if !dmg.engine_blown {
+            base.engine_blown = false;
+        }
+        if !dmg.engine_seized {
+            base.engine_seized = false;
+        }
+
+        let new_drs_fault = dmg.drs_fault && !base.drs_fault;
+        let new_ers_fault = dmg.ers_fault && !base.ers_fault;
+        let new_blown = dmg.engine_blown && !base.engine_blown;
+        let new_seized = dmg.engine_seized && !base.engine_seized;
+        let terminal = new_blown || new_seized;
+
+        let has_incident = !aero_deltas.is_empty()
+            || !tyre_spikes.is_empty()
+            || new_drs_fault
+            || new_ers_fault
+            || terminal;
+
+        // Always persist downward resets and latest tyre snapshot.
+        self.damage_baseline = Some(base);
+
+        if !has_incident || !config.auto_strategy_on_damage {
+            return;
+        }
+
+        // Terminal engine failures may arrive while status transitions to retired/DNF.
+        let eligible = if terminal {
+            self.is_race_auto_enabled(config)
+                && self.session.as_ref().is_some_and(|s| {
+                    !s.game_paused && !s.is_spectating && s.safety_car_status_id != 3
+                })
+        } else {
+            self.can_auto_strategize_common(config, false)
+        };
+        if !eligible {
+            return;
+        }
+
+        if !terminal
+            && !cooldown_elapsed(
+                self.last_damage_trigger_time_s,
+                session_time_s,
+                DAMAGE_COOLDOWN_S,
+            )
+        {
+            return;
+        }
+
+        let mut parts = Vec::new();
+        for (name, cur, delta) in &aero_deltas {
+            parts.push(format!("{name} {cur}% (+{delta}%)"));
+        }
+        for (name, cur, delta) in &tyre_spikes {
+            if *cur == 100 {
+                parts.push(format!("{name} puncture (100%)"));
+            } else {
+                parts.push(format!("{name} damage {cur}% (+{delta}%)"));
+            }
+        }
+        if new_drs_fault {
+            parts.push("DRS fault".to_string());
+        }
+        if new_ers_fault {
+            parts.push("ERS fault".to_string());
+        }
+        if new_blown {
+            parts.push("Engine blown".to_string());
+        }
+        if new_seized {
+            parts.push("Engine seized".to_string());
+        }
+
+        // Advance aero & fault baselines now that the incident is emitted.
+        let mut updated = base;
+        if dmg
+            .front_left_wing_damage_pct
+            .saturating_sub(updated.fl_wing)
+            >= threshold
+        {
+            updated.fl_wing = dmg.front_left_wing_damage_pct;
+        }
+        if dmg
+            .front_right_wing_damage_pct
+            .saturating_sub(updated.fr_wing)
+            >= threshold
+        {
+            updated.fr_wing = dmg.front_right_wing_damage_pct;
+        }
+        if dmg.rear_wing_damage_pct.saturating_sub(updated.rear_wing) >= threshold {
+            updated.rear_wing = dmg.rear_wing_damage_pct;
+        }
+        if dmg.floor_damage_pct.saturating_sub(updated.floor) >= threshold {
+            updated.floor = dmg.floor_damage_pct;
+        }
+        if dmg.diffuser_damage_pct.saturating_sub(updated.diffuser) >= threshold {
+            updated.diffuser = dmg.diffuser_damage_pct;
+        }
+        if dmg.sidepod_damage_pct.saturating_sub(updated.sidepod) >= threshold {
+            updated.sidepod = dmg.sidepod_damage_pct;
+        }
+        if new_drs_fault {
+            updated.drs_fault = true;
+        }
+        if new_ers_fault {
+            updated.ers_fault = true;
+        }
+        if new_blown {
+            updated.engine_blown = true;
+        }
+        if new_seized {
+            updated.engine_seized = true;
+        }
+        self.damage_baseline = Some(updated);
+
+        self.last_damage_trigger_time_s = Some(session_time_s);
+        self.last_emergency_trigger_time_s = Some(session_time_s);
+        let (lap, total_laps) = self.current_lap_and_total();
+        Self::set_auto_strategy(
+            trigger,
+            AutoStrategyTrigger::CarDamage {
+                lap,
+                total_laps,
+                detail: parts.join(", "),
+                terminal,
+            },
+        );
+    }
+
+    fn evaluate_lap_completion_trigger(
+        &mut self,
+        finished_lap_num: u8,
+        config: &AddonConfig,
+        session_time_s: f32,
+        trigger: &mut TrackerTrigger,
+    ) {
+        if !self.can_auto_strategize_common(config, false) {
+            return;
+        }
+        let total_laps = self.session.as_ref().map(|s| s.total_laps).unwrap_or(0);
+        if total_laps == 0 || finished_lap_num >= total_laps {
+            return;
+        }
+        let remaining_laps = total_laps - finished_lap_num;
+
+        // FinalLaps takes priority over LapInterval when overlapping.
+        if config.auto_strategy_on_final_laps
+            && !self.final_laps_fired
+            && total_laps > config.auto_strategy_final_laps_count
+            && remaining_laps <= config.auto_strategy_final_laps_count
+        {
+            self.final_laps_fired = true;
+            Self::set_auto_strategy(
+                trigger,
+                AutoStrategyTrigger::FinalLaps {
+                    completed_lap: finished_lap_num,
+                    remaining_laps,
+                    total_laps,
+                },
+            );
+            return;
+        }
+
+        let interval = config.auto_strategy_lap_interval;
+        if interval > 0
+            && finished_lap_num.is_multiple_of(interval)
+            && self.last_auto_lap_interval_fired != Some(finished_lap_num)
+            && cooldown_elapsed(
+                self.last_emergency_trigger_time_s,
+                session_time_s,
+                EMERGENCY_SUPPRESS_INTERVAL_S,
+            )
+        {
+            self.last_auto_lap_interval_fired = Some(finished_lap_num);
+            Self::set_auto_strategy(
+                trigger,
+                AutoStrategyTrigger::LapInterval {
+                    completed_lap: finished_lap_num,
+                    total_laps,
+                    interval,
+                },
+            );
+        }
+    }
+
+    fn current_lap_and_total(&self) -> (u8, u8) {
+        let lap = self.latest_lap.map(|l| l.current_lap_num).unwrap_or(0);
+        let total = self.session.as_ref().map(|s| s.total_laps).unwrap_or(0);
+        (lap, total)
     }
 
     fn reset_for_new_session(&mut self, new_uid: u64, format: u16) {
@@ -811,6 +1513,8 @@ impl TelemetryTracker {
                 is_teammate: teammate_car_idx == Some(car.car_index),
                 delta_seconds: ((signed_ms as f64 / 1000.0) * 1000.0).round() as f32 / 1000.0,
                 delta_ms: signed_ms,
+                laps_delta: car.current_lap_num as i16 - player.current_lap_num as i16,
+                result_status: result_status_name(car.result_status).to_string(),
                 current_lap_num: car.current_lap_num,
                 last_lap_time_ms: car.last_lap_time_ms,
                 pit_status: pit_status_name(car.pit_status).to_string(),
@@ -851,7 +1555,11 @@ impl TelemetryTracker {
             make_rival(rel, tm, compute_signed_delta_ms(tm))
         });
 
-        let total_active = sorted.len().max(player.car_position as usize) as u8;
+        let total_active = sorted
+            .iter()
+            .filter(|c| c.result_status == 2 || c.result_status == 3)
+            .count()
+            .max(player.car_position as usize) as u8;
         Some(RacePositionExport {
             current_position: player.car_position,
             total_active_cars: total_active,
@@ -908,10 +1616,71 @@ impl TelemetryTracker {
                 air_temperature_c: s.air_temperature_c,
                 safety_car_status_id: s.safety_car_status_id,
                 safety_car_status: safety_car_status_name(s.safety_car_status_id).to_string(),
+                num_safety_car_periods: s.num_safety_car_periods,
+                num_virtual_safety_car_periods: s.num_virtual_safety_car_periods,
+                num_red_flag_periods: s.num_red_flag_periods,
                 forecast_accuracy: forecast_accuracy_name(s.forecast_accuracy_id).to_string(),
                 weather_forecast: s.weather_forecast.clone(),
                 pit_stop_window,
             }
+        });
+
+        let fuel_and_ers = self.latest_status.map(|st| FuelAndErsExport {
+            fuel_mix_id: st.fuel_mix,
+            fuel_mix: fuel_mix_name(st.fuel_mix).to_string(),
+            fuel_in_tank_kg: round2(st.fuel_in_tank_kg),
+            fuel_capacity_kg: round2(st.fuel_capacity_kg),
+            fuel_remaining_laps: round2(st.fuel_remaining_laps),
+            ers_store_energy_j: round2(st.ers_store_energy_j),
+            ers_store_pct: round2(
+                (st.ers_store_energy_j / ERS_MAX_ENERGY_J * 100.0).clamp(0.0, 100.0),
+            ),
+            ers_deploy_mode_id: st.ers_deploy_mode,
+            ers_deploy_mode: ers_deploy_mode_name_for_format(st.ers_deploy_mode, self.udp_format)
+                .to_string(),
+            ers_deployed_this_lap_mj: round3(st.ers_deployed_this_lap_j / 1_000_000.0),
+            ers_harvested_mguk_this_lap_mj: round3(st.ers_harvested_mguk_j / 1_000_000.0),
+            ers_harvested_mguh_this_lap_mj: round3(st.ers_harvested_mguh_j / 1_000_000.0),
+            ers_harvest_limit_per_lap_mj: st
+                .ers_harvest_limit_j
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| round3(v / 1_000_000.0)),
+        });
+
+        let car_damage = self.latest_damage.map(|dmg| CarDamageExport {
+            tyres_wear_pct: WheelValues::from_udp_array([
+                round2(dmg.tyres_wear_pct[0]),
+                round2(dmg.tyres_wear_pct[1]),
+                round2(dmg.tyres_wear_pct[2]),
+                round2(dmg.tyres_wear_pct[3]),
+            ]),
+            tyres_damage_pct: WheelValues::from_udp_array(dmg.tyres_damage_pct),
+            brakes_damage_pct: WheelValues::from_udp_array(dmg.brakes_damage_pct),
+            tyre_blisters_pct: WheelValues::from_udp_array(dmg.tyre_blisters_pct),
+            aero: AeroDamageExport {
+                front_left_wing_pct: dmg.front_left_wing_damage_pct,
+                front_right_wing_pct: dmg.front_right_wing_damage_pct,
+                rear_wing_pct: dmg.rear_wing_damage_pct,
+                floor_pct: dmg.floor_damage_pct,
+                diffuser_pct: dmg.diffuser_damage_pct,
+                sidepod_pct: dmg.sidepod_damage_pct,
+            },
+            faults: SystemFaultsExport {
+                drs_fault: dmg.drs_fault,
+                ers_fault: dmg.ers_fault,
+            },
+            power_unit: PowerUnitDurabilityExport {
+                gearbox_damage_pct: dmg.gearbox_damage_pct,
+                engine_damage_pct: dmg.engine_damage_pct,
+                ice_wear_pct: dmg.engine_ice_wear_pct,
+                mguh_wear_pct: dmg.engine_mguh_wear_pct,
+                mguk_wear_pct: dmg.engine_mguk_wear_pct,
+                es_wear_pct: dmg.engine_es_wear_pct,
+                ce_wear_pct: dmg.engine_ce_wear_pct,
+                tc_wear_pct: dmg.engine_tc_wear_pct,
+                engine_blown: dmg.engine_blown,
+                engine_seized: dmg.engine_seized,
+            },
         });
 
         let hotlap_csv_info = self
@@ -932,6 +1701,8 @@ impl TelemetryTracker {
             udp_format: self.udp_format,
             session: session_info,
             race_position: self.build_race_position(),
+            fuel_and_ers,
+            car_damage,
             car_setup: self.car_setup.clone(),
             setup_and_pit_events: self.setup_and_pit_events.clone(),
             hotlap_csv_info,
@@ -939,6 +1710,22 @@ impl TelemetryTracker {
             recent_laps_window: window,
             recent_laps,
         }
+    }
+}
+
+fn round2(v: f32) -> f32 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn round3(v: f32) -> f32 {
+    if v.is_finite() {
+        (v * 1000.0).round() / 1000.0
+    } else {
+        0.0
     }
 }
 
