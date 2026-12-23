@@ -55,7 +55,9 @@ pub fn synthesize_radio_wav(
     match config.tts_provider {
         TtsProvider::TextOnly => Ok(None),
         TtsProvider::OpenaiCompatible => synthesize_openai_tts(config, text).map(Some),
-        TtsProvider::WindowsSapi => synthesize_windows_sapi(cache_dir, text),
+        TtsProvider::WindowsSapi => {
+            synthesize_windows_sapi(cache_dir, text, &config.engineer_language)
+        }
     }
 }
 
@@ -189,6 +191,12 @@ $rec.Dispose()
         ])
         .output()
         .map_err(|e| format!("Windows STT failed to start: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Windows STT failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
@@ -230,21 +238,32 @@ fn synthesize_openai_tts(config: &AddonConfig, text: &str) -> Result<Vec<u8>, St
 }
 
 #[cfg(windows)]
-fn synthesize_windows_sapi(cache_dir: &Path, text: &str) -> Result<Option<Vec<u8>>, String> {
+fn synthesize_windows_sapi(
+    cache_dir: &Path,
+    text: &str,
+    language: &str,
+) -> Result<Option<Vec<u8>>, String> {
     use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
     const CREATE_NO_WINDOW: u32 = 0x08000000;
+    static TTS_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    let out_wav = cache_dir.join("tts_reply.wav");
-    let txt_file = cache_dir.join("tts_input.txt");
+    let seq = TTS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let out_wav = cache_dir.join(format!("tts_reply_{pid}_{seq}.wav"));
+    let txt_file = cache_dir.join(format!("tts_input_{pid}_{seq}.txt"));
     std::fs::write(&txt_file, text.as_bytes())
         .map_err(|e| format!("failed to write tts input: {e}"))?;
 
+    let voice_prefix = if language == "en" { "en-" } else { "zh-" };
     let wav_str = out_wav.display().to_string().replace('\'', "''");
     let txt_str = txt_file.display().to_string().replace('\'', "''");
     let script = format!(
         r#"
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+$match = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.Name.StartsWith('{voice_prefix}', [System.StringComparison]::OrdinalIgnoreCase) }} | Select-Object -First 1
+if ($match -ne $null) {{ $s.SelectVoice($match.VoiceInfo.Name) }}
 $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(22050, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
 $s.SetOutputToWaveFile('{wav_str}', $fmt)
 $s.Rate = 1
@@ -264,16 +283,27 @@ $s.Dispose()
             &script,
         ])
         .output()
-        .map_err(|e| format!("Windows SAPI TTS failed: {e}"))?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    let bytes = std::fs::read(&out_wav).ok();
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&txt_file);
+            let _ = std::fs::remove_file(&out_wav);
+            format!("Windows SAPI TTS failed: {e}")
+        })?;
+    let bytes = if output.status.success() {
+        std::fs::read(&out_wav).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&txt_file);
+    let _ = std::fs::remove_file(&out_wav);
     Ok(bytes.filter(|b| b.len() > 44))
 }
 
 #[cfg(not(windows))]
-fn synthesize_windows_sapi(_cache_dir: &Path, _text: &str) -> Result<Option<Vec<u8>>, String> {
+fn synthesize_windows_sapi(
+    _cache_dir: &Path,
+    _text: &str,
+    _language: &str,
+) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }
 

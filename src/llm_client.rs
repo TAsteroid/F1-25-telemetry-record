@@ -35,6 +35,7 @@ pub fn query_engineer_llm(
     summary: &SummaryExport,
     hotlap_csv: Option<&str>,
     available_voice_commands: &[String],
+    allow_mfd_actions: bool,
 ) -> Result<EngineerLlmReply, String> {
     if config.llm_api_key.is_empty() {
         return Err("LLM API key is not configured in Settings.".to_string());
@@ -58,15 +59,25 @@ pub fn query_engineer_llm(
         "请用简明专业的中文 F1 比赛工程师电台口吻回复（radio_reply 控制在 60 个汉字以内，适合语音播报；detailed_notes 可写详细弯道与策略分析）。"
     };
 
-    let system_prompt = format!(
+    let action_instruction = if allow_mfd_actions {
         concat!(
-            "You are an expert F1 25 / F1 26 Formula 1 Race Engineer on the pit wall. ",
-            "Analyze the telemetry summary (track, weather & rain forecast, safety car, active CarSetupData, ",
-            "recent laps with S1/S2/S3, tyre wear delta, max/avg core temps, fuel, ERS) and hotlap trace.\n",
             "You CAN directly execute in-game MFD & pit-stop actions via pit_strategy_patch and run_game_commands:\n",
             "- Instant on-track MFD: brake_bias_pct (50-70), diff_on_throttle_pct (10-100), diff_off_throttle_pct (10-100), target_fuel_mix (Lean|Standard|Rich|Max).\n",
             "- Next pit stop: target_tyre_compound (Soft|Medium|Hard|Inter|Wet), box_this_lap (true), next_front_wing_action (up|down|balance) or next_front_wing_value (0-50), next_tyre_pressure_psi ({{rl,rr,fl,fr}} 18-32, applied automatically when crew fits tyres), strategy_prompt_response (confirm|keep).\n",
-            "- Advisory only (driver presses wheel button / edits in garage): target_ers_deploy_mode and garage-only car_setup_patch fields.\n",
+            "- Advisory only (driver presses wheel button / edits in garage): target_ers_deploy_mode and garage-only car_setup_patch fields."
+        )
+    } else {
+        "ADVISORY ONLY MODE: Do NOT trigger Box, MFD, or pit-stop execution. Set car_setup_patch: null, pit_strategy_patch: null, and run_game_commands: []. Convey recommendations verbally in radio_reply and detailed_notes only."
+    };
+
+    let system_prompt = format!(
+        concat!(
+            "You are an expert F1 25 / F1 26 Formula 1 Race Engineer on the pit wall. ",
+            "Analyze the telemetry summary (track, weather & rain forecast, safety car & SC/VSC/red flag period counts, ",
+            "race_position including rival laps_delta & result_status, fuel_and_ers, car_damage with aero/tyre/brake/blister/faults/PU durability, ",
+            "active CarSetupData, and recent_laps with S1/S2/S3, tyre wear delta, max/avg core temps, fuel_used_kg, ",
+            "ers_deployed_mj, ers_harvested_total_mj, ers_net_energy_mj (+ charge, - drain), ers_deploy_mode_pct) and hotlap trace.\n",
+            "{action_instruction}\n",
             "{lang}\n",
             "Return ONLY a single valid JSON object (no markdown fences) with this schema:\n",
             "{{\n",
@@ -77,6 +88,7 @@ pub fn query_engineer_llm(
             "  \"run_game_commands\": [] or list of additional stock voice commands from active F1 25 list\n",
             "}}"
         ),
+        action_instruction = action_instruction,
         lang = lang_instruction
     );
 

@@ -1725,3 +1725,1611 @@ done
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn build_full_status_packet(
+    format: u16,
+    session_uid: u64,
+    session_time: f32,
+    frame_id: u32,
+    player_idx: u8,
+    fuel_mix: u8,
+    fuel_in_tank: f32,
+    fuel_capacity: f32,
+    fuel_laps: f32,
+    ers_store_j: f32,
+    ers_deploy_mode: u8,
+    harvested_mguk_j: f32,
+    harvested_mguh_j: f32,
+    harvest_limit_j: f32,
+    deployed_this_lap_j: f32,
+) -> Vec<u8> {
+    let (max_cars, car_size) = if format == 2026 { (24, 59) } else { (22, 55) };
+    let mut buf = vec![0u8; HEADER_SIZE + max_cars * car_size];
+    write_header(
+        &mut buf,
+        format,
+        PACKET_ID_CAR_STATUS,
+        session_uid,
+        session_time,
+        frame_id,
+        player_idx,
+    );
+    let base = HEADER_SIZE + (player_idx as usize) * car_size;
+    buf[base + 2] = fuel_mix;
+    buf[base + 3] = 56; // front brake bias
+    buf[base + 5..base + 9].copy_from_slice(&fuel_in_tank.to_le_bytes());
+    buf[base + 9..base + 13].copy_from_slice(&fuel_capacity.to_le_bytes());
+    buf[base + 13..base + 17].copy_from_slice(&fuel_laps.to_le_bytes());
+    buf[base + 25] = 18; // C3
+    buf[base + 26] = 17; // Medium
+    buf[base + 27] = 3; // age
+    buf[base + 37..base + 41].copy_from_slice(&ers_store_j.to_le_bytes());
+    buf[base + 41] = ers_deploy_mode;
+    buf[base + 42..base + 46].copy_from_slice(&harvested_mguk_j.to_le_bytes());
+    buf[base + 46..base + 50].copy_from_slice(&harvested_mguh_j.to_le_bytes());
+    if format == 2026 {
+        buf[base + 50..base + 54].copy_from_slice(&harvest_limit_j.to_le_bytes());
+        buf[base + 54..base + 58].copy_from_slice(&deployed_this_lap_j.to_le_bytes());
+    } else {
+        buf[base + 50..base + 54].copy_from_slice(&deployed_this_lap_j.to_le_bytes());
+    }
+    buf
+}
+
+#[derive(Clone, Copy, Default)]
+struct DamageSpec {
+    wear: [f32; 4],
+    tyres_dmg: [u8; 4],
+    brakes_dmg: [u8; 4],
+    blisters: [u8; 4],
+    fl_wing: u8,
+    fr_wing: u8,
+    rear_wing: u8,
+    floor: u8,
+    diffuser: u8,
+    sidepod: u8,
+    drs_fault: bool,
+    ers_fault: bool,
+    gearbox: u8,
+    engine: u8,
+    mguh: u8,
+    es: u8,
+    ce: u8,
+    ice: u8,
+    mguk: u8,
+    tc: u8,
+    blown: bool,
+    seized: bool,
+}
+
+fn build_full_damage_packet(
+    format: u16,
+    session_uid: u64,
+    session_time: f32,
+    frame_id: u32,
+    player_idx: u8,
+    spec: DamageSpec,
+) -> Vec<u8> {
+    let max_cars = if format == 2026 { 24 } else { 22 };
+    let mut buf = vec![0u8; HEADER_SIZE + max_cars * 46];
+    write_header(
+        &mut buf,
+        format,
+        PACKET_ID_CAR_DAMAGE,
+        session_uid,
+        session_time,
+        frame_id,
+        player_idx,
+    );
+    let base = HEADER_SIZE + (player_idx as usize) * 46;
+    for (i, w) in spec.wear.iter().enumerate() {
+        buf[base + i * 4..base + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    buf[base + 16..base + 20].copy_from_slice(&spec.tyres_dmg);
+    buf[base + 20..base + 24].copy_from_slice(&spec.brakes_dmg);
+    buf[base + 24..base + 28].copy_from_slice(&spec.blisters);
+    buf[base + 28] = spec.fl_wing;
+    buf[base + 29] = spec.fr_wing;
+    buf[base + 30] = spec.rear_wing;
+    buf[base + 31] = spec.floor;
+    buf[base + 32] = spec.diffuser;
+    buf[base + 33] = spec.sidepod;
+    buf[base + 34] = u8::from(spec.drs_fault);
+    buf[base + 35] = u8::from(spec.ers_fault);
+    buf[base + 36] = spec.gearbox;
+    buf[base + 37] = spec.engine;
+    // Exact official order (+38..+43): MGU-H, ES, CE, ICE, MGU-K, TC
+    buf[base + 38] = spec.mguh;
+    buf[base + 39] = spec.es;
+    buf[base + 40] = spec.ce;
+    buf[base + 41] = spec.ice;
+    buf[base + 42] = spec.mguk;
+    buf[base + 43] = spec.tc;
+    buf[base + 44] = u8::from(spec.blown);
+    buf[base + 45] = u8::from(spec.seized);
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_packet_ext(
+    format: u16,
+    session_uid: u64,
+    session_time: f32,
+    frame_id: u32,
+    session_type_id: u8,
+    total_laps: u8,
+    safety_car: u8,
+    paused: bool,
+    sc_periods: u8,
+    vsc_periods: u8,
+    rf_periods: u8,
+) -> Vec<u8> {
+    let size = if format == 2026 { 926 } else { 753 };
+    let mut buf = vec![0u8; size];
+    write_header(
+        &mut buf,
+        format,
+        PACKET_ID_SESSION,
+        session_uid,
+        session_time,
+        frame_id,
+        0,
+    );
+    let b = HEADER_SIZE;
+    buf[b] = 0; // clear
+    buf[b + 1] = 32; // track temp
+    buf[b + 2] = 24; // air temp
+    buf[b + 3] = total_laps;
+    buf[b + 4..b + 6].copy_from_slice(&5891u16.to_le_bytes());
+    buf[b + 6] = session_type_id;
+    buf[b + 7] = 7; // Silverstone
+    buf[b + 13] = 80;
+    buf[b + 14] = u8::from(paused);
+    buf[b + 124] = safety_car;
+    buf[b + 676] = sc_periods;
+    buf[b + 677] = vsc_periods;
+    buf[b + 678] = rf_periods;
+    buf
+}
+
+fn build_event_packet(
+    format: u16,
+    session_uid: u64,
+    session_time: f32,
+    frame_id: u32,
+    code: &[u8; 4],
+    details: &[u8],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; 45];
+    write_header(
+        &mut buf,
+        format,
+        f1_ai_engineer::protocol::PACKET_ID_EVENT,
+        session_uid,
+        session_time,
+        frame_id,
+        0,
+    );
+    buf[HEADER_SIZE..HEADER_SIZE + 4].copy_from_slice(code);
+    let copy_len = details.len().min(buf.len() - (HEADER_SIZE + 4));
+    buf[HEADER_SIZE + 4..HEADER_SIZE + 4 + copy_len].copy_from_slice(&details[..copy_len]);
+    buf
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lap_packet_ext(
+    format: u16,
+    session_uid: u64,
+    session_time: f32,
+    frame_id: u32,
+    player_idx: u8,
+    lap_num: u8,
+    lap_distance: f32,
+    last_lap_ms: u32,
+    driver_status: u8,
+    result_status: u8,
+) -> Vec<u8> {
+    let mut buf = build_lap_packet(
+        format,
+        session_uid,
+        session_time,
+        frame_id,
+        player_idx,
+        lap_num,
+        lap_distance,
+        45_000,
+        last_lap_ms,
+        29_000,
+        35_000,
+        false,
+        0,
+    );
+    let base = HEADER_SIZE + (player_idx as usize) * 57;
+    buf[base + 44] = driver_status;
+    buf[base + 45] = result_status;
+    buf
+}
+
+#[test]
+fn car_damage_fuel_and_per_lap_ers_deployment_decoded_for_2025_and_2026() {
+    let cfg = AddonConfig::default();
+
+    // 1. Verify full 46B CarDamageData PU byte order (+38..+43 = MGU-H, ES, CE, ICE, MGU-K, TC)
+    // and 2025 (55B) vs 2026 (59B) CarStatus decoding.
+    let dmg_spec = DamageSpec {
+        wear: [10.5, 11.2, 14.8, 15.1],
+        tyres_dmg: [4, 5, 12, 8],
+        brakes_dmg: [2, 3, 6, 7],
+        blisters: [1, 2, 9, 10],
+        fl_wing: 15,
+        fr_wing: 20,
+        rear_wing: 5,
+        floor: 12,
+        diffuser: 8,
+        sidepod: 3,
+        drs_fault: true,
+        ers_fault: false,
+        gearbox: 22,
+        engine: 18,
+        mguh: 11,
+        es: 22,
+        ce: 33,
+        ice: 44,
+        mguk: 55,
+        tc: 66,
+        blown: false,
+        seized: true,
+    };
+
+    for fmt in [2025u16, 2026u16] {
+        let mut tracker = TelemetryTracker::new();
+        tracker.ingest(
+            decode_packet(&build_session_packet_ext(
+                fmt, 700, 1.0, 1, 15, 20, 0, false, 1, 2, 1,
+            ))
+            .unwrap(),
+            &cfg,
+        );
+        tracker.ingest(
+            decode_packet(&build_full_damage_packet(fmt, 700, 2.0, 2, 0, dmg_spec)).unwrap(),
+            &cfg,
+        );
+        let st_pkt = build_full_status_packet(
+            fmt,
+            700,
+            3.0,
+            3,
+            0, // player_idx
+            2, // Rich
+            40.0,
+            110.0,
+            18.5,
+            2_000_000.0,
+            3, // Overtake (2025) / Boost (2026)
+            1_200_000.0,
+            800_000.0,
+            3_500_000.0, // 2026 harvest limit
+            1_500_000.0,
+        );
+        tracker.ingest(decode_packet(&st_pkt).unwrap(), &cfg);
+        let summary = tracker.build_summary(&cfg, None);
+
+        let sess = summary.session.expect("session export");
+        assert_eq!(sess.num_safety_car_periods, 1);
+        assert_eq!(sess.num_virtual_safety_car_periods, 2);
+        assert_eq!(sess.num_red_flag_periods, 1);
+
+        let fe = summary.fuel_and_ers.expect("fuel_and_ers export");
+        assert_eq!(fe.fuel_mix_id, 2);
+        assert_eq!(fe.fuel_mix, "Rich");
+        assert!((fe.fuel_in_tank_kg - 40.0).abs() < 0.01);
+        assert!((fe.fuel_capacity_kg - 110.0).abs() < 0.01);
+        assert!((fe.ers_store_pct - 50.0).abs() < 0.01);
+        assert_eq!(
+            fe.ers_deploy_mode,
+            if fmt == 2026 { "Boost" } else { "Overtake" }
+        );
+        assert!((fe.ers_deployed_this_lap_mj - 1.5).abs() < 1e-3);
+        assert!((fe.ers_harvested_mguk_this_lap_mj - 1.2).abs() < 1e-3);
+        assert!((fe.ers_harvested_mguh_this_lap_mj - 0.8).abs() < 1e-3);
+        if fmt == 2026 {
+            assert!((fe.ers_harvest_limit_per_lap_mj.unwrap() - 3.5).abs() < 1e-3);
+        } else {
+            assert!(fe.ers_harvest_limit_per_lap_mj.is_none());
+        }
+
+        let cd = summary.car_damage.expect("car_damage export");
+        assert_eq!(cd.tyres_damage_pct.rl, 4);
+        assert_eq!(cd.tyres_damage_pct.rr, 5);
+        assert_eq!(cd.tyres_damage_pct.fl, 12);
+        assert_eq!(cd.tyres_damage_pct.fr, 8);
+        assert_eq!(cd.brakes_damage_pct.fr, 7);
+        assert_eq!(cd.tyre_blisters_pct.fl, 9);
+        assert_eq!(cd.aero.front_left_wing_pct, 15);
+        assert_eq!(cd.aero.front_right_wing_pct, 20);
+        assert_eq!(cd.aero.rear_wing_pct, 5);
+        assert_eq!(cd.aero.floor_pct, 12);
+        assert_eq!(cd.aero.diffuser_pct, 8);
+        assert_eq!(cd.aero.sidepod_pct, 3);
+        assert!(cd.faults.drs_fault);
+        assert!(!cd.faults.ers_fault);
+        assert_eq!(cd.power_unit.gearbox_damage_pct, 22);
+        assert_eq!(cd.power_unit.engine_damage_pct, 18);
+        assert_eq!(cd.power_unit.mguh_wear_pct, 11);
+        assert_eq!(cd.power_unit.es_wear_pct, 22);
+        assert_eq!(cd.power_unit.ce_wear_pct, 33);
+        assert_eq!(cd.power_unit.ice_wear_pct, 44);
+        assert_eq!(cd.power_unit.mguk_wear_pct, 55);
+        assert_eq!(cd.power_unit.tc_wear_pct, 66);
+        assert!(!cd.power_unit.engine_blown);
+        assert!(cd.power_unit.engine_seized);
+    }
+
+    // 2. Per-lap fuel/ERS stats, out-of-order CarStatus guard, and paused-menu exclusion.
+    let mut tracker = TelemetryTracker::new();
+    tracker.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 701, 1.0, 10, 15, 20, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    // Start Lap 1 at frame 100
+    tracker.ingest(
+        decode_packet(&build_full_status_packet(
+            2025,
+            701,
+            10.0,
+            100,
+            0,
+            1,
+            50.0,
+            110.0,
+            20.0,
+            3_000_000.0,
+            1,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 701, 10.0, 100, 0, 1, 100.0, 0, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    // Two active samples in Medium (mode 1) and two in Overtake (mode 3)
+    for (frame, mode, dep, mguk, mguh, fuel) in [
+        (101, 1, 500_000.0, 300_000.0, 200_000.0, 49.5),
+        (102, 1, 1_000_000.0, 700_000.0, 400_000.0, 49.0),
+        (103, 3, 1_800_000.0, 1_000_000.0, 600_000.0, 48.6),
+        (104, 3, 2_200_000.0, 1_500_000.0, 1_000_000.0, 48.2),
+    ] {
+        tracker.ingest(
+            decode_packet(&build_full_status_packet(
+                2025,
+                701,
+                10.0 + frame as f32 * 0.1,
+                frame,
+                0,
+                1,
+                fuel,
+                110.0,
+                19.0,
+                2_600_000.0,
+                mode,
+                mguk,
+                mguh,
+                0.0,
+                dep,
+            ))
+            .unwrap(),
+            &cfg,
+        );
+    }
+    // Pause game and emit a None (mode 0) status packet — must NOT skew mode breakdown.
+    tracker.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 701, 25.0, 105, 15, 20, 0, true, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_full_status_packet(
+            2025,
+            701,
+            25.1,
+            106,
+            0,
+            1,
+            48.2,
+            110.0,
+            19.0,
+            2_600_000.0,
+            0,
+            1_500_000.0,
+            1_000_000.0,
+            0.0,
+            2_200_000.0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    // Resume & cross into Lap 2 at frame 200
+    tracker.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 701, 30.0, 199, 15, 20, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 701, 30.1, 200, 0, 2, 10.0, 91_234, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let lap1 = &tracker.completed_laps[0].summary.strategy;
+    assert_eq!(lap1.fuel_mix, "Standard");
+    assert!((lap1.fuel_used_kg - 1.8).abs() < 0.01);
+    assert!((lap1.ers_deployed_mj - 2.2).abs() < 1e-3);
+    assert!((lap1.ers_harvested_mguk_mj - 1.5).abs() < 1e-3);
+    assert!((lap1.ers_harvested_mguh_mj - 1.0).abs() < 1e-3);
+    assert!((lap1.ers_harvested_total_mj - 2.5).abs() < 1e-3);
+    assert!((lap1.ers_net_energy_mj - 0.3).abs() < 1e-3);
+    assert!((lap1.ers_deploy_mode_pct.none - 0.0).abs() < 0.01);
+    assert!((lap1.ers_deploy_mode_pct.medium - 50.0).abs() < 0.01);
+    assert!((lap1.ers_deploy_mode_pct.overtake - 50.0).abs() < 0.01);
+
+    // Out-of-order frame from Lap 1 (frame 190 < Lap 2 start_frame_id 200) must be ignored.
+    tracker.ingest(
+        decode_packet(&build_full_status_packet(
+            2025,
+            701,
+            30.2,
+            190,
+            0,
+            1,
+            48.2,
+            110.0,
+            19.0,
+            2_000_000.0,
+            2,
+            3_900_000.0,
+            3_900_000.0,
+            0.0,
+            3_900_000.0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_full_status_packet(
+            2025,
+            701,
+            31.0,
+            210,
+            0,
+            1,
+            46.5,
+            110.0,
+            18.0,
+            2_000_000.0,
+            1,
+            400_000.0,
+            200_000.0,
+            0.0,
+            500_000.0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 701, 120.0, 300, 0, 3, 10.0, 90_500, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let lap2 = &tracker.completed_laps[1].summary.strategy;
+    assert!((lap2.ers_deployed_mj - 0.5).abs() < 1e-3);
+    assert!((lap2.ers_harvested_total_mj - 0.6).abs() < 1e-3);
+}
+
+#[test]
+fn auto_strategy_triggers_on_interval_sc_red_flag_damage_and_final_laps() {
+    use f1_ai_engineer::config::{EngineerMode, TtsProvider};
+    use f1_ai_engineer::radio_service::{
+        execute_mfd_strategy_command, submit_external_radio_reply,
+    };
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::tracker::AutoStrategyTrigger;
+    use std::sync::{Arc, Mutex};
+
+    let mut cfg = AddonConfig::default();
+
+    // 1. Non-race session (Qualifying = 5) never triggers.
+    let mut t_q = TelemetryTracker::new();
+    t_q.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 801, 1.0, 1, 5, 0, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let trig_q_sc = t_q.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 801, 2.0, 2, 5, 0, 1, false, 1, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(trig_q_sc.auto_strategy.is_none());
+    let trig_q_rf = t_q.ingest(
+        decode_packet(&build_event_packet(2025, 801, 3.0, 3, b"RDFL", &[])).unwrap(),
+        &cfg,
+    );
+    assert!(trig_q_rf.auto_strategy.is_none());
+
+    // 2. Cold-start seeding + Formation Lap suppression & 3->0 fuel/ERS reset.
+    let mut t = TelemetryTracker::new();
+    // Cold-start Session already under Full SC (1) + pre-existing damage must NOT trigger.
+    let tr_cold_s = t.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 802, 1.0, 1, 15, 15, 1, false, 1, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(tr_cold_s.auto_strategy.is_none());
+    let tr_cold_d = t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            802,
+            1.1,
+            2,
+            0,
+            DamageSpec {
+                fl_wing: 30,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(tr_cold_d.auto_strategy.is_none());
+
+    // Formation Lap (sc=3) suppresses triggers and dirty ERS values reset on 3 -> 0.
+    t.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 802, 2.0, 3, 15, 15, 3, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 802, 2.1, 4, 0, 1, 50.0, 0, 4, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t.ingest(
+        decode_packet(&build_full_status_packet(
+            2025,
+            802,
+            2.2,
+            5,
+            0,
+            1,
+            40.0,
+            110.0,
+            16.0,
+            3_000_000.0,
+            1,
+            900_000.0,
+            500_000.0,
+            0.0,
+            1_000_000.0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(
+        t.ingest(
+            decode_packet(&build_event_packet(2025, 802, 2.5, 6, b"RDFL", &[])).unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+    // Transition out of formation lap (3 -> 0) resets fuel/ERS accumulators cleanly.
+    t.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 802, 3.0, 7, 15, 15, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t.ingest(
+        decode_packet(&build_full_status_packet(
+            2025,
+            802,
+            4.0,
+            8,
+            0,
+            1,
+            39.0,
+            110.0,
+            15.0,
+            3_000_000.0,
+            1,
+            200_000.0,
+            100_000.0,
+            0.0,
+            300_000.0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+
+    // 3. LapInterval (default 10) & FinalLaps (5) overlap priority (total 15 -> Lap 10 has 5 remaining -> FinalLaps wins!)
+    let mut tr_lap10 = None;
+    for next_lap in 2..=11u8 {
+        let tr = t.ingest(
+            decode_packet(&build_lap_packet_ext(
+                2025,
+                802,
+                100.0 + next_lap as f32 * 50.0,
+                20 + next_lap as u32 * 10,
+                0,
+                next_lap,
+                10.0,
+                90_000,
+                1,
+                2,
+            ))
+            .unwrap(),
+            &cfg,
+        );
+        if next_lap == 2 {
+            let lap1 = &t.completed_laps[0].summary.strategy;
+            assert!((lap1.ers_deployed_mj - 0.3).abs() < 1e-3);
+        }
+        if next_lap == 11 {
+            tr_lap10 = tr.auto_strategy;
+        }
+    }
+    assert_eq!(
+        tr_lap10,
+        Some(AutoStrategyTrigger::FinalLaps {
+            completed_lap: 10,
+            remaining_laps: 5,
+            total_laps: 15
+        })
+    );
+
+    // FinalLaps is single-shot on Lap 11 -> Lap 12.
+    let tr_lap11 = t.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 802, 700.0, 200, 0, 12, 10.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(tr_lap11.auto_strategy.is_none());
+
+    // Cross-line flashback back to Lap 9 prunes completed_laps >= 9 and resets final_laps_fired.
+    t.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 802, 705.0, 201, 0, 9, 500.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(t.completed_laps.iter().all(|l| l.summary.lap_number < 9));
+    // Re-crossing Lap 10 -> 11 fires FinalLaps again.
+    t.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 802, 750.0, 210, 0, 10, 10.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let tr_refire = t.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 802, 800.0, 220, 0, 11, 10.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_refire.auto_strategy,
+        Some(AutoStrategyTrigger::FinalLaps { .. })
+    ));
+
+    // 4. Short-race guard (total_laps == 5 <= final_laps_count 5) & interval=0 disables LapInterval.
+    let mut t_short = TelemetryTracker::new();
+    let mut cfg_short = AddonConfig {
+        auto_strategy_lap_interval: 0,
+        auto_strategy_final_laps_count: 5,
+        ..Default::default()
+    };
+    t_short.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 803, 1.0, 1, 15, 5, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    t_short.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 803, 2.0, 2, 0, 1, 10.0, 0, 1, 2,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    let tr_short = t_short.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 803, 95.0, 10, 0, 2, 10.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    assert!(tr_short.auto_strategy.is_none());
+
+    // Custom LapInterval = 3 + 30s post-emergency suppression.
+    cfg_short.auto_strategy_lap_interval = 3;
+    cfg_short.auto_strategy_on_final_laps = false;
+    t_short.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 803, 185.0, 20, 0, 3, 10.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    // VSC event at t=260s sets last_emergency_trigger_time_s = 260.
+    let tr_vsc = t_short.ingest(
+        decode_packet(&build_event_packet(2025, 803, 260.0, 25, b"SCAR", &[2, 0])).unwrap(),
+        &cfg_short,
+    );
+    assert_eq!(
+        tr_vsc.auto_strategy,
+        Some(AutoStrategyTrigger::SafetyCar {
+            lap: 3,
+            total_laps: 5,
+            is_vsc: true
+        })
+    );
+    // Session VSC status packet within 20s is deduplicated.
+    let tr_vsc_dup = t_short.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 803, 265.0, 26, 15, 5, 2, false, 0, 1, 0,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    assert!(tr_vsc_dup.auto_strategy.is_none());
+    // Escalation VSC -> Full SC fires immediately!
+    let tr_full_sc = t_short.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 803, 268.0, 27, 15, 5, 1, false, 1, 1, 0,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    assert_eq!(
+        tr_full_sc.auto_strategy,
+        Some(AutoStrategyTrigger::SafetyCar {
+            lap: 3,
+            total_laps: 5,
+            is_vsc: false
+        })
+    );
+    // Crossing Lap 3 -> 4 at t=275s (< 30s after emergency) suppresses LapInterval!
+    let tr_suppressed = t_short.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 803, 275.0, 30, 0, 4, 10.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    assert!(tr_suppressed.auto_strategy.is_none());
+
+    // RedFlag via RDFL event and deduped against Session period count fallback within 20s.
+    let tr_rf = t_short.ingest(
+        decode_packet(&build_event_packet(2025, 803, 300.0, 40, b"RDFL", &[])).unwrap(),
+        &cfg_short,
+    );
+    assert!(matches!(
+        tr_rf.auto_strategy,
+        Some(AutoStrategyTrigger::RedFlag { .. })
+    ));
+    let tr_rf_dup = t_short.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 803, 305.0, 41, 15, 5, 0, false, 1, 1, 1,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    assert!(tr_rf_dup.auto_strategy.is_none());
+    // RedFlag via num_red_flag_periods fallback after 20s cooldown.
+    let tr_rf_fb = t_short.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 803, 330.0, 42, 15, 5, 0, false, 1, 1, 2,
+        ))
+        .unwrap(),
+        &cfg_short,
+    );
+    assert!(matches!(
+        tr_rf_fb.auto_strategy,
+        Some(AutoStrategyTrigger::RedFlag { .. })
+    ));
+
+    // 5. CarDamage: aero jump, dedup, repair reset, 15s cooldown (no baseline advance while suppressed),
+    // gradual tyre dmg non-trigger vs spike/puncture, DRS/ERS fault, FLBK reset, finished/DNF vs terminal.
+    cfg.auto_strategy_damage_threshold_pct = 10;
+    let mut t_d = TelemetryTracker::new();
+    t_d.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, 804, 1.0, 1, 15, 20, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t_d.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 804, 2.0, 2, 0, 2, 100.0, 90_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    // Seed clean baseline
+    assert!(
+        t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                3.0,
+                3,
+                0,
+                DamageSpec::default()
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+    // Gradual tyre damage +1% repeatedly must NOT trigger.
+    for step in 1..=12u8 {
+        let tr = t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                10.0 + step as f32,
+                10 + step as u32,
+                0,
+                DamageSpec {
+                    tyres_dmg: [step, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg,
+        );
+        assert!(tr.auto_strategy.is_none());
+    }
+    // Sudden FL wing jump +15% triggers.
+    let tr_wing = t_d.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            804,
+            30.0,
+            30,
+            0,
+            DamageSpec {
+                fl_wing: 15,
+                tyres_dmg: [12, 0, 0, 0],
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_wing.auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: false,
+            ..
+        })
+    ));
+    // Same damage again is deduplicated.
+    assert!(
+        t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                32.0,
+                31,
+                0,
+                DamageSpec {
+                    fl_wing: 15,
+                    tyres_dmg: [12, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+    // Further jump +15% (to 30%) within 15s cooldown is suppressed AND baseline stays at 15%.
+    assert!(
+        t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                35.0,
+                32,
+                0,
+                DamageSpec {
+                    fl_wing: 30,
+                    tyres_dmg: [12, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+    // After 15s cooldown expires, same 30% fires because baseline was not advanced while suppressed!
+    assert!(matches!(
+        t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                46.0,
+                33,
+                0,
+                DamageSpec {
+                    fl_wing: 30,
+                    tyres_dmg: [12, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: false,
+            ..
+        })
+    ));
+    // Repair resets FL wing downward to 0, then new +12% after cooldown fires again.
+    t_d.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            804,
+            50.0,
+            34,
+            0,
+            DamageSpec::default(),
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    // FLBK event resets cooldowns and ERS accumulators.
+    let mut flbk_details = [0u8; 8];
+    flbk_details[0..4].copy_from_slice(&30u32.to_le_bytes());
+    flbk_details[4..8].copy_from_slice(&49.0f32.to_le_bytes());
+    t_d.ingest(
+        decode_packet(&build_event_packet(
+            2025,
+            804,
+            51.0,
+            35,
+            b"FLBK",
+            &flbk_details,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                52.0,
+                36,
+                0,
+                DamageSpec {
+                    fl_wing: 12,
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: false,
+            ..
+        })
+    ));
+    // Puncture (== 100%) triggers even if previous was 95% (< 10% jump) once 15s cooldown elapsed.
+    t_d.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            804,
+            70.0,
+            40,
+            0,
+            DamageSpec {
+                fl_wing: 12,
+                tyres_dmg: [95, 0, 0, 0],
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let tr_puncture = t_d.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            804,
+            90.0,
+            41,
+            0,
+            DamageSpec {
+                fl_wing: 12,
+                tyres_dmg: [100, 0, 0, 0],
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_puncture.auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: false,
+            ref detail,
+            ..
+        }) if detail.contains("puncture")
+    ));
+    // DRS fault triggers after cooldown while Active.
+    let tr_drs = t_d.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            804,
+            110.0,
+            42,
+            0,
+            DamageSpec {
+                fl_wing: 12,
+                tyres_dmg: [100, 0, 0, 0],
+                drs_fault: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_drs.auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: false,
+            ref detail,
+            ..
+        }) if detail.contains("DRS fault")
+    ));
+    // Finished (3) / DNF (4) suppress non-terminal faults (ERS fault) but allow terminal engine_blown.
+    t_d.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, 804, 130.0, 45, 0, 3, 100.0, 90_000, 1, 4, // DNF
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(
+        t_d.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                804,
+                140.0,
+                46,
+                0,
+                DamageSpec {
+                    fl_wing: 12,
+                    tyres_dmg: [100, 0, 0, 0],
+                    drs_fault: true,
+                    ers_fault: true,
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+    let tr_blown = t_d.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            804,
+            141.0,
+            47,
+            0,
+            DamageSpec {
+                fl_wing: 12,
+                tyres_dmg: [100, 0, 0, 0],
+                drs_fault: true,
+                ers_fault: true,
+                blown: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_blown.auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage { terminal: true, .. })
+    ));
+
+    // 6. Server-side MFD block when auto_strategy_allow_mfd_actions == false (and allowed when true).
+    let tmp_dir = temp_dir("auto_strat_mfd");
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.join("data"),
+        tmp_dir.join("cache"),
+        AddonConfig {
+            engineer_mode: EngineerMode::McpOnly,
+            tts_provider: TtsProvider::TextOnly,
+            auto_strategy_allow_mfd_actions: false,
+            ..Default::default()
+        },
+    )));
+    let req = {
+        let mut g = state.lock().unwrap();
+        g.radio_hub.create_request(
+            "auto_strategy:safety_car",
+            "SC deployed".to_string(),
+            "Silverstone".to_string(),
+            5,
+            f1_ai_engineer::radio_hub::RadioRequestStatus::PendingMcp,
+        )
+    };
+    let (out_blocked, cmd_id_blocked) = submit_external_radio_reply(
+        &state,
+        Some(&req.id),
+        "mcp",
+        "建议趁安全车进站换中性胎".to_string(),
+        None,
+        None,
+        Some(PitStrategyPatch {
+            target_tyre_compound: Some("Medium".to_string()),
+            box_this_lap: Some(true),
+            ..Default::default()
+        }),
+        vec!["Box".to_string()],
+    )
+    .unwrap();
+    assert!(out_blocked.live_actions.is_empty());
+    assert!(out_blocked.run_game_command.is_empty());
+    {
+        let g = state.lock().unwrap();
+        let cmd = g
+            .command_bridge
+            .commands
+            .iter()
+            .find(|c| Some(c.command_id.as_str()) == cmd_id_blocked.as_deref())
+            .expect("staged manual command");
+        assert_eq!(cmd.apply_mode, "manual");
+    }
+
+    // execute_mfd_strategy_command blocked while active_agy_request_source is auto_strategy:*
+    state.lock().unwrap().radio_hub.active_agy_request_source =
+        Some("auto_strategy:red_flag".to_string());
+    assert!(
+        execute_mfd_strategy_command(
+            &state,
+            "mcp",
+            "box".to_string(),
+            Some(PitStrategyPatch {
+                box_this_lap: Some(true),
+                ..Default::default()
+            }),
+            vec![],
+            None,
+        )
+        .is_err()
+    );
+    // Flip flag ON -> allowed!
+    state.lock().unwrap().config.auto_strategy_allow_mfd_actions = true;
+    let (_, out_allowed) = execute_mfd_strategy_command(
+        &state,
+        "mcp",
+        "box".to_string(),
+        Some(PitStrategyPatch {
+            box_this_lap: Some(true),
+            ..Default::default()
+        }),
+        vec![],
+        None,
+    )
+    .unwrap();
+    assert!(!out_allowed.live_actions.is_empty());
+    state.lock().unwrap().radio_hub.active_agy_request_source = None;
+
+    // 7. End-to-end mock agy CLI auto-wake from submit_auto_strategy_briefing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script_path = tmp_dir.join("mock_agy_auto.sh");
+        let script = r#"#!/usr/bin/env sh
+printf '{"event":"init","conversation_id":"conv-auto-1"}\n'
+while IFS= read -r line; do
+  printf '{"event":"result","result":{"conversation_id":"conv-auto-1","status":"SUCCESS","response":"红旗可免费换胎并修前翼。"}}\n'
+done
+"#;
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let auto_state = Arc::new(Mutex::new(AppState::new(
+            tmp_dir.join("data2"),
+            tmp_dir.join("cache2"),
+            AddonConfig {
+                engineer_mode: EngineerMode::AntigravityCli,
+                agy_cli_path: script_path.display().to_string(),
+                tts_provider: TtsProvider::TextOnly,
+                ..Default::default()
+            },
+        )));
+        let rec = f1_ai_engineer::radio_service::submit_auto_strategy_briefing(
+            &auto_state,
+            AutoStrategyTrigger::RedFlag {
+                lap: 8,
+                total_laps: 20,
+            },
+        );
+        assert_eq!(rec.source, "auto_strategy:red_flag");
+        for _ in 0..50 {
+            if auto_state
+                .lock()
+                .unwrap()
+                .radio_hub
+                .agy_status
+                .turns_completed
+                >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let mut g = auto_state.lock().unwrap();
+        assert_eq!(g.radio_hub.agy_status.turns_completed, 1);
+        let msg = g.radio_hub.pop_outbound().expect("auto briefing reply");
+        assert!(msg.text.contains("免费换胎"));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn p0_p1_fixes_regression_suite() {
+    use f1_ai_engineer::command_bridge::validate_command;
+    use f1_ai_engineer::config::TtsProvider;
+    use f1_ai_engineer::http_server::HttpMcpServer;
+    use f1_ai_engineer::mcp::handle_mcp_request;
+    use f1_ai_engineer::radio_hub::{LiveGameActions, RadioHub, RadioRequestStatus};
+    use f1_ai_engineer::radio_service::execute_mfd_strategy_command;
+    use f1_ai_engineer::state::AppState;
+    use std::sync::{Arc, Mutex};
+
+    // 1. FIFO audio_clips eviction (18 clips -> oldest 2 evicted, newest 16 retained).
+    let mut hub = RadioHub::new();
+    let wav = vec![1u8; 64];
+    for i in 1..=18u32 {
+        hub.mark_replied(
+            Some(&format!("clip-{i:02}")),
+            "test",
+            format!("msg {i}"),
+            None,
+            None,
+            0,
+            Some(wav.clone()),
+            LiveGameActions::default(),
+        );
+    }
+    assert_eq!(hub.audio_clips.len(), 16);
+    assert!(hub.get_clip("clip-01").is_none());
+    assert!(hub.get_clip("clip-02").is_none());
+    for i in 3..=18u32 {
+        assert!(hub.get_clip(&format!("clip-{i:02}")).is_some());
+    }
+
+    // 2. execute_mfd_strategy_command(radio_reply=Some(...)) leaves unrelated PendingMcp untouched.
+    let tmp_dir = temp_dir("p0_p1_reg");
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.join("data"),
+        tmp_dir.join("cache"),
+        AddonConfig {
+            tts_provider: TtsProvider::TextOnly,
+            ..Default::default()
+        },
+    )));
+    let pending_req = {
+        let mut g = state.lock().unwrap();
+        g.radio_hub.create_request(
+            "voice",
+            "How are my tyres?".to_string(),
+            "Silverstone".to_string(),
+            4,
+            RadioRequestStatus::PendingMcp,
+        )
+    };
+    let (_, standalone_out) = execute_mfd_strategy_command(
+        &state,
+        "mcp:execute_mfd_command",
+        "Set brake bias".to_string(),
+        Some(PitStrategyPatch {
+            brake_bias_pct: Some(58),
+            ..Default::default()
+        }),
+        vec![],
+        Some("Brake bias set to 58%.".to_string()),
+    )
+    .unwrap();
+    assert!(standalone_out.id.starts_with("msg-"));
+    assert_eq!(
+        state
+            .lock()
+            .unwrap()
+            .radio_hub
+            .requests
+            .iter()
+            .find(|r| r.id == pending_req.id)
+            .unwrap()
+            .status,
+        RadioRequestStatus::PendingMcp
+    );
+
+    // 3. RivalGapEntry laps_delta, result_status, and total_active_cars excluding DNF/retired cars.
+    let mut lap_buf = vec![0u8; HEADER_SIZE + 22 * 57 + 2];
+    write_header(&mut lap_buf, 2025, PACKET_ID_LAP_DATA, 901, 200.0, 50, 0);
+    let write_car = |buf: &mut [u8], idx: usize, pos: u8, lap: u8, status: u8, leader_ms: u16| {
+        let base = HEADER_SIZE + idx * 57;
+        buf[base + 17..base + 19].copy_from_slice(&leader_ms.to_le_bytes());
+        buf[base + 32] = pos;
+        buf[base + 33] = lap;
+        buf[base + 44] = 1;
+        buf[base + 45] = status;
+    };
+    write_car(&mut lap_buf, 0, 2, 10, 2, 5_000); // player P2 Lap 10 Active
+    write_car(&mut lap_buf, 1, 1, 11, 2, 0); // P1 Lap 11 Active (+1L)
+    write_car(&mut lap_buf, 2, 3, 9, 4, 40_000); // P3 Lap 9 DNF (-1L)
+    write_car(&mut lap_buf, 3, 4, 9, 7, 50_000); // P4 Lap 9 Retired
+    let mut tracker = TelemetryTracker::new();
+    tracker.ingest(
+        f1_ai_engineer::protocol::decode_packet_with_options(&lap_buf, true).unwrap(),
+        &AddonConfig::default(),
+    );
+    let rp = tracker.build_race_position().expect("race_position");
+    assert_eq!(rp.total_active_cars, 2); // player + P1 (excludes DNF & Retired)
+    assert_eq!(rp.cars_ahead[0].laps_delta, 1);
+    assert_eq!(rp.cars_ahead[0].result_status, "Active");
+    assert_eq!(rp.cars_behind[0].laps_delta, -1);
+    assert_eq!(rp.cars_behind[0].result_status, "DNF");
+    assert_eq!(rp.cars_behind[1].result_status, "Retired");
+
+    // 4. AgyCliBridge::with_timeout kills hung process and recovers on next turn.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hang_flag = tmp_dir.join("hang.flag");
+        std::fs::write(&hang_flag, "1").unwrap();
+        let script_path = tmp_dir.join("mock_agy_timeout.sh");
+        let script = format!(
+            r#"#!/usr/bin/env sh
+printf '{{"event":"init","conversation_id":"conv-timeout"}}\n'
+while IFS= read -r line; do
+  if [ -f "{flag}" ]; then
+    sleep 5
+  fi
+  printf '{{"event":"result","result":{{"conversation_id":"conv-timeout","status":"SUCCESS","response":"recovered ok"}}}}\n'
+done
+"#,
+            flag = hang_flag.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script_path, perms).unwrap();
+
+        let t_state = Arc::new(Mutex::new(AppState::new(
+            tmp_dir.join("tdata"),
+            tmp_dir.join("tcache"),
+            AddonConfig {
+                engineer_mode: f1_ai_engineer::config::EngineerMode::AntigravityCli,
+                agy_cli_path: script_path.display().to_string(),
+                tts_provider: TtsProvider::TextOnly,
+                ..Default::default()
+            },
+        )));
+        t_state.lock().unwrap().agy_bridge =
+            f1_ai_engineer::agy_cli::AgyCliBridge::with_timeout(Duration::from_millis(250));
+
+        let req1 = f1_ai_engineer::radio_service::submit_radio_question(
+            &t_state,
+            "voice",
+            "hang please".to_string(),
+        );
+        for _ in 0..60 {
+            let st = t_state
+                .lock()
+                .unwrap()
+                .radio_hub
+                .requests
+                .iter()
+                .find(|r| r.id == req1.id)
+                .unwrap()
+                .status
+                .clone();
+            if st == RadioRequestStatus::Error {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(
+            t_state
+                .lock()
+                .unwrap()
+                .radio_hub
+                .requests
+                .iter()
+                .find(|r| r.id == req1.id)
+                .unwrap()
+                .status,
+            RadioRequestStatus::Error
+        );
+
+        let _ = std::fs::remove_file(&hang_flag);
+        let req2 = f1_ai_engineer::radio_service::submit_radio_question(
+            &t_state,
+            "voice",
+            "recover now".to_string(),
+        );
+        for _ in 0..60 {
+            if t_state.lock().unwrap().radio_hub.agy_status.turns_completed >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let g = t_state.lock().unwrap();
+        assert_eq!(g.radio_hub.agy_status.turns_completed, 1);
+        assert_eq!(
+            g.radio_hub
+                .requests
+                .iter()
+                .find(|r| r.id == req2.id)
+                .unwrap()
+                .status,
+            RadioRequestStatus::Replied
+        );
+    }
+
+    // 5. HttpMcpServer accepts Transfer-Encoding: chunked on POST /mcp.
+    let port = free_tcp_port();
+    let http_state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.join("hdata"),
+        tmp_dir.join("hcache"),
+        AddonConfig {
+            mcp_http_enabled: true,
+            mcp_http_port: port,
+            ..Default::default()
+        },
+    )));
+    let srv = HttpMcpServer::start(Arc::clone(&http_state));
+    for _ in 0..40 {
+        if http_state.lock().unwrap().mcp_bound_port == Some(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let payload = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+    let mid = payload.len() / 2;
+    let chunked_req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        mid,
+        &payload[..mid],
+        payload.len() - mid,
+        &payload[mid..],
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.write_all(chunked_req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut resp_text = String::new();
+    stream.read_to_string(&mut resp_text).unwrap();
+    srv.shutdown();
+    assert!(resp_text.contains("200 OK"), "unexpected HTTP: {resp_text}");
+    assert!(
+        resp_text.contains("\"id\":7"),
+        "missing RPC id: {resp_text}"
+    );
+
+    // 6. MCP rejects out-of-range u8 arguments with -32602.
+    let err_lap = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "get_hotlap_csv", "arguments": { "lap_number": 256 } }
+        }),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(err_lap["error"]["code"], -32602);
+    let err_bb = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "execute_mfd_command", "arguments": { "brake_bias_pct": 300 } }
+        }),
+        &state,
+    )
+    .unwrap();
+    assert_eq!(err_bb["error"]["code"], -32602);
+
+    // 7. validate_command rejects invalid target_tyre_compound and accepts wing aliases.
+    let bad_comp = AiCommandRequest {
+        schema_version: 1,
+        command_id: None,
+        source: "test".to_string(),
+        created_at_utc: None,
+        apply_mode: "pit_stop_only".to_string(),
+        reason: "bad".to_string(),
+        car_setup_patch: None,
+        pit_strategy_patch: Some(PitStrategyPatch {
+            target_tyre_compound: Some("Hyperspace".to_string()),
+            ..Default::default()
+        }),
+    };
+    assert!(!validate_command(&bad_comp).is_empty());
+    for alias in ["more", "less", "balanced", "default", "+", "-"] {
+        let ok_wing = AiCommandRequest {
+            schema_version: 1,
+            command_id: None,
+            source: "test".to_string(),
+            created_at_utc: None,
+            apply_mode: "pit_stop_only".to_string(),
+            reason: "alias".to_string(),
+            car_setup_patch: None,
+            pit_strategy_patch: Some(PitStrategyPatch {
+                next_front_wing_action: Some(alias.to_string()),
+                ..Default::default()
+            }),
+        };
+        assert!(
+            validate_command(&ok_wing).is_empty(),
+            "wing alias '{alias}' should be valid"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

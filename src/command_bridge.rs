@@ -344,7 +344,15 @@ impl CommandBridge {
     }
 
     pub fn status_export(&self, commands_dir: &Path) -> CommandBridgeStatusExport {
-        let engine_connected = Self::is_engine_bridge_connected(commands_dir);
+        self.status_export_with_dll(commands_dir, false)
+    }
+
+    pub fn status_export_with_dll(
+        &self,
+        commands_dir: &Path,
+        dll_connected: bool,
+    ) -> CommandBridgeStatusExport {
+        let engine_connected = dll_connected || Self::is_engine_bridge_connected(commands_dir);
         let pending_count = self
             .commands
             .iter()
@@ -356,7 +364,9 @@ impl CommandBridge {
             })
             .count();
 
-        let note = if engine_connected {
+        let note = if dll_connected {
+            "Swofty Native DLL (ai_engineer_radio.dll) is connected and executing live MFD, pit tyre/wing/pressure, and radio commands.".to_string()
+        } else if engine_connected {
             "Phase 2 Swofty Native Engine DLL bridge is connected and consuming command_queue.json."
                 .to_string()
         } else {
@@ -430,9 +440,31 @@ pub fn poll_pending_command_file(state: &mut AppState) -> Result<bool, String> {
         }
     };
 
-    state
-        .command_bridge
-        .submit(req, state.tracker.car_setup.as_ref(), &commands_dir)?;
+    let dll_connected = state.radio_hub.is_dll_connected();
+    let current_setup = state.tracker.car_setup.clone();
+    let player_idx = state.tracker.player_car_index;
+    let allow_live = !req.apply_mode.eq_ignore_ascii_case("manual");
+    let record = state.command_bridge.submit_with_bridge_hint(
+        req,
+        current_setup.as_ref(),
+        &commands_dir,
+        dll_connected,
+    )?;
+    if record.validation_errors.is_empty() && allow_live {
+        let live_actions = crate::radio_hub::LiveGameActions::from_patches(
+            Some(&record.command_id),
+            record.car_setup_patch.as_ref(),
+            record.pit_strategy_patch.as_ref(),
+            current_setup.as_ref(),
+            &[],
+            true,
+        );
+        if !live_actions.is_empty() {
+            state
+                .radio_hub
+                .enqueue_live_actions(player_idx, live_actions);
+        }
+    }
     Ok(true)
 }
 
@@ -517,16 +549,19 @@ pub fn validate_command(req: &AiCommandRequest) -> Vec<String> {
             50.0,
             &mut errors,
         );
-        if let Some(action) = &p.next_front_wing_action {
-            let lower = action.trim().to_ascii_lowercase();
-            if !matches!(
-                lower.as_str(),
-                "up" | "down" | "balance" | "increase" | "decrease" | "reset"
-            ) {
-                errors.push(format!(
-                    "next_front_wing_action '{action}' must be one of up, down, balance"
-                ));
-            }
+        if let Some(action) = &p.next_front_wing_action
+            && crate::radio_hub::normalize_wing_action_token(action).is_none()
+        {
+            errors.push(format!(
+                "next_front_wing_action '{action}' must be one of up, down, balance (or increase, decrease, more, less, balanced, reset, default, +, -)"
+            ));
+        }
+        if let Some(comp) = &p.target_tyre_compound
+            && crate::radio_hub::normalize_tyre_compound_token(comp).is_none()
+        {
+            errors.push(format!(
+                "target_tyre_compound '{comp}' must be one of Soft, Medium, Hard, Inter, Wet"
+            ));
         }
         check_u8("pit.brake_bias_pct", p.brake_bias_pct, 50, 70, &mut errors);
         check_u8(

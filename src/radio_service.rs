@@ -8,7 +8,129 @@ use crate::radio_hub::{
     LiveGameActions, OutboundRadioItem, RadioRequestRecord, RadioRequestStatus,
 };
 use crate::state::AppState;
+use crate::tracker::AutoStrategyTrigger;
 use crate::voice_io::synthesize_radio_wav;
+
+/// Submit an automated race-strategy briefing triggered by UDP race events.
+pub fn submit_auto_strategy_briefing(
+    state: &Arc<Mutex<AppState>>,
+    trigger: AutoStrategyTrigger,
+) -> RadioRequestRecord {
+    let is_en = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.config.engineer_language == "en"
+    };
+    let prompt = format_auto_strategy_prompt(&trigger, is_en);
+    submit_radio_question(state, trigger.source_tag(), prompt)
+}
+
+fn format_auto_strategy_prompt(trigger: &AutoStrategyTrigger, is_en: bool) -> String {
+    match trigger {
+        AutoStrategyTrigger::LapInterval {
+            completed_lap,
+            total_laps,
+            interval,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | Lap {completed_lap}/{total_laps}, every {interval}L] Give a concise periodic race-strategy update covering tyre wear/pace trend, fuel & ERS balance, nearby rival/teammate gaps, and pit window."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{completed_lap}/{total_laps}圈，每{interval}圈] 请结合胎耗与配速趋势、燃油与ERS净能耗、前后对手及队友差距与进站窗口，给出简明阶段性策略汇报。"
+                )
+            }
+        }
+        AutoStrategyTrigger::SafetyCar {
+            lap,
+            total_laps,
+            is_vsc: false,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | SAFETY CAR deployed on Lap {lap}/{total_laps}] Immediately assess whether we should pit under SC (free/cheap stop), rival tyre age & pit risk, weather forecast, and target compound."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 安全车(SC)出动] 请立刻评估是否趁安全车窗口进站、周围对手胎龄与进站风险、天气预报及推荐换胎配方。"
+                )
+            }
+        }
+        AutoStrategyTrigger::SafetyCar {
+            lap,
+            total_laps,
+            is_vsc: true,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | VSC deployed on Lap {lap}/{total_laps}] Immediately assess whether to pit under Virtual Safety Car, fuel/ERS saving opportunity, and rival gaps."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 虚拟安全车(VSC)出动] 请立刻评估是否趁VSC窗口进站、省油与ERS回收机会及前后对手差距。"
+                )
+            }
+        }
+        AutoStrategyTrigger::RedFlag { lap, total_laps } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | RED FLAG on Lap {lap}/{total_laps}] Remember: tyre changes and front wing repairs are FREE during a Red Flag. Recommend restart compound, damage repair plan, fuel/ERS setup, and remaining race strategy."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 红旗暂停] 注意：红旗期间可免费换胎并修复前翼损伤。请推荐重启发车轮胎配方、车损修复方案及剩余圈数策略。"
+                )
+            }
+        }
+        AutoStrategyTrigger::CarDamage {
+            lap,
+            total_laps,
+            detail,
+            terminal: true,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | TERMINAL MECHANICAL FAILURE on Lap {lap}/{total_laps}: {detail}] Do NOT call to pit. Give a concise retirement/mechanical-failure radio briefing and advise retiring safely."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 致命动力单元故障：{detail}] 不要呼叫进站！请直接播报退赛/机械故障简报并提醒安全退赛。"
+                )
+            }
+        }
+        AutoStrategyTrigger::CarDamage {
+            lap,
+            total_laps,
+            detail,
+            terminal: false,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | NEW CAR DAMAGE on Lap {lap}/{total_laps}: {detail}] Assess pace/balance impact, whether an immediate pit stop for repair/wing or tyre change is justified, and caution notes."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 新增车损：{detail}] 请评估对配速与平衡的影响，判断是否需要立刻进站维修/换翼或换胎，并给出驾驶注意事项。"
+                )
+            }
+        }
+        AutoStrategyTrigger::FinalLaps {
+            completed_lap,
+            remaining_laps,
+            total_laps,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | FINAL STINT ({remaining_laps} laps remaining, completed Lap {completed_lap}/{total_laps})] Deliver final-laps push/defend plan: ERS deployment, fuel margin, tyre survival, penalties, and attack/defence deltas."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 最后{remaining_laps}圈（已完成第{completed_lap}/{total_laps}圈）] 请给出冲刺/防守收官方案：ERS释放计划、燃油余量、轮胎坚持能力、罚时及攻防差距。"
+                )
+            }
+        }
+    }
+}
 
 /// Submit a driver radio / MFD / UI question into the RadioHub.
 /// Depending on `config.engineer_mode`, this routes to:
@@ -76,13 +198,20 @@ pub fn submit_radio_question(
         )
     };
 
+    let allow_mfd = !source.starts_with("auto_strategy:") || cfg.auto_strategy_allow_mfd_actions;
+
     if should_call_agy {
-        let agy_prompt = build_agy_radio_prompt(&cfg, &record.id, source, &prompt_text, &summary);
+        let agy_prompt =
+            build_agy_radio_prompt(&cfg, &record.id, source, &prompt_text, &summary, allow_mfd);
         let send_res = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .agy_bridge
-                .send_turn(record.id.clone(), agy_prompt, cfg, Arc::clone(state))
+            guard.agy_bridge.send_turn(
+                record.id.clone(),
+                source.to_string(),
+                agy_prompt,
+                cfg,
+                Arc::clone(state),
+            )
         };
         if let Err(err) = send_res {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -105,14 +234,20 @@ pub fn submit_radio_question(
                     &summary,
                     hotlap_csv.as_deref(),
                     &voice_cmds,
+                    allow_mfd,
                 ) {
                     Ok(reply) => {
                         let audio_wav = synthesize_radio_wav(&cfg, &cache_dir, &reply.radio_reply)
                             .ok()
                             .flatten();
 
-                        let mut extra_cmds = reply.run_game_commands;
-                        if let Some(single) = reply.run_game_command
+                        let mut extra_cmds = if allow_mfd {
+                            reply.run_game_commands
+                        } else {
+                            Vec::new()
+                        };
+                        if allow_mfd
+                            && let Some(single) = reply.run_game_command
                             && !single.trim().is_empty()
                         {
                             extra_cmds.push(single);
@@ -121,6 +256,11 @@ pub fn submit_radio_question(
                         let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
                         let dll_connected = guard.radio_hub.is_dll_connected();
                         let current_setup = guard.tracker.car_setup.clone();
+                        let apply_mode = if allow_mfd {
+                            "next_garage_or_pit"
+                        } else {
+                            "manual"
+                        };
                         let linked_cmd_id = if reply.car_setup_patch.is_some()
                             || reply.pit_strategy_patch.is_some()
                         {
@@ -129,7 +269,7 @@ pub fn submit_radio_question(
                                 command_id: None,
                                 source: format!("llm:{}", cfg.llm_model),
                                 created_at_utc: None,
-                                apply_mode: "next_garage_or_pit".to_string(),
+                                apply_mode: apply_mode.to_string(),
                                 reason: reply.radio_reply.clone(),
                                 car_setup_patch: reply.car_setup_patch.clone(),
                                 pit_strategy_patch: reply.pit_strategy_patch.clone(),
@@ -141,7 +281,7 @@ pub fn submit_radio_question(
                                     cmd_req,
                                     current_setup.as_ref(),
                                     &commands_dir,
-                                    dll_connected,
+                                    dll_connected && allow_mfd,
                                 )
                                 .ok()
                                 .map(|c| c.command_id)
@@ -149,14 +289,18 @@ pub fn submit_radio_question(
                             None
                         };
 
-                        let live_actions = LiveGameActions::from_patches(
-                            linked_cmd_id.as_deref(),
-                            reply.car_setup_patch.as_ref(),
-                            reply.pit_strategy_patch.as_ref(),
-                            current_setup.as_ref(),
-                            &extra_cmds,
-                            true,
-                        );
+                        let live_actions = if allow_mfd {
+                            LiveGameActions::from_patches(
+                                linked_cmd_id.as_deref(),
+                                reply.car_setup_patch.as_ref(),
+                                reply.pit_strategy_patch.as_ref(),
+                                current_setup.as_ref(),
+                                &extra_cmds,
+                                true,
+                            )
+                        } else {
+                            LiveGameActions::default()
+                        };
 
                         guard.radio_hub.mark_replied(
                             Some(&req_id),
@@ -216,15 +360,30 @@ pub fn submit_external_radio_reply(
         .flatten();
 
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let allow_mfd_setting = guard.config.auto_strategy_allow_mfd_actions;
+    let mfd_blocked = guard
+        .radio_hub
+        .is_auto_strategy_mfd_blocked(request_id, allow_mfd_setting)
+        || (request_id.is_none()
+            && !allow_mfd_setting
+            && guard
+                .radio_hub
+                .latest_pending_source()
+                .is_some_and(|s| s.starts_with("auto_strategy:")));
     let dll_connected = guard.radio_hub.is_dll_connected();
     let current_setup = guard.tracker.car_setup.clone();
+    let apply_mode = if mfd_blocked {
+        "manual"
+    } else {
+        "next_garage_or_pit"
+    };
     let linked_cmd_id = if car_setup_patch.is_some() || pit_strategy_patch.is_some() {
         let cmd_req = AiCommandRequest {
             schema_version: 1,
             command_id: None,
             source: responder.to_string(),
             created_at_utc: None,
-            apply_mode: "next_garage_or_pit".to_string(),
+            apply_mode: apply_mode.to_string(),
             reason: radio_reply.clone(),
             car_setup_patch: car_setup_patch.clone(),
             pit_strategy_patch: pit_strategy_patch.clone(),
@@ -236,7 +395,7 @@ pub fn submit_external_radio_reply(
                 cmd_req,
                 current_setup.as_ref(),
                 &commands_dir,
-                dll_connected,
+                dll_connected && !mfd_blocked,
             )
             .ok()
             .map(|c| c.command_id)
@@ -244,14 +403,18 @@ pub fn submit_external_radio_reply(
         None
     };
 
-    let live_actions = LiveGameActions::from_patches(
-        linked_cmd_id.as_deref(),
-        car_setup_patch.as_ref(),
-        pit_strategy_patch.as_ref(),
-        current_setup.as_ref(),
-        &run_game_commands,
-        true,
-    );
+    let live_actions = if mfd_blocked {
+        LiveGameActions::default()
+    } else {
+        LiveGameActions::from_patches(
+            linked_cmd_id.as_deref(),
+            car_setup_patch.as_ref(),
+            pit_strategy_patch.as_ref(),
+            current_setup.as_ref(),
+            &run_game_commands,
+            true,
+        )
+    };
 
     let outbound = guard.radio_hub.mark_replied(
         request_id,
@@ -279,6 +442,15 @@ pub fn execute_mfd_strategy_command(
 ) -> Result<(Option<QueuedAiCommand>, OutboundRadioItem), String> {
     let (cfg, cache_dir, player_idx) = {
         let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .radio_hub
+            .is_auto_strategy_mfd_blocked(None, guard.config.auto_strategy_allow_mfd_actions)
+        {
+            return Err(
+                "MFD/pit actions are blocked during auto_strategy briefings (enable auto_strategy_allow_mfd_actions in Settings to allow)."
+                    .to_string(),
+            );
+        }
         (
             guard.config.clone(),
             guard.cache_dir.clone(),
@@ -294,6 +466,15 @@ pub fn execute_mfd_strategy_command(
         .and_then(|t| synthesize_radio_wav(&cfg, &cache_dir, t).ok().flatten());
 
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .radio_hub
+        .is_auto_strategy_mfd_blocked(None, guard.config.auto_strategy_allow_mfd_actions)
+    {
+        return Err(
+            "MFD/pit actions are blocked during auto_strategy briefings (enable auto_strategy_allow_mfd_actions in Settings to allow)."
+                .to_string(),
+        );
+    }
     let dll_connected = guard.radio_hub.is_dll_connected();
     let current_setup = guard.tracker.car_setup.clone();
 
@@ -344,11 +525,9 @@ pub fn execute_mfd_strategy_command(
     }
 
     let outbound = if let Some(text) = spoken_text {
-        guard.radio_hub.mark_replied(
-            None,
+        guard.radio_hub.enqueue_standalone_radio(
             source,
             text,
-            None,
             cmd_record.as_ref().map(|c| c.command_id.clone()),
             player_idx,
             audio_wav,

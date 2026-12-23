@@ -1,8 +1,10 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -11,7 +13,9 @@ use crate::config::AddonConfig;
 use crate::radio_hub::{RadioRequestStatus, sanitize_for_radio};
 use crate::radio_service::submit_external_radio_reply;
 use crate::state::AppState;
-use crate::tracker::SummaryExport;
+use crate::tracker::{SummaryExport, auto_strategy_source_priority};
+
+const DEFAULT_AGY_TURN_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Live runtime status of the persistent Antigravity CLI (`agy`) streaming session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -26,6 +30,7 @@ pub struct AgyCliStatus {
 enum AgyWorkerMsg {
     RunTurn {
         request_id: String,
+        source: String,
         prompt: String,
         cfg: Box<AddonConfig>,
         state: Arc<Mutex<AppState>>,
@@ -52,17 +57,22 @@ impl Default for AgyCliBridge {
 
 impl AgyCliBridge {
     pub fn new() -> Self {
+        Self::with_timeout(DEFAULT_AGY_TURN_TIMEOUT)
+    }
+
+    pub fn with_timeout(turn_timeout: Duration) -> Self {
         let (tx, rx) = mpsc::channel::<AgyWorkerMsg>();
         let _ = thread::Builder::new()
             .name("f1-agy-cli-worker".to_string())
-            .spawn(move || run_worker_loop(rx));
+            .spawn(move || run_worker_loop(rx, turn_timeout));
         Self { tx }
     }
 
-    /// Dispatch a driver radio / MFD prompt to the warm persistent `agy` session.
+    /// Dispatch a driver radio / MFD / auto-strategy prompt to the warm persistent `agy` session.
     pub fn send_turn(
         &self,
         request_id: String,
+        source: String,
         prompt: String,
         cfg: AddonConfig,
         state: Arc<Mutex<AppState>>,
@@ -70,6 +80,7 @@ impl AgyCliBridge {
         self.tx
             .send(AgyWorkerMsg::RunTurn {
                 request_id,
+                source,
                 prompt,
                 cfg: Box::new(cfg),
                 state,
@@ -112,7 +123,7 @@ struct ActiveAgyProcess {
     spec: AgyLaunchSpec,
     child: Child,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    stdout_rx: mpsc::Receiver<Result<String, String>>,
     stderr_tail: Arc<Mutex<Vec<String>>>,
 }
 
@@ -163,6 +174,30 @@ impl ActiveAgyProcess {
         let stderr = child.stderr.take();
         let stderr_tail = Arc::new(Mutex::new(Vec::<String>::new()));
 
+        let (stdout_tx, stdout_rx) = mpsc::channel::<Result<String, String>>();
+        let _ = thread::Builder::new()
+            .name("f1-agy-stdout".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if stdout_tx.send(Ok(line.clone())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = stdout_tx
+                                .send(Err(format!("Failed reading Antigravity CLI stdout: {e}")));
+                            break;
+                        }
+                    }
+                }
+            });
+
         if let Some(err_stream) = stderr {
             let tail = Arc::clone(&stderr_tail);
             let _ = thread::Builder::new()
@@ -189,7 +224,7 @@ impl ActiveAgyProcess {
             spec,
             child,
             stdin,
-            stdout: BufReader::new(stdout),
+            stdout_rx,
             stderr_tail,
         })
     }
@@ -212,10 +247,120 @@ impl ActiveAgyProcess {
     }
 }
 
-fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>) {
-    let mut proc_opt: Option<ActiveAgyProcess> = None;
+fn select_next_msg(
+    pending: &mut VecDeque<AgyWorkerMsg>,
+    rx: &mpsc::Receiver<AgyWorkerMsg>,
+) -> Option<AgyWorkerMsg> {
+    while let Ok(more) = rx.try_recv() {
+        pending.push_back(more);
+    }
+    if pending.is_empty() {
+        let first = rx.recv().ok()?;
+        pending.push_back(first);
+        while let Ok(more) = rx.try_recv() {
+            pending.push_back(more);
+        }
+    }
 
-    while let Ok(msg) = rx.recv() {
+    // Immediate control messages always win.
+    if let Some(pos) = pending
+        .iter()
+        .position(|m| matches!(m, AgyWorkerMsg::Shutdown | AgyWorkerMsg::Reset { .. }))
+    {
+        return pending.remove(pos);
+    }
+
+    // Prioritize manual driver calls ahead of queued auto-strategy briefings and drop stale auto turns.
+    let has_manual = pending.iter().any(|m| {
+        matches!(
+            m,
+            AgyWorkerMsg::RunTurn { source, .. } if !source.starts_with("auto_strategy:")
+        )
+    });
+
+    if has_manual {
+        let mut kept = VecDeque::new();
+        let mut selected = None;
+        while let Some(msg) = pending.pop_front() {
+            match msg {
+                AgyWorkerMsg::RunTurn {
+                    request_id,
+                    source,
+                    state,
+                    ..
+                } if source.starts_with("auto_strategy:") => {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.mark_error(
+                        &request_id,
+                        "Skipped stale auto-strategy briefing due to driver radio call".to_string(),
+                    );
+                    guard.bump_ui_version();
+                }
+                other => {
+                    if selected.is_none() {
+                        selected = Some(other);
+                    } else {
+                        kept.push_back(other);
+                    }
+                }
+            }
+        }
+        *pending = kept;
+        return selected;
+    }
+
+    // Only auto-strategy briefings remain: keep the single highest-priority (newest on tie).
+    let mut best_msg: Option<(u8, AgyWorkerMsg)> = None;
+    while let Some(msg) = pending.pop_front() {
+        if let AgyWorkerMsg::RunTurn {
+            ref request_id,
+            ref source,
+            ref state,
+            ..
+        } = msg
+        {
+            let prio = auto_strategy_source_priority(source);
+            if let Some((best_prio, old_msg)) = best_msg.take() {
+                if prio >= best_prio {
+                    if let AgyWorkerMsg::RunTurn {
+                        request_id: old_id,
+                        state: old_state,
+                        ..
+                    } = old_msg
+                    {
+                        let mut guard = old_state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.radio_hub.mark_error(
+                            &old_id,
+                            "Superseded by newer/higher-priority auto-strategy briefing"
+                                .to_string(),
+                        );
+                        guard.bump_ui_version();
+                    }
+                    best_msg = Some((prio, msg));
+                } else {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.mark_error(
+                        request_id,
+                        "Superseded by higher-priority auto-strategy briefing".to_string(),
+                    );
+                    guard.bump_ui_version();
+                    best_msg = Some((best_prio, old_msg));
+                }
+            } else {
+                best_msg = Some((prio, msg));
+            }
+        } else {
+            return Some(msg);
+        }
+    }
+    best_msg.map(|(_, m)| m)
+}
+
+fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
+    let mut proc_opt: Option<ActiveAgyProcess> = None;
+    let mut pending = VecDeque::new();
+
+    while let Some(msg) = select_next_msg(&mut pending, &rx) {
         match msg {
             AgyWorkerMsg::Shutdown => {
                 if let Some(p) = proc_opt.take() {
@@ -232,10 +377,12 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>) {
                 guard.radio_hub.agy_status.conversation_id = None;
                 guard.radio_hub.agy_status.turns_completed = 0;
                 guard.radio_hub.agy_status.last_error = None;
+                guard.radio_hub.active_agy_request_source = None;
                 guard.bump_ui_version();
             }
             AgyWorkerMsg::RunTurn {
                 request_id,
+                source,
                 prompt,
                 cfg,
                 state,
@@ -268,8 +415,19 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>) {
                     }
                 }
 
+                {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.active_agy_request_source = Some(source.clone());
+                }
+
                 let proc_ref = proc_opt.as_mut().unwrap();
-                let turn_outcome = execute_stream_turn(proc_ref, &prompt, &state);
+                let turn_outcome = execute_stream_turn(proc_ref, &prompt, &state, turn_timeout);
+
+                {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.active_agy_request_source = None;
+                }
+
                 match turn_outcome {
                     Ok(turn) => {
                         let already_replied = {
@@ -332,6 +490,7 @@ fn execute_stream_turn(
     proc_ref: &mut ActiveAgyProcess,
     prompt: &str,
     state: &Arc<Mutex<AppState>>,
+    turn_timeout: Duration,
 ) -> Result<AgyTurnResult, String> {
     let payload = json!({
         "event": "user",
@@ -342,22 +501,33 @@ fn execute_stream_turn(
         .and_then(|_| proc_ref.stdin.flush())
         .map_err(|e| format!("Failed writing prompt to Antigravity CLI stdin: {e}"))?;
 
+    let deadline = Instant::now() + turn_timeout;
     let mut conv_id: Option<String> = None;
-    let mut raw_line = String::new();
     loop {
-        raw_line.clear();
-        let bytes_read = proc_ref
-            .stdout
-            .read_line(&mut raw_line)
-            .map_err(|e| format!("Failed reading Antigravity CLI stdout: {e}"))?;
-        if bytes_read == 0 {
-            let stderr_msg = proc_ref.recent_stderr();
-            return Err(if stderr_msg.is_empty() {
-                "Antigravity CLI closed stdout unexpectedly before emitting result.".to_string()
-            } else {
-                format!("Antigravity CLI exited early: {stderr_msg}")
-            });
-        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!(
+                "Antigravity CLI turn timed out after {}ms.",
+                turn_timeout.as_millis()
+            ));
+        };
+        let raw_line = match proc_ref.stdout_rx.recv_timeout(remaining) {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => return Err(e),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(format!(
+                    "Antigravity CLI turn timed out after {}ms.",
+                    turn_timeout.as_millis()
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let stderr_msg = proc_ref.recent_stderr();
+                return Err(if stderr_msg.is_empty() {
+                    "Antigravity CLI closed stdout unexpectedly before emitting result.".to_string()
+                } else {
+                    format!("Antigravity CLI exited early: {stderr_msg}")
+                });
+            }
+        };
 
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -415,13 +585,14 @@ fn execute_stream_turn(
     }
 }
 
-/// Build a concise, MCP-aware prompt for Antigravity CLI when triggered by F1 25 radio / MFD.
+/// Build a concise, MCP-aware prompt for Antigravity CLI when triggered by F1 25 radio / MFD / auto-strategy.
 pub fn build_agy_radio_prompt(
     cfg: &AddonConfig,
     request_id: &str,
     source: &str,
     driver_question: &str,
     summary: &SummaryExport,
+    allow_mfd_actions: bool,
 ) -> String {
     let lang_hint = if cfg.engineer_language == "en" {
         "Reply in concise English F1 race-engineer radio style (<= 220 bytes)."
@@ -438,12 +609,18 @@ pub fn build_agy_radio_prompt(
                     .map(|n| format!(" {n}"))
                     .unwrap_or_default();
                 let tm = if r.is_teammate { " [TM]" } else { "" };
+                let lap_d = if r.laps_delta != 0 {
+                    format!(", {:+}L", r.laps_delta)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "P{}{}{} ({:+.2}s, {} age {}L, {})",
+                    "P{}{}{} ({:+.2}s{}, {} age {}L, {})",
                     r.position,
                     name,
                     tm,
                     r.delta_seconds,
+                    lap_d,
                     r.visual_tyre_compound.as_deref().unwrap_or("?"),
                     r.tyres_age_laps.unwrap_or(0),
                     r.pit_status
@@ -478,14 +655,53 @@ pub fn build_agy_radio_prompt(
         None => "Track: waiting for session".to_string(),
     };
 
+    let fuel_ers_line = match &summary.fuel_and_ers {
+        Some(fe) => format!(
+            " | Fuel: {:.1}/{:.1}kg ({:+.2}L rem, {}) | ERS: {:.0}% ({}, Dep {:.2}MJ)",
+            fe.fuel_in_tank_kg,
+            fe.fuel_capacity_kg,
+            fe.fuel_remaining_laps,
+            fe.fuel_mix,
+            fe.ers_store_pct,
+            fe.ers_deploy_mode,
+            fe.ers_deployed_this_lap_mj
+        ),
+        None => String::new(),
+    };
+
+    let damage_line = match &summary.car_damage {
+        Some(d) => format!(
+            " | Damage: FLW {}% FRW {}% RW {}% FLR {}% DIF {}% SPD {}% | Faults: DRS={} ERS={} Blown={} Seized={} | PU ICE {}% GBX {}%",
+            d.aero.front_left_wing_pct,
+            d.aero.front_right_wing_pct,
+            d.aero.rear_wing_pct,
+            d.aero.floor_pct,
+            d.aero.diffuser_pct,
+            d.aero.sidepod_pct,
+            d.faults.drs_fault,
+            d.faults.ers_fault,
+            d.power_unit.engine_blown,
+            d.power_unit.engine_seized,
+            d.power_unit.ice_wear_pct,
+            d.power_unit.gearbox_damage_pct
+        ),
+        None => String::new(),
+    };
+
+    let action_rule = if allow_mfd_actions {
+        "2. If the driver asks for any in-race MFD / pit-stop action (e.g. Full Wets / Inter / Soft / Medium / Hard tyres, Box this lap, front wing up/down/balance, next pit tyre pressures, brake bias, differential, fuel mix), execute it immediately using `execute_mfd_command` or `reply_to_radio`."
+    } else {
+        "2. ADVISORY ONLY: Do NOT call `execute_mfd_command` and do NOT include MFD/pit-execution patches or `run_game_commands` in `reply_to_radio` — state recommendations verbally only."
+    };
+
     format!(
         concat!(
             "[F1 25 In-Game Radio Call | request_id={req_id} | source={source}]\n",
             "Driver says: \"{question}\"\n",
-            "Quick context: {sess_line} | {pos_line}\n\n",
+            "Quick context: {sess_line} | {pos_line}{fuel_ers_line}{damage_line}\n\n",
             "Instructions:\n",
-            "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, weather forecast, and P-2..P+2 rival deltas.\n",
-            "2. If the driver asks for any in-race MFD / pit-stop action (e.g. Full Wets / Inter / Soft / Medium / Hard tyres, Box this lap, front wing up/down/balance, next pit tyre pressures, brake bias, differential, fuel mix), execute it immediately using `execute_mfd_command` or `reply_to_radio`.\n",
+            "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, weather forecast, car damage/PU durability, fuel/ERS trends, and P-2..P+2 rival deltas.\n",
+            "{action_rule}\n",
             "3. Call `reply_to_radio` with `request_id: \"{req_id}\"` to play your concise reply over F1 25 team radio. {lang_hint}"
         ),
         req_id = request_id,
@@ -493,7 +709,10 @@ pub fn build_agy_radio_prompt(
         question = driver_question,
         sess_line = sess_line,
         pos_line = pos_line,
+        fuel_ers_line = fuel_ers_line,
+        damage_line = damage_line,
         mcp_srv = cfg.agy_mcp_server_name,
+        action_rule = action_rule,
         lang_hint = lang_hint,
     )
 }

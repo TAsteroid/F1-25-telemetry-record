@@ -82,7 +82,7 @@ pub fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "get_telemetry_summary",
-                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, game pit stop window, temperatures), live race_position (current position, delta to leader, signed time deltas + driver name/tyre compound/age/pit status for the 2 cars ahead P-1/P-2, 2 cars behind P+1/P+2, AND your teammate at any grid position for double-stack/team strategy), full CarSetupData, pit/setup change events, and recent 3-5 laps summary (lap times, S1/S2/S3, position/deltas, four-wheel wear & wear delta, max/avg tyre inner temp, fuel, ERS).",
+                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, SC/VSC/red flag period counts, game pit stop window, temperatures), live race_position (current position, delta to leader, signed time deltas + laps_delta/result_status/driver name/tyre compound/age/pit status for P-1/P-2, P+1/P+2, AND your teammate), fuel_and_ers (mix, tank/capacity kg, remaining laps, ERS %/mode/harvest/deploy/limit), car_damage (tyre wear/damage/blisters, brake damage, 6 aero surfaces, DRS/ERS faults, gearbox + 6 PU wear & blown/seized), full CarSetupData, pit/setup change events, and recent laps summary (lap times, S1/S2/S3, position/deltas, wear & wear delta, max/avg core temp, fuel_used_kg, ERS deployed/harvested/net MJ, deploy mode %).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -365,10 +365,7 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
             }))
         }
         "get_hotlap_csv" => {
-            let lap_num = args
-                .get("lap_number")
-                .and_then(Value::as_u64)
-                .map(|v| v as u8);
+            let lap_num = parse_optional_u8(&args, "lap_number")?;
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let csv = match lap_num {
                 Some(n) => guard.tracker.render_lap_csv(n),
@@ -410,11 +407,8 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
             }))
         }
         "select_hotlap" => {
-            let lap_num = args
-                .get("lap_number")
-                .and_then(Value::as_u64)
-                .ok_or((-32602, "Missing integer lap_number".to_string()))?
-                as u8;
+            let lap_num = parse_optional_u8(&args, "lap_number")?
+                .ok_or((-32602, "Missing integer lap_number".to_string()))?;
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.tracker.get_lap_by_number(lap_num).is_none() {
                 return Ok(json!({
@@ -537,18 +531,9 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                     .get("target_fuel_mix")
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                brake_bias_pct: args
-                    .get("brake_bias_pct")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u8),
-                diff_on_throttle_pct: args
-                    .get("diff_on_throttle_pct")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u8),
-                diff_off_throttle_pct: args
-                    .get("diff_off_throttle_pct")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as u8),
+                brake_bias_pct: parse_optional_u8(&args, "brake_bias_pct")?,
+                diff_on_throttle_pct: parse_optional_u8(&args, "diff_on_throttle_pct")?,
+                diff_off_throttle_pct: parse_optional_u8(&args, "diff_off_throttle_pct")?,
                 box_this_lap: args.get("box_this_lap").and_then(Value::as_bool),
                 strategy_prompt_response: args
                     .get("strategy_prompt_response")
@@ -599,14 +584,10 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
         "get_command_status" => {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
-            let mut status = guard.command_bridge.status_export(&commands_dir);
             let dll_connected = guard.radio_hub.is_dll_connected();
-            if dll_connected {
-                status.engine_bridge_connected = true;
-                status.engine_bridge_note =
-                    "Swofty Native DLL (ai_engineer_radio.dll) is connected and executing live MFD, pit tyre/wing/pressure, and radio commands."
-                        .to_string();
-            }
+            let status = guard
+                .command_bridge
+                .status_export_with_dll(&commands_dir, dll_connected);
             let hb = guard.radio_hub.dll_heartbeat.as_ref();
             let payload = json!({
                 "status": status,
@@ -720,6 +701,27 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
     }
 }
 
+fn parse_optional_u8(args: &Value, key: &str) -> Result<Option<u8>, (i64, String)> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(n) = val.as_u64() else {
+        return Err((
+            -32602,
+            format!("Parameter '{key}' must be an integer in 0..=255"),
+        ));
+    };
+    u8::try_from(n).map(Some).map_err(|_| {
+        (
+            -32602,
+            format!("Parameter '{key}'={n} is out of range 0..=255"),
+        )
+    })
+}
+
 fn handle_resource_read(
     params: &Value,
     state: &Arc<Mutex<AppState>>,
@@ -759,7 +761,9 @@ fn handle_resource_read(
         }
         "f1://commands/status" => {
             let commands_dir = guard.config.commands_dir(&guard.data_dir);
-            let status = guard.command_bridge.status_export(&commands_dir);
+            let status = guard
+                .command_bridge
+                .status_export_with_dll(&commands_dir, guard.radio_hub.is_dll_connected());
             let text =
                 serde_json::to_string_pretty(&status).map_err(|e| (-32603, e.to_string()))?;
             Ok(json!({

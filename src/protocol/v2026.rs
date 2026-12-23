@@ -87,7 +87,7 @@ pub fn parse_car_telemetry(buf: &[u8], player_idx: usize) -> Option<CarTelemetry
 }
 
 pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusPacket> {
-    v2025::parse_car_status_grid(buf, player_idx, MAX_CARS_2026, STATUS_CAR_SIZE_2026)
+    v2025::parse_car_status_grid(buf, player_idx, MAX_CARS_2026, STATUS_CAR_SIZE_2026, true)
 }
 
 pub fn parse_car_damage(buf: &[u8], player_idx: usize) -> Option<CarDamageSnapshot> {

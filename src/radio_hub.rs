@@ -186,7 +186,7 @@ impl LiveGameActions {
     }
 }
 
-fn normalize_tyre_compound_token(raw: &str) -> Option<&'static str> {
+pub(crate) fn normalize_tyre_compound_token(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -218,7 +218,7 @@ fn normalize_tyre_compound_token(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn normalize_wing_action_token(raw: &str) -> Option<&'static str> {
+pub(crate) fn normalize_wing_action_token(raw: &str) -> Option<&'static str> {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
         "up" | "increase" | "more" | "+" => Some("wing:up"),
@@ -261,8 +261,10 @@ pub struct RadioHub {
     pub requests: Vec<RadioRequestRecord>,
     pub outbound_queue: VecDeque<OutboundRadioItem>,
     pub audio_clips: HashMap<String, Vec<u8>>,
+    audio_clip_order: VecDeque<String>,
     pub dll_heartbeat: Option<RadioDllHeartbeat>,
     pub agy_status: crate::agy_cli::AgyCliStatus,
+    pub active_agy_request_source: Option<String>,
     pub last_heard_text: Option<String>,
     pub mic_listening: bool,
     sse_subscribers: Vec<Sender<String>>,
@@ -272,6 +274,40 @@ pub struct RadioHub {
 impl RadioHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn is_auto_strategy_mfd_blocked(
+        &self,
+        request_id: Option<&str>,
+        allow_mfd_actions: bool,
+    ) -> bool {
+        if allow_mfd_actions {
+            return false;
+        }
+        let source = if let Some(req_id) = request_id {
+            if let Some(req) = self.requests.iter().rev().find(|r| r.id == req_id) {
+                Some(req.source.as_str())
+            } else {
+                self.active_agy_request_source.as_deref()
+            }
+        } else {
+            self.active_agy_request_source.as_deref()
+        };
+        source.is_some_and(|s| s.starts_with("auto_strategy:"))
+    }
+
+    /// Return the source of the latest pending/processing request (used when replying without an explicit `request_id`).
+    pub fn latest_pending_source(&self) -> Option<&str> {
+        self.requests
+            .iter()
+            .rev()
+            .find(|r| {
+                matches!(
+                    r.status,
+                    RadioRequestStatus::PendingMcp | RadioRequestStatus::ProcessingLlm
+                )
+            })
+            .map(|r| r.source.as_str())
     }
 
     pub fn is_dll_connected(&self) -> bool {
@@ -364,6 +400,18 @@ impl RadioHub {
         rec
     }
 
+    fn store_audio_clip(&mut self, clip_id: String, wav: Vec<u8>) {
+        self.audio_clip_order
+            .retain(|existing| existing != &clip_id);
+        self.audio_clips.insert(clip_id.clone(), wav);
+        self.audio_clip_order.push_back(clip_id);
+        while self.audio_clip_order.len() > 16 {
+            if let Some(evicted) = self.audio_clip_order.pop_front() {
+                self.audio_clips.remove(&evicted);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mark_replied(
         &mut self,
@@ -404,18 +452,59 @@ impl RadioHub {
             format!("msg-{:03}", self.next_seq)
         };
 
+        self.push_outbound_radio(
+            clip_id,
+            responder,
+            radio_reply,
+            detailed_notes,
+            linked_command_id,
+            vehicle,
+            audio_wav,
+            live_actions,
+        )
+    }
+
+    /// Queue a standalone outbound radio confirmation + optional live actions without touching
+    /// any pending/processing `RadioRequestRecord`.
+    pub fn enqueue_standalone_radio(
+        &mut self,
+        responder: &str,
+        radio_reply: String,
+        linked_command_id: Option<String>,
+        vehicle: u8,
+        audio_wav: Option<Vec<u8>>,
+        live_actions: LiveGameActions,
+    ) -> OutboundRadioItem {
+        self.next_seq += 1;
+        let clip_id = format!("msg-{:03}", self.next_seq);
+        self.push_outbound_radio(
+            clip_id,
+            responder,
+            radio_reply,
+            None,
+            linked_command_id,
+            vehicle,
+            audio_wav,
+            live_actions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_outbound_radio(
+        &mut self,
+        clip_id: String,
+        responder: &str,
+        radio_reply: String,
+        detailed_notes: Option<String>,
+        linked_command_id: Option<String>,
+        vehicle: u8,
+        audio_wav: Option<Vec<u8>>,
+        live_actions: LiveGameActions,
+    ) -> OutboundRadioItem {
         let sanitized_text = sanitize_for_radio(&radio_reply);
         let has_audio = if let Some(wav) = audio_wav {
             if wav.len() > 44 {
-                self.audio_clips.insert(clip_id.clone(), wav);
-                if self.audio_clips.len() > 16 {
-                    let keys: Vec<String> = self.audio_clips.keys().take(4).cloned().collect();
-                    for k in keys {
-                        if k != clip_id {
-                            self.audio_clips.remove(&k);
-                        }
-                    }
-                }
+                self.store_audio_clip(clip_id.clone(), wav);
                 true
             } else {
                 false
@@ -432,7 +521,7 @@ impl RadioHub {
         let outbound = OutboundRadioItem {
             id: clip_id,
             text: sanitized_text,
-            vehicle: vehicle.min(21),
+            vehicle: if vehicle <= 21 { vehicle } else { 0xFF },
             has_audio,
             run_game_command: legacy_cmd,
             live_actions,
@@ -470,7 +559,7 @@ impl RadioHub {
         let outbound = OutboundRadioItem {
             id: format!("act-{:03}", self.next_seq),
             text: String::new(),
-            vehicle: vehicle.min(21),
+            vehicle: if vehicle <= 21 { vehicle } else { 0xFF },
             has_audio: false,
             run_game_command: legacy_cmd,
             live_actions,

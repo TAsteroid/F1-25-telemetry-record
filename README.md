@@ -14,9 +14,16 @@
   1. **环境与当前调校**（进站/换胎/调校变动及天气/安全车变化时自动刷新）：赛道、实时天气、赛道/空气温度、**未来天气预报（`weather_forecast`，含未来分钟偏移、降雨概率 `rain_percentage`、温变趋势及预报准确度）**、安全车/虚拟安全车状态、游戏预测进站窗口，以及完整 `PacketCarSetupData` 整包。
   2. **轮胎与底盘诊断**：四轮表温/胎芯温、刹车温度、`wheelSlipRatio`、`wheelSlipAngle`、`suspensionPosition`、`frontAeroHeight`、`rearAeroHeight`（所有四轮字段显式展开为 `rl/rr/fl/fr`）。
   3. **车手输入与弯道动态**（按 `lapDistance` 对齐，支持闪回自动裁剪）：`speed`、`throttle`、`brake`、`steer`、`gear`、`drs`、`gForceLateral`、`gForceLongitudinal`、单圈时间与分段成绩。
-  4. **正赛策略、排名、前后车距与队友差距（v0.3.3 按圈快照 + 电台现算）**：
-     - 过终点线自动结算 S1/S2/自动推导 S3、四轮磨损与单圈磨损增量、全帧最高/平均胎芯温、轮胎配方与胎龄、剩余油量/油量圈数、ERS 电量与部署模式，以及每圈排名与车距演化；
-     - **低开销排名、前后两位与队友时间差（`race_position`）**：**平时每圈过线才算一次**（圈中 60Hz 帧完全跳过其他 21/23 车解析与排序，仅原位缓存最新 1.3KB 原始包，几乎零开销），**当你通过游戏电台呼叫 AI 工程师（或 AI 主动调用 MCP `get_telemetry_summary`）时立即基于最新一帧现算一次**，兼顾零性能损耗与电台沟通毫秒级精准车距；包含当前名次、与领跑者差距、**前两位（P-1 / P-2）与后两位（P+1 / P+2）**，以及**队友（`teammate`）** 的带符号时间差、车手名、轮胎配方/胎龄、进站状态与罚时。
+  4. **正赛策略、车损与动力单元耐久、燃油/ERS、排名与自动策略播报（v0.3.3 / v0.4.0）**：
+     - 过终点线自动结算 S1/S2/自动推导 S3、四轮磨损与单圈磨损增量、全帧最高/平均胎芯温、轮胎配方与胎龄、**单圈耗油量 `fuel_used_kg` 与燃油模式 `fuel_mix`**、**ERS 单圈释放/MGU-K与MGU-H回收/净能耗（`+` 充 `-` 放）与四种部署模式时长占比**，以及每圈排名与车距演化；
+     - **完整 46B `PacketCarDamageData` 车损与动力单元耐久（`car_damage`）**：六处空力面（左/右前翼、尾翼、底板、扩散器、侧箱）、四轮损伤/起泡/刹车损伤、DRS/ERS 故障标志、变速箱与发动机损伤、六大动力单元部件磨损（`MGU-H`/`ES`/`CE`/`ICE`/`MGU-K`/`TC` 严格匹配官方字节序）及爆缸/卡死状态；
+     - **实时 `fuel_and_ers` 顶层快照**：兼容 F1 25（55B）与 2026（59B，含 `ers_harvest_limit_per_lap_mj` 与 `Boost` 模式命名）；
+     - **SC/VSC/红旗累计次数与 `PacketEventData`（ID 3）事件支持**：解析 `RDFL`、`SCAR`、`FLBK`（闪回时自动重置单圈燃油/ERS 累计器）；
+     - **低开销排名、前后两位与队友时间差（`race_position`）**：**平时每圈过线才算一次**（圈中 60Hz 帧跳过其他 21/23 车解析与排序），**当你呼叫 AI 工程师、自动策略触发或 MCP 主动调用 `get_telemetry_summary` 时立即现算**；含 `laps_delta`、`result_status`（套圈/退赛识别）、有效活跃车数过滤、前两位（P-1 / P-2）、后两位（P+1 / P+2）与队友（`teammate`）。
+- **自动正赛策略播报（v0.4.0 新增）**：
+  - 仅在正赛 / 冲刺赛（`session_type_id` 15..=17）启用，自动跳过暖胎圈、暂停、观战与已完赛/退赛状态；
+  - 五类触发器：**每 N 圈定期播报**（默认 10 圈，应急后 30s 静默防抖）、**安全车 / 虚拟安全车**（双通道去重 + VSC→Full SC 升级）、**红旗**（提示免费换胎与修前翼）、**新增车损/系统故障/爆缸卡死**（15s 冷却、维修回落重置基线、区分爆缸不叫进站）、**最后 N 圈冲刺/防守**（单次触发）；
+  - 默认 **仅口播建议（`auto_strategy_allow_mfd_actions = false`）**，在服务端强制拦截 `reply_to_radio` / `execute_mfd_command` 避免自动误触发进站或改车。
 - **可配置降采样 & 自定义存储目录**：
   - 默认 **5Hz**（约 400–450 行/圈），可在 Settings 中切换 `5hz` / `10hz` / `distance_12m` / `distance_15m`。
   - 支持在 Settings 中通过 **Windows 原生文件夹选择弹窗** 自定义存储路径。
@@ -28,12 +35,12 @@
     - **赛道实时 MFD**：刹车平衡（`brake_bias_pct`）、开油/收油差速器（`diff_on/off_throttle_pct`）、燃油模式（`target_fuel_mix`），在游戏主线程即时写入生效；
     - **下一次进站设置**：轮胎配方切换（全雨胎 `Wet` / 半雨胎 `Inter` / 软 / 中 / 硬胎）、前翼角度调整（`next_front_wing_action: up/down/balance`）、本圈进站（`Box`）、策略弹窗确认/保持（`confirm/keep`），通过语音指令队列结合 `speech.line.end` 防冲突顺次下发；
     - **下一次进站胎压**：`next_tyre_pressure_psi` 通过 Swofty Core `queue_setup_step` 自动挂入下一次进站换胎队列，并在 **AI Commands** 与 MCP `get_command_status` 中回传逐项执行日志。
-  - **工程师语音播回游戏电台（`swofty::radio`）**：AI 回复自动经 Windows SAPI（离线免 Key）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台。
-- **三模式自由切换：Antigravity CLI（`agy` 自动唤醒） / DeepSeek API / MCP Only（v0.3.0 新增）**：
+  - **工程师语音播回游戏电台（`swofty::radio`）**：AI 回复自动经 Windows SAPI（离线免 Key，支持按中/英文选音色与并发唯一临时文件清理）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台。
+- **三模式自由切换：Antigravity CLI（`agy` 自动唤醒） / DeepSeek API / MCP Only（v0.3.0+）**：
   - 在 Swofty 侧边栏 **Settings → AI Race Engineer & Voice Radio** 中可随时切换模式：`Antigravity CLI (agy)` / `Both` / `DeepSeek API` / `MCP Only`；
-  - **Antigravity CLI（`agy` 常驻热会话模式，推荐）**：后台常驻运行 `agy --input-format stream-json --output-format stream-json`（Windows 下静默无黑框），车内按电台说话后直接零冷启动唤醒 Antigravity，自动调 MCP 读遥测并改游戏内 MFD/进站设置，同时保留整场比赛上下文；赛后在终端运行页面显示的 `agy --conversation <id>` 即可无缝接管同一场对话继续复盘调车。只需先登录一次 `agy`，执行 `agy mcp add f1-25-ai-engineer http://127.0.0.1:20779/mcp` 并在 `~/.gemini/antigravity-cli/settings.json` 中放行 `mcp(f1-25-ai-engineer/*)` 即可；
-  - **DeepSeek / OpenAI 兼容 API**：填入 DeepSeek API Key（支持 `deepseek-chat` / `deepseek-reasoner`），车内喊话后自动带遥测+天气预报+前后车距分析并语音回播，同时直接执行 MFD/进站动作并将车库调校推入 **AI Commands** Diff 队列；
-  - **Antigravity / MCP**：提供 **9 个 MCP Tools**（含 `execute_mfd_command`、`get_radio_requests`、`reply_to_radio`、`propose_setup_change`）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流，详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
+  - **Antigravity CLI（`agy` 常驻热会话模式，推荐）**：后台常驻运行 `agy --input-format stream-json --output-format stream-json`（Windows 下静默无黑框，带 75s 回合超时保护与自动策略/车手提问优先级合并），车内按电台说话后直接零冷启动唤醒 Antigravity，自动调 MCP 读遥测并改游戏内 MFD/进站设置，同时保留整场比赛上下文；赛后在终端运行页面显示的 `agy --conversation <id>` 即可无缝接管同一场对话继续复盘调车。只需先登录一次 `agy`，执行 `agy mcp add f1-25-ai-engineer http://127.0.0.1:20779/mcp` 并在 `~/.gemini/antigravity-cli/settings.json` 中放行 `mcp(f1-25-ai-engineer/*)` 即可；
+  - **DeepSeek / OpenAI 兼容 API**：填入 DeepSeek API Key（支持 `deepseek-chat` / `deepseek-reasoner`），车内喊话后自动带遥测+天气预报+车损+燃油/ERS+前后车距分析并语音回播；
+  - **Antigravity / MCP**：提供 **9 个 MCP Tools**（含 `execute_mfd_command`、`get_radio_requests`、`reply_to_radio`、`propose_setup_change`）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流（含 `auto_strategy_trigger`），详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
   - **多后端 STT**：默认 Windows 原生离线语音识别（免配置），也可切换为 OpenAI 兼容 STT API（如 SiliconFlow `FunAudioLLM/SenseVoiceSmall`、Groq Whisper）或本地 `whisper-cli.exe` 提升中文 F1 术语识别精度。
 
 ---

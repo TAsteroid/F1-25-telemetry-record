@@ -1,8 +1,8 @@
 use crate::protocol::header::{HEADER_SIZE, read_f32, read_i8, read_u8, read_u16, read_u32};
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarStatusSnapshot, CarTelemetrySnapshot,
-    GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataPacket,
-    LapDataSnapshot, MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID,
+    EventSnapshot, GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot,
+    LapDataPacket, LapDataSnapshot, MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID,
     ParticipantsPacket, SessionSnapshot, WheelValues,
 };
 
@@ -48,11 +48,17 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
     // 653: m_pitStopWindowIdealLap (u8)
     // 654: m_pitStopWindowLatestLap (u8)
     // 655: m_pitStopRejoinPosition (u8)
+    // 676: m_numSafetyCarPeriods (u8)
+    // 677: m_numVirtualSafetyCarPeriods (u8)
+    // 678: m_numRedFlagPeriods (u8)
     let safety_car_status_id = read_u8(buf, base + 124).unwrap_or(0);
     let forecast_accuracy_id = read_u8(buf, base + 639).unwrap_or(0);
     let pit_stop_window_ideal_lap = read_u8(buf, base + 653).unwrap_or(0);
     let pit_stop_window_latest_lap = read_u8(buf, base + 654).unwrap_or(0);
     let pit_stop_rejoin_position = read_u8(buf, base + 655).unwrap_or(0);
+    let num_safety_car_periods = read_u8(buf, base + 676).unwrap_or(0);
+    let num_virtual_safety_car_periods = read_u8(buf, base + 677).unwrap_or(0);
+    let num_red_flag_periods = read_u8(buf, base + 678).unwrap_or(0);
 
     let mut weather_forecast = Vec::new();
     if let Some(raw_count) = read_u8(buf, base + 126) {
@@ -99,7 +105,41 @@ pub fn parse_session(buf: &[u8]) -> Option<SessionSnapshot> {
         pit_stop_window_ideal_lap,
         pit_stop_window_latest_lap,
         pit_stop_rejoin_position,
+        num_safety_car_periods,
+        num_virtual_safety_car_periods,
+        num_red_flag_periods,
     })
+}
+
+/// Parse `PacketEventData` (Packet ID 3, shared layout in 2025 and 2026 formats).
+pub fn parse_event(buf: &[u8]) -> Option<EventSnapshot> {
+    if buf.len() < HEADER_SIZE + 4 {
+        return None;
+    }
+    let code: [u8; 4] = buf[HEADER_SIZE..HEADER_SIZE + 4].try_into().ok()?;
+    match &code {
+        b"RDFL" => Some(EventSnapshot::RedFlag),
+        b"SCAR" => {
+            if buf.len() < HEADER_SIZE + 6 {
+                return None;
+            }
+            Some(EventSnapshot::SafetyCar {
+                safety_car_type: buf[HEADER_SIZE + 4],
+                event_type: buf[HEADER_SIZE + 5],
+            })
+        }
+        b"FLBK" => {
+            if buf.len() >= HEADER_SIZE + 12 {
+                Some(EventSnapshot::Flashback {
+                    flashback_frame_identifier: read_u32(buf, HEADER_SIZE + 4)?,
+                    flashback_session_time: read_f32(buf, HEADER_SIZE + 8)?,
+                })
+            } else {
+                Some(EventSnapshot::Other(code))
+            }
+        }
+        _ => Some(EventSnapshot::Other(code)),
+    }
 }
 
 fn parse_single_lap_data(buf: &[u8], base: usize) -> Option<LapDataSnapshot> {
@@ -309,7 +349,7 @@ pub(crate) fn parse_car_telemetry_common(buf: &[u8], base: usize) -> Option<CarT
 }
 
 pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusPacket> {
-    parse_car_status_grid(buf, player_idx, MAX_CARS_2025, STATUS_CAR_SIZE_2025)
+    parse_car_status_grid(buf, player_idx, MAX_CARS_2025, STATUS_CAR_SIZE_2025, false)
 }
 
 pub(crate) fn parse_car_status_grid(
@@ -317,6 +357,7 @@ pub(crate) fn parse_car_status_grid(
     player_idx: usize,
     max_cars: usize,
     stride: usize,
+    is_2026: bool,
 ) -> Option<CarStatusPacket> {
     if player_idx >= max_cars {
         return None;
@@ -326,7 +367,7 @@ pub(crate) fn parse_car_status_grid(
         return None;
     }
     let player_base = HEADER_SIZE + player_idx * stride;
-    let player = parse_car_status_common(buf, player_base)?;
+    let player = parse_car_status_common(buf, player_base, is_2026)?;
     let mut grid = [GridCarStatusSnapshot::default(); MAX_GRID_CARS];
     let mut grid_len = 0usize;
     for idx in 0..max_cars.min(MAX_GRID_CARS) {
@@ -352,17 +393,33 @@ pub(crate) fn parse_car_status_grid(
     })
 }
 
-/// Shared layout up to offset 50 (identical in 2025 and 2026; 2026 appends ersHarvestLimitPerLap at 50).
-pub(crate) fn parse_car_status_common(buf: &[u8], base: usize) -> Option<CarStatusSnapshot> {
+/// Shared layout up to offset 50 (identical in 2025 and 2026; 2026 inserts `m_ersHarvestLimitPerLap`
+/// at `+50`, shifting `m_ersDeployedThisLap` to `+54`).
+pub(crate) fn parse_car_status_common(
+    buf: &[u8],
+    base: usize,
+    is_2026: bool,
+) -> Option<CarStatusSnapshot> {
+    let (ers_harvest_limit_j, ers_deployed_this_lap_j) = if is_2026 {
+        (Some(read_f32(buf, base + 50)?), read_f32(buf, base + 54)?)
+    } else {
+        (None, read_f32(buf, base + 50)?)
+    };
     Some(CarStatusSnapshot {
+        fuel_mix: read_u8(buf, base + 2)?,
         front_brake_bias: read_u8(buf, base + 3)?,
         fuel_in_tank_kg: read_f32(buf, base + 5)?,
+        fuel_capacity_kg: read_f32(buf, base + 9)?,
         fuel_remaining_laps: read_f32(buf, base + 13)?,
         actual_tyre_compound: read_u8(buf, base + 25)?,
         visual_tyre_compound: read_u8(buf, base + 26)?,
         tyres_age_laps: read_u8(buf, base + 27)?,
         ers_store_energy_j: read_f32(buf, base + 37)?,
         ers_deploy_mode: read_u8(buf, base + 41)?,
+        ers_harvested_mguk_j: read_f32(buf, base + 42)?,
+        ers_harvested_mguh_j: read_f32(buf, base + 46)?,
+        ers_harvest_limit_j,
+        ers_deployed_this_lap_j,
     })
 }
 
@@ -386,6 +443,43 @@ pub fn parse_car_damage(
             read_f32(buf, base + 8)?,
             read_f32(buf, base + 12)?,
         ],
+        tyres_damage_pct: [
+            read_u8(buf, base + 16)?,
+            read_u8(buf, base + 17)?,
+            read_u8(buf, base + 18)?,
+            read_u8(buf, base + 19)?,
+        ],
+        brakes_damage_pct: [
+            read_u8(buf, base + 20)?,
+            read_u8(buf, base + 21)?,
+            read_u8(buf, base + 22)?,
+            read_u8(buf, base + 23)?,
+        ],
+        tyre_blisters_pct: [
+            read_u8(buf, base + 24)?,
+            read_u8(buf, base + 25)?,
+            read_u8(buf, base + 26)?,
+            read_u8(buf, base + 27)?,
+        ],
+        front_left_wing_damage_pct: read_u8(buf, base + 28)?,
+        front_right_wing_damage_pct: read_u8(buf, base + 29)?,
+        rear_wing_damage_pct: read_u8(buf, base + 30)?,
+        floor_damage_pct: read_u8(buf, base + 31)?,
+        diffuser_damage_pct: read_u8(buf, base + 32)?,
+        sidepod_damage_pct: read_u8(buf, base + 33)?,
+        drs_fault: read_u8(buf, base + 34)? != 0,
+        ers_fault: read_u8(buf, base + 35)? != 0,
+        gearbox_damage_pct: read_u8(buf, base + 36)?,
+        engine_damage_pct: read_u8(buf, base + 37)?,
+        // Exact official F1 25/26 byte order (+38..+43): MGU-H, ES, CE, ICE, MGU-K, TC.
+        engine_mguh_wear_pct: read_u8(buf, base + 38)?,
+        engine_es_wear_pct: read_u8(buf, base + 39)?,
+        engine_ce_wear_pct: read_u8(buf, base + 40)?,
+        engine_ice_wear_pct: read_u8(buf, base + 41)?,
+        engine_mguk_wear_pct: read_u8(buf, base + 42)?,
+        engine_tc_wear_pct: read_u8(buf, base + 43)?,
+        engine_blown: read_u8(buf, base + 44)? != 0,
+        engine_seized: read_u8(buf, base + 45)? != 0,
     })
 }
 

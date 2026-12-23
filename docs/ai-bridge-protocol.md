@@ -45,9 +45,9 @@
 
 ## 2. MCP Tools 与 Resources 一览
 
-### Tools
+### Tools（共 9 个）
 1. **`get_telemetry_summary`** (`{ recent_laps?: number }`)
-   返回当前赛道环境、完整 `CarSetupData`、进站/换胎/调校历史，以及最近 N 圈汇总（圈速、S1/S2/S3、四轮磨损及单圈磨损增量、全帧最高/平均胎芯温、油量、剩余油量圈数、ERS 电量/模式）。
+   返回当前赛道环境（含 SC/VSC/红旗累计次数 `num_*_periods`）、`race_position`（含对手 `laps_delta`、`result_status`）、`fuel_and_ers`（混油模式、油量/油箱上限、剩余圈数、ERS 百分比/模式/单圈释放与回收/2026 回收上限）、`car_damage`（四轮磨损/损伤/起泡/刹车损伤、六处空力面、DRS/ERS 故障、变速箱与六大 PU 磨损及爆缸/卡死状态）、完整 `CarSetupData`、进站/换胎/调校历史，以及最近 N 圈汇总（含单圈 `fuel_used_kg`、`ers_deployed_mj`、`ers_harvested_total_mj`、`ers_net_energy_mj` 与部署模式占比）。
 2. **`get_hotlap_csv`** (`{ lap_number?: number }`)
    返回降采样（默认 5Hz，支持 10Hz / 12m / 15m）单圈轨迹 CSV；不传 `lap_number` 返回当前选定的 `hotlap.csv`。
 3. **`list_recorded_laps`** (`{}`)
@@ -56,12 +56,14 @@
    手动指定某圈导出并覆盖 `latest/hotlap.csv`。
 5. **`propose_setup_change`** (`{ reason, apply_mode?, car_setup_patch?, pit_strategy_patch? }`)
    提交调校与/或进站策略变更，立即执行范围安全校验、计算与当前车上调校的逐项 Diff、在 Swofty 的 **AI Commands** 标签页高亮展示，并写入 `commands/command_queue.json`。
-6. **`get_command_status`** (`{}`)
-   查询指令队列状态、逐项 Diff 与 Phase 2 引擎内存桥接状态。
-7. **`get_radio_requests`** (`{ only_pending?: boolean }`)
-   拉取车手在 F1 25 游戏内按电台说话（`swofty::voice`）或按 MFD 快捷项发出的待处理问题。
-8. **`reply_to_radio`** (`{ request_id?, radio_reply, detailed_notes?, car_setup_patch?, pit_strategy_patch?, run_game_command? }`)
-   直接向 F1 25 车内电台回复简洁口播建议（自动经 Windows SAPI / 云端 TTS 合成 16-bit PCM WAV 播放），同时可选把调校建议推入 **AI Commands** 队列或触发原生电台命令（如 `"Box"`）。
+6. **`execute_mfd_command`** (`{ reason?, target_tyre_compound?, box_this_lap?, next_front_wing_action?, next_front_wing_value?, next_tyre_pressure_psi?, brake_bias_pct?, diff_on_throttle_pct?, diff_off_throttle_pct?, target_fuel_mix?, strategy_prompt_response?, run_game_commands?, radio_reply? }`)
+   直接向附加的原生 DLL 下发赛道实时 MFD（刹车平衡/差速器/燃油模式）与下一次进站指令（换胎/前翼/胎压/进站）；当自动策略播报正在进行且未开启 `auto_strategy_allow_mfd_actions` 时会被服务端拒绝。
+7. **`get_command_status`** (`{}`)
+   查询指令队列状态、逐项 Diff、DLL 执行日志与实时能力（`cars_live` / `fuel_mix` / `setup_queue` / 可用语音指令）。
+8. **`get_radio_requests`** (`{ only_pending?: boolean }`)
+   拉取车手在 F1 25 游戏内按电台说话（`swofty::voice`）、按 MFD 快捷项或由自动策略触发器（`source: "auto_strategy:*"`）生成的待处理请求。
+9. **`reply_to_radio`** (`{ request_id?, radio_reply, detailed_notes?, car_setup_patch?, pit_strategy_patch?, run_game_command?, run_game_commands? }`)
+   直接向 F1 25 车内电台回复简洁口播建议（自动经 Windows SAPI / 云端 TTS 合成 16-bit PCM WAV 播放），同时可选把调校建议推入 **AI Commands** 队列或触发原生电台命令。当目标为 `auto_strategy:*` 且未开启 `auto_strategy_allow_mfd_actions` 时，服务端强制降级为 `apply_mode: "manual"` 且不执行 MFD/进站动作。
 
 ### Resources
 - `f1://telemetry/summary` (`application/json`)
@@ -75,14 +77,15 @@
 
 便于脚本、Antigravity 辅助进程或自定义 Agent 直接访问：
 - `GET /api/v1/health`
-- `GET /api/v1/events` —— **SSE 实时事件流**（推送 `radio_request`、`radio_reply`、`lap_completed`）
+- `GET /api/v1/events` —— **SSE 实时事件流**（推送 `radio_request`、`radio_reply`、`lap_completed`、`auto_strategy_trigger`、`mfd_action_result`）
 - `GET /api/v1/summary`
 - `GET /api/v1/hotlap`（支持 `?lap=N`）
 - `GET /api/v1/laps`
 - `GET /api/v1/commands/status`
 - `POST /api/v1/commands`
+- `POST /api/v1/agy/reset`
 - `GET /api/v1/radio/requests` / `POST /api/v1/radio/ask` / `POST /api/v1/radio/reply`
-- `POST /api/v1/radio/heartbeat` / `POST /api/v1/radio/listen` / `GET /api/v1/radio/outbound` / `GET /api/v1/radio/clip/<id>`（供 `native/ai_engineer_radio.dll` 调用）
+- `POST /api/v1/radio/heartbeat` / `POST /api/v1/radio/listen` / `POST /api/v1/radio/action_result` / `GET /api/v1/radio/outbound` / `GET /api/v1/radio/clip/<id>`（供 `native/ai_engineer_radio.dll` 调用）
 
 ---
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.2.1).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.4.0).
 // Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
 // and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
 // next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
@@ -56,7 +56,7 @@ SWOFTY_SETTING(bool, enable_live_mfd_control, true);
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.3.3";
+constexpr const char *DLL_VERSION = "0.4.0";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
@@ -224,7 +224,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.2.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.4.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;
@@ -277,8 +277,22 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
     return res;
 }
 
+std::string sanitize_clip_id(std::string_view raw)
+{
+    std::string out;
+    out.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (std::isalnum(c) || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
 void prune_old_radio_clips(const std::filesystem::path &radio_dir)
 {
+    if (rd::available() && rd::pending() > 0)
+        return;
     std::error_code ec;
     std::vector<std::filesystem::directory_entry> wavs;
     for (const auto &entry : std::filesystem::directory_iterator(radio_dir, ec)) {
@@ -286,12 +300,12 @@ void prune_old_radio_clips(const std::filesystem::path &radio_dir)
             wavs.push_back(entry);
         }
     }
-    if (wavs.size() <= 8)
+    if (wavs.size() <= 16)
         return;
     std::sort(wavs.begin(), wavs.end(), [&](const auto &a, const auto &b) {
         return a.last_write_time(ec) < b.last_write_time(ec);
     });
-    for (size_t i = 0; i + 8 < wavs.size(); ++i) {
+    for (size_t i = 0; i + 16 < wavs.size(); ++i) {
         std::filesystem::remove(wavs[i].path(), ec);
     }
 }
@@ -752,15 +766,17 @@ void poll_outbound_radio()
     std::string legacy_cmd(val["run_game_command"].as_string(""));
 
     if (enable_radio_playback.get() && !text.empty()) {
+        std::string safe_id = sanitize_clip_id(id_str);
         std::string rel_audio;
-        if (has_audio && !id_str.empty() && !g_addon_dir.empty()) {
-            std::wstring clip_path = L"/api/v1/radio/clip/" + std::wstring(id_str.begin(), id_str.end());
+        if (has_audio && !safe_id.empty() && !g_addon_dir.empty()) {
+            std::wstring clip_path =
+                L"/api/v1/radio/clip/" + std::wstring(safe_id.begin(), safe_id.end());
             HttpResponse wav = localhost_http(L"GET", clip_path, "", 4000);
             if (wav.status == 200 && wav.body.size() > 44) {
                 std::error_code ec;
                 auto radio_dir = g_addon_dir / "radio";
                 std::filesystem::create_directories(radio_dir, ec);
-                std::string fname = "reply_" + id_str + ".wav";
+                std::string fname = "reply_" + safe_id + ".wav";
                 auto full_path = radio_dir / fname;
                 std::ofstream out(full_path, std::ios::binary | std::ios::trunc);
                 if (out) {
@@ -773,9 +789,15 @@ void poll_outbound_radio()
         }
 
         if (rd::available()) {
+            uint8_t resolved_vehicle = 0;
+            if (vehicle_idx >= 0 && vehicle_idx <= 21) {
+                resolved_vehicle = static_cast<uint8_t>(vehicle_idx);
+            } else if (auto car_opt = find_player_car(); car_opt && car_opt->index() <= 21) {
+                resolved_vehicle = static_cast<uint8_t>(car_opt->index());
+            }
             rd::Message msg;
             msg.text = text;
-            msg.vehicle = static_cast<uint8_t>(vehicle_idx >= 0 && vehicle_idx <= 21 ? vehicle_idx : 0);
+            msg.vehicle = resolved_vehicle;
             msg.role = rd::Role::engineer;
             msg.category = rd::Category::strategy;
             msg.audio = rel_audio;
@@ -844,20 +866,18 @@ void send_heartbeat()
     localhost_http(L"POST", L"/api/v1/radio/heartbeat", hb, 1000);
 }
 
-void worker_loop()
+// Dedicated task worker so long-running STT (up to 15s) never stalls heartbeats or outbound radio polling.
+void task_worker_loop()
 {
-    auto last_hb = std::chrono::steady_clock::now() - std::chrono::seconds(10);
-    auto last_poll = std::chrono::steady_clock::now();
-
-    while (g_running.load()) {
+    while (g_running.load(std::memory_order_acquire)) {
         WorkerTask next;
         bool has_task = false;
         {
             std::unique_lock<std::mutex> lock(g_mu);
             g_cv.wait_for(lock, std::chrono::milliseconds(200), [] {
-                return !g_tasks.empty() || !g_running.load();
+                return !g_tasks.empty() || !g_running.load(std::memory_order_acquire);
             });
-            if (!g_running.load())
+            if (!g_running.load(std::memory_order_acquire))
                 break;
             if (!g_tasks.empty()) {
                 next = std::move(g_tasks.front());
@@ -868,23 +888,45 @@ void worker_loop()
 
         if (has_task) {
             process_task(next);
-            continue;
         }
+    }
+}
 
+void poll_worker_loop()
+{
+    auto last_hb = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    auto last_poll = std::chrono::steady_clock::now();
+
+    while (g_running.load(std::memory_order_acquire)) {
         auto now = std::chrono::steady_clock::now();
         if (now - last_hb >= std::chrono::seconds(4)) {
             last_hb = now;
             send_heartbeat();
         }
-
         if (now - last_poll >= std::chrono::milliseconds(300)) {
             last_poll = now;
             poll_outbound_radio();
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
 
 } // namespace
+
+BOOL APIENTRY DllMain(HMODULE, DWORD ul_reason_for_call, LPVOID lpReserved)
+{
+    if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        g_running.store(false, std::memory_order_release);
+        if (lpReserved == nullptr) {
+            g_cv.notify_all();
+            if (g_frame_token != 0 && ev::available()) {
+                ev::unsubscribe(g_frame_token);
+                g_frame_token = 0;
+            }
+        }
+    }
+    return TRUE;
+}
 
 SWOFTY_ON_LOAD
 {
@@ -973,7 +1015,8 @@ SWOFTY_ON_LOAD
     }
 
     if (!g_running.exchange(true)) {
-        std::thread(worker_loop).detach();
+        std::thread(task_worker_loop).detach();
+        std::thread(poll_worker_loop).detach();
     }
 }
 
