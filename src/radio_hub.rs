@@ -621,3 +621,27 @@ pub fn sanitize_for_radio(raw: &str) -> String {
     }
     trimmed[..end].trim_end().to_string()
 }
+
+/// Sanitize spoken reply text for TTS synthesis without truncating at Swofty's 240-byte subtitle limit.
+pub fn sanitize_for_tts(raw: &str, max_chars: usize) -> String {
+    let mut clean = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            if !clean.ends_with(' ') && !clean.is_empty() {
+                clean.push(' ');
+            }
+        } else if !ch.is_control() {
+            clean.push(ch);
+        }
+    }
+    let trimmed = clean.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed
+        .chars()
+        .take(max_chars)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}

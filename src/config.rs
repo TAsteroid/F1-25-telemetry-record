@@ -127,6 +127,50 @@ impl EngineerMode {
     }
 }
 
+/// Customizable speaking style for the AI Race Engineer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineerStyle {
+    /// Ultra-concise pit-wall radio: essential state + required action only.
+    Terse,
+    /// Technical style: action plus concise telemetry reasoning.
+    Technical,
+    /// Friendly conversational race engineer with more context and encouragement.
+    Friendly,
+    /// Fully custom persona driven by `engineer_custom_style_prompt`.
+    Custom,
+}
+
+impl EngineerStyle {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Terse => "terse",
+            Self::Technical => "technical",
+            Self::Friendly => "friendly",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Terse => "Terse / Crisp (Status + Action Only)",
+            Self::Technical => "Technical (Brief Analysis + Action)",
+            Self::Friendly => "Friendly / Conversational (Warm, More Detail)",
+            Self::Custom => "Custom Persona (Use Custom Style Prompt)",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "terse" => Some(Self::Terse),
+            "technical" => Some(Self::Technical),
+            "friendly" => Some(Self::Friendly),
+            "custom" => Some(Self::Custom),
+            _ => None,
+        }
+    }
+}
+
 /// Speech-to-Text provider used when the player presses F1 25's Talk key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -220,6 +264,10 @@ pub struct AddonConfig {
     pub engineer_mode: EngineerMode,
     /// Preferred reply language (`zh` or `en`).
     pub engineer_language: String,
+    /// Speaking style preset for the AI Race Engineer (`terse` | `technical` | `friendly` | `custom`).
+    pub engineer_style: EngineerStyle,
+    /// Optional custom persona / tone instructions appended to preset (or sole guide in `custom` mode).
+    pub engineer_custom_style_prompt: String,
     /// OpenAI-compatible chat completions base URL (default DeepSeek: `https://api.deepseek.com/v1`).
     pub llm_base_url: String,
     /// API key for DeepSeek / OpenAI-compatible LLM (stored locally in config.json only).
@@ -240,6 +288,8 @@ pub struct AddonConfig {
 
     /// Text-to-Speech backend for playing AI replies back over F1 25 team radio.
     pub tts_provider: TtsProvider,
+    /// Speech rate for local Windows SAPI TTS (`-5..=6`, default `1`).
+    pub tts_rate: i8,
     /// Optional OpenAI-compatible TTS base URL.
     pub tts_base_url: String,
     /// Optional API key for cloud TTS.
@@ -273,6 +323,8 @@ pub struct AddonConfig {
     pub auto_strategy_on_damage: bool,
     /// Damage delta threshold in percentage points (`1..=50`).
     pub auto_strategy_damage_threshold_pct: u8,
+    /// Sliding-window debounce delay in seconds after the last non-terminal damage hit (`0..=15`, default `5`).
+    pub auto_strategy_damage_debounce_s: u8,
     /// Trigger once when entering the final N laps.
     pub auto_strategy_on_final_laps: bool,
     /// Remaining laps threshold for final-laps briefing (`1..=20`).
@@ -297,6 +349,8 @@ impl Default for AddonConfig {
 
             engineer_mode: EngineerMode::Both,
             engineer_language: "zh".to_string(),
+            engineer_style: EngineerStyle::Terse,
+            engineer_custom_style_prompt: String::new(),
             llm_base_url: "https://api.deepseek.com/v1".to_string(),
             llm_api_key: String::new(),
             llm_model: "deepseek-chat".to_string(),
@@ -308,6 +362,7 @@ impl Default for AddonConfig {
             whisper_cli_cmd: String::new(),
 
             tts_provider: TtsProvider::WindowsSapi,
+            tts_rate: 1,
             tts_base_url: String::new(),
             tts_api_key: String::new(),
             tts_model: "tts-1".to_string(),
@@ -325,6 +380,7 @@ impl Default for AddonConfig {
             auto_strategy_on_red_flag: true,
             auto_strategy_on_damage: true,
             auto_strategy_damage_threshold_pct: 10,
+            auto_strategy_damage_debounce_s: 5,
             auto_strategy_on_final_laps: true,
             auto_strategy_final_laps_count: 5,
             auto_strategy_allow_mfd_actions: false,
@@ -393,10 +449,17 @@ impl AddonConfig {
         if self.engineer_language != "en" {
             self.engineer_language = "zh".to_string();
         }
+        self.engineer_custom_style_prompt = self
+            .engineer_custom_style_prompt
+            .trim()
+            .chars()
+            .take(600)
+            .collect();
         self.stt_base_url = self.stt_base_url.trim().trim_end_matches('/').to_string();
         self.stt_api_key = self.stt_api_key.trim().to_string();
         self.stt_model = self.stt_model.trim().to_string();
         self.whisper_cli_cmd = self.whisper_cli_cmd.trim().to_string();
+        self.tts_rate = self.tts_rate.clamp(-5, 6);
         self.tts_base_url = self.tts_base_url.trim().trim_end_matches('/').to_string();
         self.tts_api_key = self.tts_api_key.trim().to_string();
         self.tts_model = self.tts_model.trim().to_string();
@@ -423,7 +486,43 @@ impl AddonConfig {
         self.auto_strategy_lap_interval = self.auto_strategy_lap_interval.min(50);
         self.auto_strategy_damage_threshold_pct =
             self.auto_strategy_damage_threshold_pct.clamp(1, 50);
+        self.auto_strategy_damage_debounce_s = self.auto_strategy_damage_debounce_s.min(15);
         self.auto_strategy_final_laps_count = self.auto_strategy_final_laps_count.clamp(1, 20);
+    }
+
+    /// Build a unified style & length instruction shared by `agy` CLI, DeepSeek/OpenAI API, and MCP clients.
+    pub fn engineer_style_instruction(&self) -> String {
+        let custom = self.engineer_custom_style_prompt.trim();
+        let is_en = self.engineer_language == "en";
+        let effective_style = match self.engineer_style {
+            EngineerStyle::Custom if custom.is_empty() => EngineerStyle::Technical,
+            other => other,
+        };
+
+        let mut base = if is_en {
+            match effective_style {
+                EngineerStyle::Terse => "Respond in ultra-concise English F1 pit-wall radio style (~10-25 words, <= 120 chars, no newlines): essential status and immediate action only.".to_string(),
+                EngineerStyle::Technical => "Respond in technical English F1 race-engineer radio style (~25-45 words, <= 240 chars, no newlines): give the required action plus brief telemetry reasoning (tyre temps/hot PSI/wear, ERS net energy, spare sets, or rival pace).".to_string(),
+                EngineerStyle::Friendly => "Respond in a warm, encouraging, conversational English F1 race-engineer style (~35-60 words, <= 320 chars, no newlines, under 25s spoken): include supportive coaching, context, and clear pacing guidance.".to_string(),
+                EngineerStyle::Custom => format!("Respond in English F1 team radio style (no newlines, under 25s spoken) following this custom persona: {custom}"),
+            }
+        } else {
+            match effective_style {
+                EngineerStyle::Terse => "请用最干练简短的中文 F1 比赛工程师电台口吻回复（约 20-45 汉字，禁止换行）：只报最关键的现况与车手现在需要执行的动作，不废话。".to_string(),
+                EngineerStyle::Technical => "请用偏技术型的中文 F1 比赛工程师电台口吻回复（约 60-110 汉字，禁止换行）：给出明确操作，并简要附上遥测依据（如胎温/热胎压/磨耗、ERS 净能耗、备胎寿命或对手圈速差）。".to_string(),
+                EngineerStyle::Friendly => "请用亲和、鼓励且自然健谈的中文 F1 比赛工程师口吻回复（约 80-150 汉字，禁止换行，控制在 25 秒口播内）：多一些局势解读、情绪鼓励和节奏提醒，像真实车队搭档一样沟通。".to_string(),
+                EngineerStyle::Custom => format!("请用中文 F1 车队电台口吻回复（禁止换行，控制在 25 秒口播内），严格遵循以下自定义风格/人设：{custom}"),
+            }
+        };
+
+        if effective_style != EngineerStyle::Custom && !custom.is_empty() {
+            if is_en {
+                base.push_str(&format!(" Additional style/persona notes: {custom}"));
+            } else {
+                base.push_str(&format!(" 额外风格/人设要求：{custom}"));
+            }
+        }
+        base
     }
 
     /// Resolve the active export root directory (custom path if set, else `<data_dir>/exports`).

@@ -53,11 +53,7 @@ pub fn query_engineer_llm(
         available_voice_commands.join(", ")
     };
 
-    let lang_instruction = if config.engineer_language == "en" {
-        "Respond in concise English F1 race-engineer radio style."
-    } else {
-        "请用简明专业的中文 F1 比赛工程师电台口吻回复（radio_reply 控制在 60 个汉字以内，适合语音播报；detailed_notes 可写详细弯道与策略分析）。"
-    };
+    let style_instruction = config.engineer_style_instruction();
 
     let action_instruction = if allow_mfd_actions {
         concat!(
@@ -80,10 +76,10 @@ pub fn query_engineer_llm(
             "active CarSetupData, and recent_laps with S1/S2/S3, tyre wear delta, max/avg core temps, fuel_used_kg, ",
             "ers_deployed_mj, ers_harvested_total_mj, ers_net_energy_mj (+ charge, - drain), ers_deploy_mode_pct) and hotlap trace (including hot tyre_psi_*).\n",
             "{action_instruction}\n",
-            "{lang}\n",
+            "{style_instruction}\n",
             "Return ONLY a single valid JSON object (no markdown fences) with this schema:\n",
             "{{\n",
-            "  \"radio_reply\": \"concise spoken team radio reply (<= 220 UTF-8 bytes, no newlines)\",\n",
+            "  \"radio_reply\": \"spoken team radio reply following the requested style & length above (no newlines; in-game subtitle auto-truncates to 240 UTF-8 bytes)\",\n",
             "  \"detailed_notes\": \"concise multi-point technical breakdown\",\n",
             "  \"car_setup_patch\": null or partial object with any of: front_wing(0-50), rear_wing(0-50), on_throttle_diff_pct(10-100), off_throttle_diff_pct(10-100), front_camber(-4.5..0), rear_camber(-3..0), front_toe(-0.5..0.5), rear_toe(-0.5..0.5), front_suspension(1-41), rear_suspension(1-41), front_anti_roll_bar(1-41), rear_anti_roll_bar(1-41), front_ride_height(1-60), rear_ride_height(1-60), brake_pressure_pct(80-100), brake_bias_pct(50-70), engine_braking_pct(50-100), tyre_pressure_psi({{rl,rr,fl,fr}} 18-32),\n",
             "  \"pit_strategy_patch\": null or {{next_tyre_pressure_psi, next_front_wing_value, next_front_wing_action, target_tyre_compound, target_ers_deploy_mode, target_fuel_mix, brake_bias_pct, diff_on_throttle_pct, diff_off_throttle_pct, box_this_lap, strategy_prompt_response}},\n",
@@ -91,7 +87,7 @@ pub fn query_engineer_llm(
             "}}"
         ),
         action_instruction = action_instruction,
-        lang = lang_instruction
+        style_instruction = style_instruction
     );
 
     let user_prompt = format!(

@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 
 use crate::agy_cli::probe_agy_cli;
 use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
-use crate::config::{EngineerMode, HotlapSelectionMode, SamplingMode, SttProvider, TtsProvider};
+use crate::config::{
+    EngineerMode, EngineerStyle, HotlapSelectionMode, SamplingMode, SttProvider, TtsProvider,
+};
 use crate::exporter::{export_telemetry, write_mcp_config_example};
 use crate::protocol::types::{
     actual_tyre_compound_name, ers_deploy_mode_name_for_format, forecast_accuracy_name,
@@ -1214,6 +1216,29 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                             }
                         },
                         {
+                            "select": {
+                                "id": "engineer_style",
+                                "label": "Radio Reply Style",
+                                "value": cfg.engineer_style.as_str(),
+                                "options": [
+                                    { "value": "terse", "label": EngineerStyle::Terse.label() },
+                                    { "value": "technical", "label": EngineerStyle::Technical.label() },
+                                    { "value": "friendly", "label": EngineerStyle::Friendly.label() },
+                                    { "value": "custom", "label": EngineerStyle::Custom.label() }
+                                ],
+                                "help": "Controls response length and tone across agy CLI, DeepSeek API, and MCP. TTS speaks full reply; game subtitles auto-cap at 240B."
+                            }
+                        },
+                        {
+                            "text": {
+                                "id": "engineer_custom_style_prompt",
+                                "label": "Custom Style / Persona Prompt (Optional)",
+                                "value": cfg.engineer_custom_style_prompt,
+                                "placeholder": "e.g. Call me Boss; always report gap to car ahead & tyre core temps.",
+                                "help": "Appended to presets, or used as the full style instruction in Custom mode (max 600 chars)."
+                            }
+                        },
+                        {
                             "text": {
                                 "id": "agy_cli_path",
                                 "label": "Antigravity CLI Executable (`agy`)",
@@ -1346,6 +1371,23 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                             }
                         },
                         {
+                            "select": {
+                                "id": "tts_rate",
+                                "label": "Windows SAPI Speech Rate",
+                                "value": cfg.tts_rate.to_string(),
+                                "options": [
+                                    { "value": "-2", "label": "Slow (-2 · Calm)" },
+                                    { "value": "-1", "label": "Slightly Slow (-1)" },
+                                    { "value": "0", "label": "Normal (0 · Standard)" },
+                                    { "value": "1", "label": "Brisk (+1 · Default)" },
+                                    { "value": "2", "label": "Fast (+2 · Race Pace)" },
+                                    { "value": "3", "label": "Very Fast (+3 · Rapid)" },
+                                    { "value": "4", "label": "Ultra Fast (+4)" }
+                                ],
+                                "help": "Applies to offline Windows SAPI voice playback (cloud TTS deferred)."
+                            }
+                        },
+                        {
                             "text": {
                                 "id": "tts_base_url",
                                 "label": "Cloud TTS Base URL (if API mode)",
@@ -1385,7 +1427,7 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
 
     let auto_strategy_card = json!({
         "card": {
-            "title": "Auto Race Strategy Briefings (v0.4.0)",
+            "title": "Auto Race Strategy Briefings (v0.4.0+)",
             "blocks": [{
                 "form": {
                     "id": "auto_strategy_settings_form",
@@ -1442,7 +1484,19 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                                 "max": 50,
                                 "step": 1,
                                 "unit": "%",
-                                "help": "Minimum aero/tyre damage jump (%) to trigger an incident briefing (15s cooldown)."
+                                "help": "Minimum aero/tyre damage jump (%) to start or extend a damage incident burst (15s post-fire cooldown)."
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "auto_strategy_damage_debounce_s",
+                                "label": "Damage Debounce Delay (0 = instant)",
+                                "value": cfg.auto_strategy_damage_debounce_s,
+                                "min": 0,
+                                "max": 15,
+                                "step": 1,
+                                "unit": "s",
+                                "help": "Wait N seconds after the last non-terminal damage hit (resets on new hits, max 3× wait) so multi-impact crashes send one final summary."
                             }
                         },
                         {
@@ -1550,7 +1604,8 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
 
     let mut status_facts = vec![
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
-        json!({ "label": "Auto Race Strategy", "value": auto_strat_summary }),
+        json!({ "label": "Reply Style / SAPI Rate", "value": format!("{} ({}) · rate {:+}", cfg.engineer_style.as_str(), cfg.engineer_language, cfg.tts_rate) }),
+        json!({ "label": "Auto Race Strategy", "value": format!("{auto_strat_summary} · Dmg Debounce {}s", cfg.auto_strategy_damage_debounce_s) }),
         json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), cfg.tts_provider.as_str()) }),
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
         json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
@@ -1731,6 +1786,14 @@ fn apply_ai_voice_settings_submit(
     if let Some(s) = values["engineer_language"].as_str() {
         cfg.engineer_language = s.to_string();
     }
+    if let Some(s) = values["engineer_style"].as_str()
+        && let Some(style) = EngineerStyle::from_str_opt(s)
+    {
+        cfg.engineer_style = style;
+    }
+    if let Some(s) = values["engineer_custom_style_prompt"].as_str() {
+        cfg.engineer_custom_style_prompt = s.to_string();
+    }
     if let Some(s) = values["agy_cli_path"].as_str() {
         cfg.agy_cli_path = s.to_string();
     }
@@ -1776,6 +1839,13 @@ fn apply_ai_voice_settings_submit(
         && let Some(p) = TtsProvider::from_str_opt(s)
     {
         cfg.tts_provider = p;
+    }
+    if let Some(rate) = values["tts_rate"]
+        .as_str()
+        .and_then(|s| s.parse::<i8>().ok())
+        .or_else(|| values["tts_rate"].as_i64().map(|n| n.clamp(-5, 6) as i8))
+    {
+        cfg.tts_rate = rate.clamp(-5, 6);
     }
     if let Some(s) = values["tts_base_url"].as_str() {
         cfg.tts_base_url = s.to_string();
@@ -1832,6 +1902,9 @@ fn apply_auto_strategy_settings_submit(
     }
     if let Some(n) = json_as_u64(&values["auto_strategy_damage_threshold_pct"]) {
         cfg.auto_strategy_damage_threshold_pct = n.clamp(1, 50) as u8;
+    }
+    if let Some(n) = json_as_u64(&values["auto_strategy_damage_debounce_s"]) {
+        cfg.auto_strategy_damage_debounce_s = n.clamp(0, 15) as u8;
     }
     if let Some(b) = values["auto_strategy_on_final_laps"].as_bool() {
         cfg.auto_strategy_on_final_laps = b;

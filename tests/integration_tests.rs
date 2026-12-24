@@ -2636,6 +2636,7 @@ fn auto_strategy_triggers_on_interval_sc_red_flag_damage_and_final_laps() {
     // 5. CarDamage: aero jump, dedup, repair reset, 15s cooldown (no baseline advance while suppressed),
     // gradual tyre dmg non-trigger vs spike/puncture, DRS/ERS fault, FLBK reset, finished/DNF vs terminal.
     cfg.auto_strategy_damage_threshold_pct = 10;
+    cfg.auto_strategy_damage_debounce_s = 0;
     let mut t_d = TelemetryTracker::new();
     t_d.ingest(
         decode_packet(&build_session_packet_ext(
@@ -3756,5 +3757,559 @@ fn decodes_live_tyres_hot_psi_and_tyre_sets_for_2025_and_2026() {
     assert!(t_guard.tracker.latest_tyre_sets.is_none());
 
     drop(t_guard);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn damage_debounce_merges_multi_impact_and_custom_engineer_style_and_rate() {
+    use f1_ai_engineer::agy_cli::build_agy_radio_prompt;
+    use f1_ai_engineer::config::{EngineerMode, EngineerStyle, TtsProvider};
+    use f1_ai_engineer::mcp::handle_mcp_request;
+    use f1_ai_engineer::radio_hub::{RadioHub, sanitize_for_radio, sanitize_for_tts};
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+    use f1_ai_engineer::tracker::AutoStrategyTrigger;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Default config & backward-compatible legacy JSON deserialization.
+    let legacy: AddonConfig = serde_json::from_str(r#"{"udp_port":20777}"#).unwrap();
+    assert_eq!(legacy.engineer_style, EngineerStyle::Terse);
+    assert_eq!(legacy.engineer_custom_style_prompt, "");
+    assert_eq!(legacy.tts_rate, 1);
+    assert_eq!(legacy.auto_strategy_damage_debounce_s, 5);
+
+    // 2. 5s sliding-window damage debounce with timer reset & final summary.
+    let mut cfg = AddonConfig {
+        auto_strategy_enabled: true,
+        auto_strategy_on_damage: true,
+        auto_strategy_on_safety_car: true,
+        auto_strategy_damage_threshold_pct: 10,
+        auto_strategy_damage_debounce_s: 5,
+        ..AddonConfig::default()
+    };
+    let uid = 9501u64;
+    let mut t = TelemetryTracker::new();
+    t.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, uid, 0.5, 1, 15, 25, 0, false, 0, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025, uid, 1.0, 1, 0, 3, 150.0, 20_000, 1, 2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    // Cold-start clean baseline.
+    assert!(
+        t.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                uid,
+                2.0,
+                2,
+                0,
+                DamageSpec::default()
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // Hit 1 at t=10.0s: FL wing 15% -> queued, does NOT fire immediately.
+    assert!(
+        t.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                uid,
+                10.0,
+                10,
+                0,
+                DamageSpec {
+                    fl_wing: 15,
+                    tyres_dmg: [12, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // 10Hz repeated static packets (t=10.1..=12.5s) must NOT reset timer or fire.
+    for step in 1..=25u32 {
+        let tr = t.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                uid,
+                10.0 + step as f32 * 0.1,
+                10 + step,
+                0,
+                DamageSpec {
+                    fl_wing: 15,
+                    tyres_dmg: [12, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg,
+        );
+        assert!(tr.auto_strategy.is_none());
+    }
+
+    // Hit 2 at t=13.0s: Rear wing +25% + RL puncture 100% -> resets timer to t=18.0s.
+    assert!(
+        t.ingest(
+            decode_packet(&build_full_damage_packet(
+                2025,
+                uid,
+                13.0,
+                40,
+                0,
+                DamageSpec {
+                    fl_wing: 15,
+                    rear_wing: 25,
+                    tyres_dmg: [100, 0, 0, 0],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // At t=16.0s (6s after Hit 1, only 3s after Hit 2): still MUST NOT fire.
+    assert!(
+        t.ingest(
+            decode_packet(&build_motion_packet(2025, uid, 16.0, 50, 0, 1.0, 0.5)).unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // At t=18.0s (5s after Hit 2): flushes ONCE via Motion packet with full merged detail & final damage.
+    let tr_flush = t.ingest(
+        decode_packet(&build_motion_packet(2025, uid, 18.0, 60, 0, 0.8, 0.2)).unwrap(),
+        &cfg,
+    );
+    match tr_flush.auto_strategy {
+        Some(AutoStrategyTrigger::CarDamage {
+            ref detail,
+            terminal,
+            ..
+        }) => {
+            assert!(!terminal);
+            assert!(detail.contains("FL wing 15% (+15%)"), "detail={detail}");
+            assert!(detail.contains("Rear wing 25% (+25%)"), "detail={detail}");
+            assert!(
+                detail.contains("RL tyre puncture (100%)"),
+                "detail={detail}"
+            );
+        }
+        other => panic!("expected merged CarDamage at t=18.0s, got {other:?}"),
+    }
+    let summary_after = t.build_summary(&cfg, None);
+    let cd = summary_after.car_damage.as_ref().unwrap();
+    assert_eq!(cd.aero.front_left_wing_pct, 15);
+    assert_eq!(cd.aero.rear_wing_pct, 25);
+    assert_eq!(cd.tyres_damage_pct.rl, 100);
+
+    // No duplicate trigger on subsequent packets.
+    assert!(
+        t.ingest(
+            decode_packet(&build_motion_packet(2025, uid, 19.0, 61, 0, 0.8, 0.2)).unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // 3. Edge case: Flashback cancels pending damage & restores pre-burst baseline.
+    t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid,
+            40.0,
+            100,
+            0,
+            DamageSpec {
+                fl_wing: 30,
+                rear_wing: 25,
+                tyres_dmg: [100, 0, 0, 0],
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let mut flbk = [0u8; 8];
+    flbk[0..4].copy_from_slice(&90u32.to_le_bytes());
+    flbk[4..8].copy_from_slice(&38.0f32.to_le_bytes());
+    t.ingest(
+        decode_packet(&build_event_packet(2025, uid, 41.0, 101, b"FLBK", &flbk)).unwrap(),
+        &cfg,
+    );
+    assert!(
+        t.ingest(
+            decode_packet(&build_motion_packet(2025, uid, 48.0, 102, 0, 0.0, 0.0)).unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // 4. Edge case: Pit repair rollback cancels pending damage.
+    t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid,
+            50.0,
+            110,
+            0,
+            DamageSpec {
+                fl_wing: 30,
+                rear_wing: 25,
+                tyres_dmg: [100, 0, 0, 0],
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid,
+            51.0,
+            111,
+            0,
+            DamageSpec::default(),
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(
+        t.ingest(
+            decode_packet(&build_motion_packet(2025, uid, 58.0, 112, 0, 0.0, 0.0)).unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // 5. Edge case: Safety Car absorbs pending damage (no second damage briefing at +5s).
+    t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid,
+            60.0,
+            120,
+            0,
+            DamageSpec {
+                fr_wing: 20,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let tr_sc = t.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025, uid, 61.0, 121, 15, 25, 1, false, 1, 0, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_sc.auto_strategy,
+        Some(AutoStrategyTrigger::SafetyCar { is_vsc: false, .. })
+    ));
+    assert!(
+        t.ingest(
+            decode_packet(&build_motion_packet(2025, uid, 70.0, 125, 0, 0.0, 0.0)).unwrap(),
+            &cfg
+        )
+        .auto_strategy
+        .is_none()
+    );
+
+    // 6. Edge case: Terminal engine_blown fires IMMEDIATELY merging pending burst.
+    t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid,
+            90.0,
+            130,
+            0,
+            DamageSpec {
+                fr_wing: 20,
+                sidepod: 18,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let tr_term = t.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid,
+            91.0,
+            131,
+            0,
+            DamageSpec {
+                fr_wing: 20,
+                sidepod: 18,
+                blown: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    match tr_term.auto_strategy {
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: true,
+            ref detail,
+            ..
+        }) => {
+            assert!(detail.contains("Sidepod 18%"), "detail={detail}");
+            assert!(detail.contains("Engine blown"), "detail={detail}");
+        }
+        other => panic!("expected immediate terminal CarDamage, got {other:?}"),
+    }
+
+    // 7. Edge case: Anti-starvation cap (3 * 5s = 15s) flushes continuous impacts.
+    let mut t_cap = TelemetryTracker::new();
+    t_cap.ingest(
+        decode_packet(&build_session_packet_ext(
+            2025,
+            uid + 1,
+            0.5,
+            1,
+            15,
+            25,
+            0,
+            false,
+            0,
+            0,
+            0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t_cap.ingest(
+        decode_packet(&build_lap_packet_ext(
+            2025,
+            uid + 1,
+            1.0,
+            1,
+            0,
+            3,
+            150.0,
+            20_000,
+            1,
+            2,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    t_cap.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid + 1,
+            2.0,
+            2,
+            0,
+            DamageSpec::default(),
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(
+        t_cap
+            .ingest(
+                decode_packet(&build_full_damage_packet(
+                    2025,
+                    uid + 1,
+                    10.0,
+                    10,
+                    0,
+                    DamageSpec {
+                        fl_wing: 12,
+                        ..Default::default()
+                    },
+                ))
+                .unwrap(),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+    for (idx, ts) in [14.0f32, 18.0, 22.0].iter().enumerate() {
+        let dmg = DamageSpec {
+            fl_wing: 12 + (idx as u8 + 1) * 12,
+            ..Default::default()
+        };
+        assert!(
+            t_cap
+                .ingest(
+                    decode_packet(&build_full_damage_packet(
+                        2025,
+                        uid + 1,
+                        *ts,
+                        11 + idx as u32,
+                        0,
+                        dmg
+                    ))
+                    .unwrap(),
+                    &cfg
+                )
+                .auto_strategy
+                .is_none()
+        );
+    }
+    let tr_cap = t_cap.ingest(
+        decode_packet(&build_full_damage_packet(
+            2025,
+            uid + 1,
+            25.0,
+            20,
+            0,
+            DamageSpec {
+                fl_wing: 60,
+                ..Default::default()
+            },
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(matches!(
+        tr_cap.auto_strategy,
+        Some(AutoStrategyTrigger::CarDamage {
+            terminal: false,
+            ref detail,
+            ..
+        }) if detail.contains("FL wing 60% (+60%)")
+    ));
+
+    // 8. Engineer styles, sanitize_for_tts vs 240B subtitle cap, MCP metadata, and Settings UI submit.
+    cfg.engineer_style = EngineerStyle::Friendly;
+    cfg.engineer_custom_style_prompt = "叫我车手老板".to_string();
+    cfg.tts_rate = 2;
+    let prompt_zh =
+        build_agy_radio_prompt(&cfg, "r1", "voice", "现在什么情况", &summary_after, false);
+    assert!(prompt_zh.contains("亲和"));
+    assert!(prompt_zh.contains("叫我车手老板"));
+
+    cfg.engineer_language = "en".to_string();
+    cfg.engineer_style = EngineerStyle::Technical;
+    let prompt_en = build_agy_radio_prompt(&cfg, "r2", "voice", "status?", &summary_after, false);
+    assert!(prompt_en.contains("technical English"));
+    assert!(prompt_en.contains("叫我车手老板"));
+
+    cfg.engineer_style = EngineerStyle::Custom;
+    cfg.engineer_custom_style_prompt = "Speak like Bono".to_string();
+    assert!(cfg.engineer_style_instruction().contains("Speak like Bono"));
+
+    // Long Chinese text (> 240 UTF-8 bytes) stays intact for TTS while subtitle truncates safely to <= 240B.
+    let long_zh = "左前胎目前磨损达到百分之六十五，胎芯温度偏高到一百零八度，而且后车正在以每圈零点四秒的速度追近，建议你在本圈末尾准时进站换上全新的中性胎并保持冷静节奏，进站后注意限速八十公里，出站前两圈小心冷胎打滑。";
+    assert!(long_zh.len() > 240);
+    assert_eq!(sanitize_for_tts(long_zh, 260), long_zh);
+    let sub = sanitize_for_radio(long_zh);
+    assert!(sub.len() <= 240);
+
+    let mut hub = RadioHub::new();
+    let out_item = hub.enqueue_standalone_radio(
+        "test",
+        long_zh.to_string(),
+        None,
+        0,
+        None,
+        Default::default(),
+    );
+    assert!(out_item.text.len() <= 240);
+
+    let tmp_dir = temp_dir("ui_style_debounce");
+    let shared = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.join("data"),
+        tmp_dir.join("cache"),
+        AddonConfig {
+            engineer_mode: EngineerMode::McpOnly,
+            tts_provider: TtsProvider::TextOnly,
+            engineer_style: EngineerStyle::Technical,
+            engineer_custom_style_prompt: "Focus on tyre deltas".to_string(),
+            tts_rate: 3,
+            auto_strategy_damage_debounce_s: 7,
+            ..AddonConfig::default()
+        },
+    )));
+    let mcp_req = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": { "name": "get_radio_requests", "arguments": {} }
+        }),
+        &shared,
+    )
+    .unwrap();
+    let body_text = mcp_req["result"]["content"][0]["text"].as_str().unwrap();
+    let body_json: Value = serde_json::from_str(body_text).unwrap();
+    assert_eq!(body_json["engineer_style"], "technical");
+    assert_eq!(
+        body_json["engineer_custom_style_prompt"],
+        "Focus on tyre deltas"
+    );
+    assert!(
+        body_json["style_instruction"]
+            .as_str()
+            .unwrap()
+            .contains("Focus on tyre deltas")
+    );
+
+    let mut ui = UiController::default();
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "ai_voice_settings_form",
+                "values": {
+                    "engineer_style": "friendly",
+                    "engineer_custom_style_prompt": "Warm & calm",
+                    "tts_rate": "2"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "auto_strategy_settings_form",
+                "values": {
+                    "auto_strategy_damage_debounce_s": 6
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let saved = AddonConfig::load(&tmp_dir.join("data"));
+    assert_eq!(saved.engineer_style, EngineerStyle::Friendly);
+    assert_eq!(saved.engineer_custom_style_prompt, "Warm & calm");
+    assert_eq!(saved.tts_rate, 2);
+    assert_eq!(saved.auto_strategy_damage_debounce_s, 6);
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
