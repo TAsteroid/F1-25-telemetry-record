@@ -380,6 +380,18 @@ impl DamageBaseline {
     }
 }
 
+/// Zero-allocation sliding-window accumulator for coalescing back-to-back non-terminal damage hits.
+#[derive(Debug, Clone, Copy)]
+struct PendingDamageIncident {
+    pre_burst_baseline: DamageBaseline,
+    first_triggered_time_s: f32,
+    last_triggered_time_s: f32,
+    /// Peak `(latest_cur_pct, max_jump_or_100)` recorded for each wheel `[RL, RR, FL, FR]`.
+    tyre_spikes: [Option<(u8, u8)>; 4],
+    saw_drs_fault: bool,
+    saw_ers_fault: bool,
+}
+
 fn cooldown_elapsed(last: Option<f32>, now_s: f32, cooldown_s: f32) -> bool {
     match last {
         None => true,
@@ -436,6 +448,7 @@ pub struct TelemetryTracker {
     prev_num_vsc_periods: Option<u8>,
     prev_num_red_flag_periods: Option<u8>,
     damage_baseline: Option<DamageBaseline>,
+    pending_damage: Option<PendingDamageIncident>,
     prev_lap_distance_m: Option<f32>,
     last_full_sc_trigger_time_s: Option<f32>,
     last_vsc_trigger_time_s: Option<f32>,
@@ -495,6 +508,7 @@ impl TelemetryTracker {
             prev_num_vsc_periods: None,
             prev_num_red_flag_periods: None,
             damage_baseline: None,
+            pending_damage: None,
             prev_lap_distance_m: None,
             last_full_sc_trigger_time_s: None,
             last_vsc_trigger_time_s: None,
@@ -578,6 +592,7 @@ impl TelemetryTracker {
         }
 
         let mut trigger = TrackerTrigger::default();
+        let is_ignored = matches!(packet, DecodedPacket::Ignored(_));
 
         match packet {
             DecodedPacket::SwoftyTrack(_, t) => {
@@ -629,6 +644,7 @@ impl TelemetryTracker {
                     {
                         self.active_lap.start_frame_id = Some(flashback_frame_identifier);
                     }
+                    self.cancel_pending_damage_for_flashback();
                     self.last_damage_trigger_time_s = None;
                     self.last_emergency_trigger_time_s = None;
                 }
@@ -868,6 +884,7 @@ impl TelemetryTracker {
                                 self.final_laps_fired = false;
                             }
                         }
+                        self.cancel_pending_damage_for_flashback();
                         self.last_damage_trigger_time_s = None;
                         self.last_emergency_trigger_time_s = None;
                         self.active_lap.start_lap(
@@ -899,6 +916,7 @@ impl TelemetryTracker {
                             {
                                 self.active_lap.start_frame_id = Some(hdr.frame_identifier);
                             }
+                            self.cancel_pending_damage_for_flashback();
                             self.last_damage_trigger_time_s = None;
                             self.last_emergency_trigger_time_s = None;
                         }
@@ -939,6 +957,10 @@ impl TelemetryTracker {
                 }
             }
             DecodedPacket::Ignored(_) => {}
+        }
+
+        if !is_ignored {
+            self.maybe_flush_pending_damage(config, hdr.session_time, &mut trigger);
         }
 
         if trigger.auto_strategy.is_some() {
@@ -995,7 +1017,15 @@ impl TelemetryTracker {
         config.auto_strategy_on_red_flag && self.can_auto_strategize_common(config, true)
     }
 
+    fn cancel_pending_damage_for_flashback(&mut self) {
+        if let Some(pending) = self.pending_damage.take() {
+            self.damage_baseline = Some(pending.pre_burst_baseline);
+        }
+    }
+
     fn fire_red_flag(&mut self, trigger: &mut TrackerTrigger, session_time_s: f32) {
+        // Red flag briefing reads latest car_damage; absorb any pending damage burst.
+        self.pending_damage = None;
         let (lap, total_laps) = self.current_lap_and_total();
         self.last_red_flag_trigger_time_s = Some(session_time_s);
         self.last_emergency_trigger_time_s = Some(session_time_s);
@@ -1020,6 +1050,8 @@ impl TelemetryTracker {
         if !cooldown_elapsed(*last_slot, session_time_s, SC_RED_FLAG_COOLDOWN_S) {
             return;
         }
+        // Safety Car / VSC briefing reads latest car_damage; absorb any pending damage burst.
+        self.pending_damage = None;
         *last_slot = Some(session_time_s);
         self.last_emergency_trigger_time_s = Some(session_time_s);
         let (lap, total_laps) = self.current_lap_and_total();
@@ -1031,6 +1063,98 @@ impl TelemetryTracker {
                 is_vsc,
             },
         );
+    }
+
+    fn advance_damage_baseline(
+        base: &mut DamageBaseline,
+        dmg: CarDamageSnapshot,
+        threshold: u8,
+        new_drs_fault: bool,
+        new_ers_fault: bool,
+        new_blown: bool,
+        new_seized: bool,
+    ) {
+        if dmg.front_left_wing_damage_pct.saturating_sub(base.fl_wing) >= threshold {
+            base.fl_wing = dmg.front_left_wing_damage_pct;
+        }
+        if dmg.front_right_wing_damage_pct.saturating_sub(base.fr_wing) >= threshold {
+            base.fr_wing = dmg.front_right_wing_damage_pct;
+        }
+        if dmg.rear_wing_damage_pct.saturating_sub(base.rear_wing) >= threshold {
+            base.rear_wing = dmg.rear_wing_damage_pct;
+        }
+        if dmg.floor_damage_pct.saturating_sub(base.floor) >= threshold {
+            base.floor = dmg.floor_damage_pct;
+        }
+        if dmg.diffuser_damage_pct.saturating_sub(base.diffuser) >= threshold {
+            base.diffuser = dmg.diffuser_damage_pct;
+        }
+        if dmg.sidepod_damage_pct.saturating_sub(base.sidepod) >= threshold {
+            base.sidepod = dmg.sidepod_damage_pct;
+        }
+        if new_drs_fault {
+            base.drs_fault = true;
+        }
+        if new_ers_fault {
+            base.ers_fault = true;
+        }
+        if new_blown {
+            base.engine_blown = true;
+        }
+        if new_seized {
+            base.engine_seized = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn format_damage_detail(
+        base: &DamageBaseline,
+        dmg: &CarDamageSnapshot,
+        threshold: u8,
+        tyre_spikes: &[Option<(u8, u8)>; 4],
+        drs_fault: bool,
+        ers_fault: bool,
+        engine_blown: bool,
+        engine_seized: bool,
+    ) -> String {
+        let mut parts = Vec::new();
+        let aero_checks = [
+            ("FL wing", dmg.front_left_wing_damage_pct, base.fl_wing),
+            ("FR wing", dmg.front_right_wing_damage_pct, base.fr_wing),
+            ("Rear wing", dmg.rear_wing_damage_pct, base.rear_wing),
+            ("Floor", dmg.floor_damage_pct, base.floor),
+            ("Diffuser", dmg.diffuser_damage_pct, base.diffuser),
+            ("Sidepod", dmg.sidepod_damage_pct, base.sidepod),
+        ];
+        for (name, cur, prev) in aero_checks {
+            let delta = cur.saturating_sub(prev);
+            if delta >= threshold {
+                parts.push(format!("{name} {cur}% (+{delta}%)"));
+            }
+        }
+        let wheel_names = ["RL tyre", "RR tyre", "FL tyre", "FR tyre"];
+        for (i, wname) in wheel_names.iter().enumerate() {
+            if let Some((cur, delta)) = tyre_spikes[i] {
+                if cur == 100 {
+                    parts.push(format!("{wname} puncture (100%)"));
+                } else {
+                    parts.push(format!("{wname} damage {cur}% (+{delta}%)"));
+                }
+            }
+        }
+        if drs_fault {
+            parts.push("DRS fault".to_string());
+        }
+        if ers_fault {
+            parts.push("ERS fault".to_string());
+        }
+        if engine_blown {
+            parts.push("Engine blown".to_string());
+        }
+        if engine_seized {
+            parts.push("Engine seized".to_string());
+        }
+        parts.join(", ")
     }
 
     fn evaluate_damage_trigger(
@@ -1046,39 +1170,41 @@ impl TelemetryTracker {
             return;
         };
 
-        // Always reset aero baselines downward (e.g. pit wing replacement or flashback).
-        let mut aero_deltas = Vec::new();
-        let aero_checks = [
-            ("FL wing", dmg.front_left_wing_damage_pct, &mut base.fl_wing),
-            (
-                "FR wing",
-                dmg.front_right_wing_damage_pct,
-                &mut base.fr_wing,
-            ),
-            ("Rear wing", dmg.rear_wing_damage_pct, &mut base.rear_wing),
-            ("Floor", dmg.floor_damage_pct, &mut base.floor),
-            ("Diffuser", dmg.diffuser_damage_pct, &mut base.diffuser),
-            ("Sidepod", dmg.sidepod_damage_pct, &mut base.sidepod),
-        ];
         let threshold = config.auto_strategy_damage_threshold_pct.max(1);
-        for (name, cur, prev_ref) in aero_checks {
+
+        // Always reset aero baselines downward (e.g. pit wing replacement or flashback).
+        let mut has_aero_jump = false;
+        let aero_checks = [
+            (dmg.front_left_wing_damage_pct, &mut base.fl_wing),
+            (dmg.front_right_wing_damage_pct, &mut base.fr_wing),
+            (dmg.rear_wing_damage_pct, &mut base.rear_wing),
+            (dmg.floor_damage_pct, &mut base.floor),
+            (dmg.diffuser_damage_pct, &mut base.diffuser),
+            (dmg.sidepod_damage_pct, &mut base.sidepod),
+        ];
+        for (cur, prev_ref) in aero_checks {
             if cur < *prev_ref {
                 *prev_ref = cur;
             } else if cur.saturating_sub(*prev_ref) >= threshold {
-                aero_deltas.push((name, cur, cur.saturating_sub(*prev_ref)));
+                has_aero_jump = true;
             }
         }
 
         // Four-wheel tyre damage: ONLY sudden single-step jumps or punctures (== 100%)
         // so gradual wear coupled with m_tyresWear does not cause false alarms every stint.
-        let wheel_names = ["RL tyre", "RR tyre", "FL tyre", "FR tyre"];
-        let mut tyre_spikes = Vec::new();
-        for (i, wname) in wheel_names.iter().enumerate() {
+        let mut new_tyre_spikes = [None; 4];
+        let mut has_tyre_spike = false;
+        let mut tyre_repaired = [false; 4];
+        for i in 0..4 {
             let cur = dmg.tyres_damage_pct[i];
             let prev = base.last_tyres_damage[i];
+            if cur < prev {
+                tyre_repaired[i] = true;
+            }
             let jump = cur.saturating_sub(prev);
             if (cur == 100 && prev < 100) || jump >= threshold {
-                tyre_spikes.push((*wname, cur, jump));
+                new_tyre_spikes[i] = Some((cur, jump));
+                has_tyre_spike = true;
             }
             base.last_tyres_damage[i] = cur;
         }
@@ -1103,11 +1229,41 @@ impl TelemetryTracker {
         let new_seized = dmg.engine_seized && !base.engine_seized;
         let terminal = new_blown || new_seized;
 
-        let has_incident = !aero_deltas.is_empty()
-            || !tyre_spikes.is_empty()
-            || new_drs_fault
-            || new_ers_fault
-            || terminal;
+        // Reconcile pending burst against pit repairs / downward rollbacks.
+        if let Some(mut pending) = self.pending_damage {
+            for (i, repaired) in tyre_repaired.iter().enumerate() {
+                if *repaired {
+                    pending.tyre_spikes[i] = None;
+                }
+            }
+            if !dmg.drs_fault {
+                pending.saw_drs_fault = false;
+            }
+            if !dmg.ers_fault {
+                pending.saw_ers_fault = false;
+            }
+            let pre = &pending.pre_burst_baseline;
+            let any_aero_above_pre = dmg.front_left_wing_damage_pct.saturating_sub(pre.fl_wing)
+                >= threshold
+                || dmg.front_right_wing_damage_pct.saturating_sub(pre.fr_wing) >= threshold
+                || dmg.rear_wing_damage_pct.saturating_sub(pre.rear_wing) >= threshold
+                || dmg.floor_damage_pct.saturating_sub(pre.floor) >= threshold
+                || dmg.diffuser_damage_pct.saturating_sub(pre.diffuser) >= threshold
+                || dmg.sidepod_damage_pct.saturating_sub(pre.sidepod) >= threshold;
+            let any_tyre_pending = pending.tyre_spikes.iter().any(Option::is_some);
+            if !any_aero_above_pre
+                && !any_tyre_pending
+                && !pending.saw_drs_fault
+                && !pending.saw_ers_fault
+            {
+                self.pending_damage = None;
+            } else {
+                self.pending_damage = Some(pending);
+            }
+        }
+
+        let has_incident =
+            has_aero_jump || has_tyre_spike || new_drs_fault || new_ers_fault || terminal;
 
         // Always persist downward resets and latest tyre snapshot.
         self.damage_baseline = Some(base);
@@ -1129,82 +1285,203 @@ impl TelemetryTracker {
             return;
         }
 
-        if !terminal
-            && !cooldown_elapsed(
-                self.last_damage_trigger_time_s,
-                session_time_s,
-                DAMAGE_COOLDOWN_S,
-            )
-        {
+        // Case A: Terminal engine failure fires immediately, absorbing any pending burst details.
+        if terminal {
+            let pending = self.pending_damage.take();
+            let eff_base = pending.map(|p| p.pre_burst_baseline).unwrap_or(base);
+            let mut merged_spikes = new_tyre_spikes;
+            let mut merged_drs = new_drs_fault;
+            let mut merged_ers = new_ers_fault;
+            if let Some(p) = pending {
+                for i in 0..4 {
+                    merged_spikes[i] = match (p.tyre_spikes[i], merged_spikes[i]) {
+                        (Some((pc, pj)), Some((nc, nj))) => Some((nc.max(pc), nj.max(pj))),
+                        (Some(prev), None) => Some(prev),
+                        (None, new_opt) => new_opt,
+                    };
+                }
+                merged_drs |= p.saw_drs_fault;
+                merged_ers |= p.saw_ers_fault;
+            }
+            let detail = Self::format_damage_detail(
+                &eff_base,
+                &dmg,
+                threshold,
+                &merged_spikes,
+                merged_drs,
+                merged_ers,
+                new_blown,
+                new_seized,
+            );
+            let mut updated = base;
+            Self::advance_damage_baseline(
+                &mut updated,
+                dmg,
+                threshold,
+                new_drs_fault,
+                new_ers_fault,
+                new_blown,
+                new_seized,
+            );
+            self.damage_baseline = Some(updated);
+            self.last_damage_trigger_time_s = Some(session_time_s);
+            self.last_emergency_trigger_time_s = Some(session_time_s);
+            let (lap, total_laps) = self.current_lap_and_total();
+            Self::set_auto_strategy(
+                trigger,
+                AutoStrategyTrigger::CarDamage {
+                    lap,
+                    total_laps,
+                    detail,
+                    terminal: true,
+                },
+            );
             return;
         }
 
-        let mut parts = Vec::new();
-        for (name, cur, delta) in &aero_deltas {
-            parts.push(format!("{name} {cur}% (+{delta}%)"));
-        }
-        for (name, cur, delta) in &tyre_spikes {
-            if *cur == 100 {
-                parts.push(format!("{name} puncture (100%)"));
-            } else {
-                parts.push(format!("{name} damage {cur}% (+{delta}%)"));
+        // Case B: Instant trigger mode (debounce disabled).
+        if config.auto_strategy_damage_debounce_s == 0 {
+            if !cooldown_elapsed(
+                self.last_damage_trigger_time_s,
+                session_time_s,
+                DAMAGE_COOLDOWN_S,
+            ) {
+                return;
             }
-        }
-        if new_drs_fault {
-            parts.push("DRS fault".to_string());
-        }
-        if new_ers_fault {
-            parts.push("ERS fault".to_string());
-        }
-        if new_blown {
-            parts.push("Engine blown".to_string());
-        }
-        if new_seized {
-            parts.push("Engine seized".to_string());
+            let detail = Self::format_damage_detail(
+                &base,
+                &dmg,
+                threshold,
+                &new_tyre_spikes,
+                new_drs_fault,
+                new_ers_fault,
+                false,
+                false,
+            );
+            let mut updated = base;
+            Self::advance_damage_baseline(
+                &mut updated,
+                dmg,
+                threshold,
+                new_drs_fault,
+                new_ers_fault,
+                false,
+                false,
+            );
+            self.damage_baseline = Some(updated);
+            self.last_damage_trigger_time_s = Some(session_time_s);
+            self.last_emergency_trigger_time_s = Some(session_time_s);
+            let (lap, total_laps) = self.current_lap_and_total();
+            Self::set_auto_strategy(
+                trigger,
+                AutoStrategyTrigger::CarDamage {
+                    lap,
+                    total_laps,
+                    detail,
+                    terminal: false,
+                },
+            );
+            return;
         }
 
-        // Advance aero & fault baselines now that the incident is emitted.
+        // Case C: Sliding-window debounce (default 5s).
+        // Advance live baseline immediately so 10Hz repeated same-value packets do NOT reset the timer.
+        let pre_update_baseline = base;
         let mut updated = base;
-        if dmg
-            .front_left_wing_damage_pct
-            .saturating_sub(updated.fl_wing)
-            >= threshold
-        {
-            updated.fl_wing = dmg.front_left_wing_damage_pct;
-        }
-        if dmg
-            .front_right_wing_damage_pct
-            .saturating_sub(updated.fr_wing)
-            >= threshold
-        {
-            updated.fr_wing = dmg.front_right_wing_damage_pct;
-        }
-        if dmg.rear_wing_damage_pct.saturating_sub(updated.rear_wing) >= threshold {
-            updated.rear_wing = dmg.rear_wing_damage_pct;
-        }
-        if dmg.floor_damage_pct.saturating_sub(updated.floor) >= threshold {
-            updated.floor = dmg.floor_damage_pct;
-        }
-        if dmg.diffuser_damage_pct.saturating_sub(updated.diffuser) >= threshold {
-            updated.diffuser = dmg.diffuser_damage_pct;
-        }
-        if dmg.sidepod_damage_pct.saturating_sub(updated.sidepod) >= threshold {
-            updated.sidepod = dmg.sidepod_damage_pct;
-        }
-        if new_drs_fault {
-            updated.drs_fault = true;
-        }
-        if new_ers_fault {
-            updated.ers_fault = true;
-        }
-        if new_blown {
-            updated.engine_blown = true;
-        }
-        if new_seized {
-            updated.engine_seized = true;
-        }
+        Self::advance_damage_baseline(
+            &mut updated,
+            dmg,
+            threshold,
+            new_drs_fault,
+            new_ers_fault,
+            false,
+            false,
+        );
         self.damage_baseline = Some(updated);
 
+        match self.pending_damage.as_mut() {
+            Some(pending) => {
+                if session_time_s < pending.first_triggered_time_s {
+                    pending.first_triggered_time_s = session_time_s;
+                }
+                pending.last_triggered_time_s = session_time_s;
+                for i in 0..4 {
+                    if let Some((cur, jump)) = new_tyre_spikes[i] {
+                        pending.tyre_spikes[i] = match pending.tyre_spikes[i] {
+                            Some((_, prev_jump)) => Some((cur, prev_jump.max(jump))),
+                            None => Some((cur, jump)),
+                        };
+                    }
+                }
+                pending.saw_drs_fault |= new_drs_fault;
+                pending.saw_ers_fault |= new_ers_fault;
+            }
+            None => {
+                self.pending_damage = Some(PendingDamageIncident {
+                    pre_burst_baseline: pre_update_baseline,
+                    first_triggered_time_s: session_time_s,
+                    last_triggered_time_s: session_time_s,
+                    tyre_spikes: new_tyre_spikes,
+                    saw_drs_fault: new_drs_fault,
+                    saw_ers_fault: new_ers_fault,
+                });
+            }
+        }
+    }
+
+    fn maybe_flush_pending_damage(
+        &mut self,
+        config: &AddonConfig,
+        session_time_s: f32,
+        trigger: &mut TrackerTrigger,
+    ) {
+        let Some(pending) = self.pending_damage else {
+            return;
+        };
+        if self.session.as_ref().is_some_and(|s| s.game_paused) {
+            return;
+        }
+        if !config.auto_strategy_on_damage || !self.can_auto_strategize_common(config, false) {
+            self.pending_damage = None;
+            return;
+        }
+        if session_time_s < pending.last_triggered_time_s {
+            self.damage_baseline = Some(pending.pre_burst_baseline);
+            self.pending_damage = None;
+            return;
+        }
+
+        let debounce_s = config.auto_strategy_damage_debounce_s as f32;
+        let quiet_elapsed = session_time_s - pending.last_triggered_time_s;
+        let total_elapsed = session_time_s - pending.first_triggered_time_s;
+        let max_wait_s = debounce_s * 3.0;
+        if quiet_elapsed < debounce_s && total_elapsed < max_wait_s {
+            return;
+        }
+        if !cooldown_elapsed(
+            self.last_damage_trigger_time_s,
+            session_time_s,
+            DAMAGE_COOLDOWN_S,
+        ) {
+            return;
+        }
+
+        self.pending_damage = None;
+        let threshold = config.auto_strategy_damage_threshold_pct.max(1);
+        let dmg = self.latest_damage.unwrap_or_default();
+        let detail = Self::format_damage_detail(
+            &pending.pre_burst_baseline,
+            &dmg,
+            threshold,
+            &pending.tyre_spikes,
+            pending.saw_drs_fault,
+            pending.saw_ers_fault,
+            false,
+            false,
+        );
+        if detail.is_empty() {
+            return;
+        }
         self.last_damage_trigger_time_s = Some(session_time_s);
         self.last_emergency_trigger_time_s = Some(session_time_s);
         let (lap, total_laps) = self.current_lap_and_total();
@@ -1213,8 +1490,8 @@ impl TelemetryTracker {
             AutoStrategyTrigger::CarDamage {
                 lap,
                 total_laps,
-                detail: parts.join(", "),
-                terminal,
+                detail,
+                terminal: false,
             },
         );
     }

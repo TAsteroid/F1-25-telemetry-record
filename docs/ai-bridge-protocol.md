@@ -61,9 +61,9 @@
 7. **`get_command_status`** (`{}`)
    查询指令队列状态、逐项 Diff、DLL 执行日志与实时能力（`cars_live` / `fuel_mix` / `setup_queue` / 可用语音指令）。
 8. **`get_radio_requests`** (`{ only_pending?: boolean }`)
-   拉取车手在 F1 25 游戏内按电台说话（`swofty::voice`）、按 MFD 快捷项或由自动策略触发器（`source: "auto_strategy:*"`）生成的待处理请求。
+   拉取车手在 F1 25 游戏内按电台说话（`swofty::voice`）、按 MFD 快捷项或由自动策略触发器（`source: "auto_strategy:*"`，其中车损触发默认经过 5 秒后缘防抖合并）生成的待处理请求；同时返回当前生效的 `engineer_language`、`engineer_style`（`terse`/`technical`/`friendly`/`custom`）、`engineer_custom_style_prompt` 与 `style_instruction`。
 9. **`reply_to_radio`** (`{ request_id?, radio_reply, detailed_notes?, car_setup_patch?, pit_strategy_patch?, run_game_command?, run_game_commands? }`)
-   直接向 F1 25 车内电台回复简洁口播建议（自动经 Windows SAPI / 云端 TTS 合成 16-bit PCM WAV 播放），同时可选把调校建议推入 **AI Commands** 队列或触发原生电台命令。当目标为 `auto_strategy:*` 且未开启 `auto_strategy_allow_mfd_actions` 时，服务端强制降级为 `apply_mode: "manual"` 且不执行 MFD/进站动作。
+   直接向 F1 25 车内电台回复口播建议（完整文本用于 Windows SAPI / 云端 TTS 合成 16-bit PCM WAV 播放，SAPI 支持 `tts_rate` 调速；游戏内字幕自动安全裁剪至 ≤ 240 UTF-8 字节），同时可选把调校建议推入 **AI Commands** 队列或触发原生电台命令。当目标为 `auto_strategy:*` 且未开启 `auto_strategy_allow_mfd_actions` 时，服务端强制降级为 `apply_mode: "manual"` 且不执行 MFD/进站动作。
 
 ### Resources
 - `f1://telemetry/summary` (`application/json`)

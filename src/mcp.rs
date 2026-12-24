@@ -275,7 +275,7 @@ pub fn tools_list_payload() -> Value {
                         },
                         "radio_reply": {
                             "type": "string",
-                            "description": "Concise spoken team radio message (<= 240 UTF-8 bytes, no newlines)."
+                            "description": "Spoken team radio message following the active engineer style (no newlines; full text goes to TTS while the in-game subtitle auto-truncates to 240 UTF-8 bytes)."
                         },
                         "detailed_notes": {
                             "type": "string",
@@ -625,6 +625,10 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
             let text = serde_json::to_string_pretty(&json!({
                 "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                 "engineer_mode": guard.config.engineer_mode.as_str(),
+                "engineer_language": guard.config.engineer_language,
+                "engineer_style": guard.config.engineer_style.as_str(),
+                "engineer_custom_style_prompt": guard.config.engineer_custom_style_prompt,
+                "style_instruction": guard.config.engineer_style_instruction(),
                 "pending_count": guard.radio_hub.pending_count(),
                 "available_voice_commands": guard.radio_hub.available_voice_commands(),
                 "requests": items

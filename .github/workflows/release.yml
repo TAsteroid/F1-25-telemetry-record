@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.1)"
+        description: "Release tag (e.g. v0.4.2)"
         required: true
-        default: "v0.4.1"
+        default: "v0.4.2"
 
 permissions:
   contents: write
@@ -131,23 +131,22 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Live Tyres + Hot PSI + TyreSets + Auto Strategy + MCP)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Damage Debounce + Custom Styles + SAPI Rate + Live Tyres + Auto Strategy + MCP)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
           3. 在侧边栏打开 **AI Engineer → Settings**：
              - 选择自定义遥测导出目录（默认采样率 \`5Hz\`）；
-             - 在 **AI Race Engineer & Voice Radio** 卡片中选择模式：**Antigravity CLI (\`agy\`)** / **Both** / **DeepSeek API** / **MCP Only**；
-             - 在 **Auto Race Strategy Briefings** 卡片中按需调整定期圈数间隔、SC/VSC、红旗、车损阈值、最后 N 圈以及是否允许自动播报执行 MFD 动作（默认仅口播建议）。
+             - 在 **AI Race Engineer & Voice Radio** 卡片中选择模式：**Antigravity CLI (\`agy\`)** / **Both** / **DeepSeek API** / **MCP Only**，并可配置工程师回复风格（\`engineer_style\` / 自定义风格提示词）与 Windows SAPI 语速（\`tts_rate\`）；
+             - 在 **Auto Race Strategy Briefings** 卡片中按需调整定期圈数间隔、SC/VSC、红旗、车损阈值、车损防抖窗口（\`auto_strategy_damage_debounce_s\`）、最后 N 圈以及是否允许自动播报执行 MFD 动作（默认仅口播建议）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 核心特性（v0.4.1）
-          - **顶层 \`live_tyres\` 实时轮胎快照**：第 1 圈未完赛前即可直接获取当前配方（含 C6）、胎龄、四轮磨损、表温/胎芯温与动态热胎压（\`pressure_psi\`）。
-          - **动态热胎压（\`m_tyresPressure[4]\`，Packet ID 6）**：严格兼容 2025 格式（60B/车，\`+40\`）与 2026 格式（59B/车，\`+39\`），同步写入 \`hotlap.csv\` 末尾 \`tyre_psi_rl,tyre_psi_rr,tyre_psi_fl,tyre_psi_fr\`（保留既有列顺序）。
-          - **可用轮胎套数（\`PacketTyreSetsData\`，Packet ID 12）**：231B 共享布局解析并仅保留玩家赛车（过滤其他车辆轮询包），仅在装配索引/配方/可用性结构变化时触发 \`summary.json\` 导出；提供按 Soft/Medium/Hard/Inter/Wet 汇总的全新/已用备胎与寿命（\`available_summary\`）及各套 \`lap_delta_ms\`。
-          - **AI / MCP / UI 联动**：同步更新 \`agy\` 电台提示词（\`Tyres:\` 与 \`Spare Sets:\` 简表）、DeepSeek 系统提示词、MCP \`get_telemetry_summary\` / \`get_hotlap_csv\` 描述（维持 9 个工具）以及 Swofty Live 页四轮表温/芯温/热胎压进度条与 **Available Tyre Sets** 卡片。
+          ## 核心特性（v0.4.2）
+          - **车损 5 秒滑动窗口防抖（\`auto_strategy_damage_debounce_s\`，默认 \`5s\`，\`0..=15s\`）**：期间新增车损自动重置计时并采用双基线防止 10Hz 重复同值遥测误刷新；静默期满或达 \`3 * debounce_s\` 防饿死上限时现算最新 \`summary.json\` 并汇总整次碰撞增量。爆缸/卡死立即合并触发，闪回/进站维修回滚自动取消，SC/VSC/红旗吸收待发车损避免重复播报。
+          - **自定义赛道工程师回复风格 + TTS/字幕解耦（\`engineer_style\`：\`terse\` / \`technical\` / \`friendly\` / \`custom\`，附加 \`engineer_custom_style_prompt\` 上限 600 字符）**：全面打通 \`agy\` CLI、DeepSeek API、MCP \`get_radio_requests\` 与 Swofty 设置页；完整语音经 \`sanitize_for_tts\` 合成，游戏内电台字幕仍安全截断至 240 UTF-8 字节。
+          - **Windows SAPI 语速可调（\`tts_rate\`，默认 \`1\`，范围 \`-5..=6\`）**：Swofty 设置页直接配置并传入 SAPI \`\$s.Rate\`。
 
-          ### 延续特性（v0.4.0）
-          - **自动正赛策略播报**：周期汇报、SC/VSC、红旗、新增车损/系统故障/爆缸卡死、最后 N 圈冲刺/防守（默认仅口播建议）。
-          - **全量 46B 车损与 PU 耐久 + 实时燃油/ERS**：空力/四轮/起泡/刹车/DRS/ERS 故障、六大 PU 磨损及单圈耗油、ERS 释放/回收/净能耗与部署模式占比（兼容 2025 55B / 2026 59B）。
+          ### 延续特性（v0.4.0 / v0.4.1）
+          - **顶层 \`live_tyres\` 实时轮胎快照 + 动态热胎压 + 可用胎套（\`PacketTyreSetsData\`，ID 12）**：第 1 圈未完赛前即可获取当前配方（含 C6）、胎龄、磨损、表温/芯温与热胎压（2025 \`+40\` / 2026 \`+39\`，同步写入 \`hotlap.csv\` 末尾 \`tyre_psi_rl/rr/fl/fr\`），并仅追踪玩家备胎汇总。
+          - **自动正赛策略播报 + 全量 46B 车损与 PU 耐久 + 实时燃油/ERS**：周期汇报、SC/VSC、红旗、车损/故障、最后 N 圈冲刺/防守；兼容 2025 55B / 2026 59B。
           - **游戏内电台 + MFD + 三引擎并存**：9 个 MCP Tools、4 个 Resources 及 \`GET /api/v1/events\` SSE 事件流，带回合超时、优先级合并与 DLL 安全卸载。"

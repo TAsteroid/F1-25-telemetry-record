@@ -56,7 +56,7 @@ pub fn synthesize_radio_wav(
         TtsProvider::TextOnly => Ok(None),
         TtsProvider::OpenaiCompatible => synthesize_openai_tts(config, text).map(Some),
         TtsProvider::WindowsSapi => {
-            synthesize_windows_sapi(cache_dir, text, &config.engineer_language)
+            synthesize_windows_sapi(cache_dir, text, &config.engineer_language, config.tts_rate)
         }
     }
 }
@@ -242,6 +242,7 @@ fn synthesize_windows_sapi(
     cache_dir: &Path,
     text: &str,
     language: &str,
+    tts_rate: i8,
 ) -> Result<Option<Vec<u8>>, String> {
     use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -255,6 +256,7 @@ fn synthesize_windows_sapi(
     std::fs::write(&txt_file, text.as_bytes())
         .map_err(|e| format!("failed to write tts input: {e}"))?;
 
+    let rate = tts_rate.clamp(-10, 10);
     let voice_prefix = if language == "en" { "en-" } else { "zh-" };
     let wav_str = out_wav.display().to_string().replace('\'', "''");
     let txt_str = txt_file.display().to_string().replace('\'', "''");
@@ -266,7 +268,7 @@ $match = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.
 if ($match -ne $null) {{ $s.SelectVoice($match.VoiceInfo.Name) }}
 $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(22050, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
 $s.SetOutputToWaveFile('{wav_str}', $fmt)
-$s.Rate = 1
+$s.Rate = {rate}
 $text = [System.IO.File]::ReadAllText('{txt_str}', [System.Text.Encoding]::UTF8)
 $s.Speak($text)
 $s.Dispose()
@@ -303,6 +305,7 @@ fn synthesize_windows_sapi(
     _cache_dir: &Path,
     _text: &str,
     _language: &str,
+    _tts_rate: i8,
 ) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }

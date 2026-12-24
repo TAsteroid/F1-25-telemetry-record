@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::AddonConfig;
-use crate::radio_hub::{RadioRequestStatus, sanitize_for_radio};
+use crate::radio_hub::{RadioRequestStatus, sanitize_for_tts};
 use crate::radio_service::submit_external_radio_reply;
 use crate::state::AppState;
 use crate::tracker::{SummaryExport, auto_strategy_source_priority};
@@ -452,7 +452,7 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                         // Fallback: if Antigravity replied in text without calling `reply_to_radio`,
                         // deliver its concise reply to F1 25 team radio automatically!
                         if !already_replied && !turn.response_text.trim().is_empty() {
-                            let concise = sanitize_for_radio(&turn.response_text);
+                            let concise = sanitize_for_tts(&turn.response_text, 260);
                             let _ = submit_external_radio_reply(
                                 &state,
                                 Some(&request_id),
@@ -594,11 +594,7 @@ pub fn build_agy_radio_prompt(
     summary: &SummaryExport,
     allow_mfd_actions: bool,
 ) -> String {
-    let lang_hint = if cfg.engineer_language == "en" {
-        "Reply in concise English F1 race-engineer radio style (<= 220 bytes)."
-    } else {
-        "请用简明专业的中文 F1 比赛工程师电台口吻回复（<= 60 汉字，适合游戏内语音播报）。"
-    };
+    let style_hint = cfg.engineer_style_instruction();
 
     let pos_line = match &summary.race_position {
         Some(rp) => {
@@ -770,7 +766,7 @@ pub fn build_agy_radio_prompt(
             "Instructions:\n",
             "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, live tyres/hot PSI, remaining tyre sets, weather forecast, car damage/PU durability, fuel/ERS trends, and P-2..P+2 rival deltas.\n",
             "{action_rule}\n",
-            "3. Call `reply_to_radio` with `request_id: \"{req_id}\"` to play your concise reply over F1 25 team radio. {lang_hint}"
+            "3. Call `reply_to_radio` with `request_id: \"{req_id}\"` to play your reply over F1 25 team radio. {style_hint}"
         ),
         req_id = request_id,
         source = source,
@@ -783,7 +779,7 @@ pub fn build_agy_radio_prompt(
         damage_line = damage_line,
         mcp_srv = cfg.agy_mcp_server_name,
         action_rule = action_rule,
-        lang_hint = lang_hint,
+        style_hint = style_hint,
     )
 }
 
