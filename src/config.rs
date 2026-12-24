@@ -233,6 +233,42 @@ impl TtsProvider {
     }
 }
 
+/// CLI agent backend used in CLI mode (extensible for future CLI agents sharing the same MCP & radio pipeline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CliProvider {
+    /// Google Antigravity CLI (`agy`).
+    #[default]
+    Antigravity,
+}
+
+impl CliProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity CLI (agy)",
+        }
+    }
+
+    pub fn default_executable(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+}
+
 /// Persistent addon configuration stored in `$DATA/addon-data/<id>/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -260,7 +296,7 @@ pub struct AddonConfig {
     pub watch_command_file: bool,
 
     // --- v0.2.0 AI Race Engineer & Radio Voice Settings ---
-    /// Routing mode for radio/MFD requests (`both` | `deepseek_api` | `mcp_only`).
+    /// Routing mode for radio/MFD requests (`antigravity_cli` | `both` | `deepseek_api` | `mcp_only`).
     pub engineer_mode: EngineerMode,
     /// Preferred reply language (`zh` or `en`).
     pub engineer_language: String,
@@ -288,8 +324,10 @@ pub struct AddonConfig {
 
     /// Text-to-Speech backend for playing AI replies back over F1 25 team radio.
     pub tts_provider: TtsProvider,
-    /// Speech rate for local Windows SAPI TTS (`-5..=6`, default `1`).
+    /// Speech rate for local Windows SAPI / OneCore TTS (`-5..=6`, default `1`).
     pub tts_rate: i8,
+    /// Optional Windows local voice ID (empty = auto-select by language; SAPI voice name or `onecore:<DisplayName>`).
+    pub tts_local_voice: String,
     /// Optional OpenAI-compatible TTS base URL.
     pub tts_base_url: String,
     /// Optional API key for cloud TTS.
@@ -298,14 +336,16 @@ pub struct AddonConfig {
     pub tts_model: String,
     pub tts_voice: String,
 
-    // --- v0.3.0 Antigravity CLI (`agy`) Auto-Wake Headless Settings ---
-    /// Path or executable name for Antigravity CLI (default: `"agy"`).
+    // --- v0.3.0+ CLI Agent Auto-Wake Headless Settings ---
+    /// Selected CLI agent backend (default: `antigravity`).
+    pub cli_provider: CliProvider,
+    /// Path or executable name for CLI agent (default: `"agy"`).
     pub agy_cli_path: String,
-    /// Optional Antigravity model slug (e.g. `gemini-4-hydrogen-medium`, `gemini-3.8-flash-medium`; empty = CLI default).
+    /// Optional CLI model slug (e.g. `gemini-4-hydrogen-low`; empty = CLI default).
     pub agy_model: String,
     /// Optional reasoning effort (`""` default, `"low"`, `"medium"`, `"high"`).
     pub agy_effort: String,
-    /// MCP server ID registered in Antigravity (`~/.gemini/config/mcp_config.json`), default `"f1-25-ai-engineer"`.
+    /// MCP server ID registered in CLI config (`~/.gemini/config/mcp_config.json`), default `"f1-25-ai-engineer"`.
     pub agy_mcp_server_name: String,
     /// Optional: pass `--dangerously-skip-permissions` to `agy` (default `false`; prefer scoped `mcp(f1-25-ai-engineer/*)` in settings.json).
     pub agy_skip_permissions: bool,
@@ -363,11 +403,13 @@ impl Default for AddonConfig {
 
             tts_provider: TtsProvider::WindowsSapi,
             tts_rate: 1,
+            tts_local_voice: String::new(),
             tts_base_url: String::new(),
             tts_api_key: String::new(),
             tts_model: "tts-1".to_string(),
             tts_voice: "alloy".to_string(),
 
+            cli_provider: CliProvider::Antigravity,
             agy_cli_path: "agy".to_string(),
             agy_model: String::new(),
             agy_effort: "low".to_string(),
@@ -460,6 +502,7 @@ impl AddonConfig {
         self.stt_model = self.stt_model.trim().to_string();
         self.whisper_cli_cmd = self.whisper_cli_cmd.trim().to_string();
         self.tts_rate = self.tts_rate.clamp(-5, 6);
+        self.tts_local_voice = self.tts_local_voice.trim().chars().take(160).collect();
         self.tts_base_url = self.tts_base_url.trim().trim_end_matches('/').to_string();
         self.tts_api_key = self.tts_api_key.trim().to_string();
         self.tts_model = self.tts_model.trim().to_string();
@@ -467,7 +510,7 @@ impl AddonConfig {
 
         self.agy_cli_path = self.agy_cli_path.trim().to_string();
         if self.agy_cli_path.is_empty() {
-            self.agy_cli_path = "agy".to_string();
+            self.agy_cli_path = self.cli_provider.default_executable().to_string();
         }
         self.agy_model = self.agy_model.trim().to_string();
         self.agy_effort = match self.agy_effort.trim().to_ascii_lowercase().as_str() {

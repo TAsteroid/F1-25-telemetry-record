@@ -182,3 +182,87 @@ fn compact_hotlap_for_prompt(hotlap_csv: Option<&str>) -> String {
     }
     out
 }
+
+/// Result of verifying an OpenAI-compatible LLM API endpoint and fetching `GET /models`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiVerifyResult {
+    pub base_url: String,
+    pub models: Vec<String>,
+}
+
+/// Verify an OpenAI-compatible LLM API endpoint by calling `GET {base_url}/models`
+/// with the configured Bearer API key and extracting the available model IDs.
+pub fn verify_llm_api_and_list_models(
+    base_url: &str,
+    api_key: &str,
+) -> Result<ApiVerifyResult, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let key = api_key.trim();
+    if base.is_empty() || !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err(
+            "LLM Base URL must start with http:// or https:// (e.g. https://api.deepseek.com/v1)."
+                .to_string(),
+        );
+    }
+    if key.is_empty() {
+        return Err(
+            "LLM API Key is empty. Enter your API key and click Save before verifying.".to_string(),
+        );
+    }
+
+    let endpoint = format!("{base}/models");
+    let resp = match ureq::get(&endpoint)
+        .timeout(std::time::Duration::from_secs(15))
+        .set("Authorization", &format!("Bearer {key}"))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            let preview: String = body.trim().chars().take(200).collect();
+            let hint = match code {
+                401 | 403 => "invalid or unauthorized API key",
+                404 => "provider may not expose /models (check Base URL or set model manually)",
+                _ => "API returned error status",
+            };
+            return Err(if preview.is_empty() {
+                format!("HTTP {code} from {endpoint} ({hint}).")
+            } else {
+                format!("HTTP {code} from {endpoint} ({hint}): {preview}")
+            });
+        }
+        Err(ureq::Error::Transport(t)) => {
+            return Err(format!("Failed connecting to {endpoint}: {t}"));
+        }
+    };
+
+    let val: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("API /models response was not valid JSON: {e}"))?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    let items = val["data"]
+        .as_array()
+        .or_else(|| val["models"].as_array())
+        .or_else(|| val.as_array());
+    if let Some(arr) = items {
+        for item in arr {
+            let id = item["id"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .or_else(|| item.as_str())
+                .unwrap_or_default()
+                .trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                models.push(id.to_string());
+            }
+        }
+    }
+    models.sort();
+
+    Ok(ApiVerifyResult {
+        base_url: base.to_string(),
+        models,
+    })
+}

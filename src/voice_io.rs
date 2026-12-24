@@ -1,6 +1,127 @@
+use std::collections::HashSet;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{AddonConfig, SttProvider, TtsProvider};
+
+/// An installed Windows local TTS voice (either classic SAPI or Windows 10/11 OneCore).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalTtsVoice {
+    /// Persisted identifier (`Microsoft Huihui Desktop` for SAPI, or `onecore:<DisplayName>` for WinRT OneCore).
+    pub id: String,
+    /// Human-readable dropdown label (e.g. `Microsoft Kangkang (zh-CN · Male · OneCore)`).
+    pub label: String,
+    pub culture: String,
+    pub gender: String,
+    pub engine: String,
+}
+
+/// Parse tab-separated local voice discovery output (`engine\tid\tdisplay\tculture\tgender`).
+pub fn parse_local_tts_voices_output(raw: &str) -> Vec<LocalTtsVoice> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split('\t').collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let engine = cols[0].trim().to_ascii_lowercase();
+        let id = cols[1].trim();
+        let display = cols[2].trim();
+        let culture = cols.get(3).map(|s| s.trim()).unwrap_or_default();
+        let gender = cols.get(4).map(|s| s.trim()).unwrap_or_default();
+        if id.is_empty() || display.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let engine_tag = if engine == "onecore" {
+            "OneCore"
+        } else {
+            "SAPI"
+        };
+        let mut meta = Vec::new();
+        if !culture.is_empty() {
+            meta.push(culture);
+        }
+        if !gender.is_empty() && !gender.eq_ignore_ascii_case("NotSet") {
+            meta.push(gender);
+        }
+        meta.push(engine_tag);
+        let label = format!("{display} ({})", meta.join(" · "));
+        out.push(LocalTtsVoice {
+            id: id.to_string(),
+            label,
+            culture: culture.to_string(),
+            gender: gender.to_string(),
+            engine,
+        });
+    }
+    out
+}
+
+/// Enumerate installed local Windows TTS voices (SAPI + Windows 10/11 OneCore).
+/// Returns an empty list on non-Windows platforms.
+#[cfg(windows)]
+pub fn list_local_tts_voices() -> Result<Vec<LocalTtsVoice>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+  Add-Type -AssemblyName System.Speech
+  $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+  foreach ($v in $s.GetInstalledVoices()) {
+    if ($v.Enabled) {
+      $i = $v.VoiceInfo
+      Write-Output ("sapi`t{0}`t{1}`t{2}`t{3}" -f $i.Name, $i.Name, $i.Culture.Name, $i.Gender)
+    }
+  }
+  $s.Dispose()
+} catch {}
+try {
+  [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime] | Out-Null
+  foreach ($v in [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices) {
+    $id = "onecore:" + $v.DisplayName
+    Write-Output ("onecore`t{0}`t{1}`t{2}`t{3}" -f $id, $v.DisplayName, $v.Language, $v.Gender)
+  }
+} catch {}
+"#;
+
+    let output = std::process::Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to query Windows TTS voices: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("Windows voice enumeration exited with {}", output.status)
+        } else {
+            format!("Windows voice enumeration failed: {stderr}")
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_local_tts_voices_output(&stdout))
+}
+
+/// Enumerate installed local Windows TTS voices (no-op on non-Windows).
+#[cfg(not(windows))]
+pub fn list_local_tts_voices() -> Result<Vec<LocalTtsVoice>, String> {
+    Ok(Vec::new())
+}
 
 /// Start capturing microphone audio when F1 25 opens its voice listening window.
 pub fn start_mic_recording(cache_dir: &Path) -> Result<(), String> {
@@ -55,9 +176,13 @@ pub fn synthesize_radio_wav(
     match config.tts_provider {
         TtsProvider::TextOnly => Ok(None),
         TtsProvider::OpenaiCompatible => synthesize_openai_tts(config, text).map(Some),
-        TtsProvider::WindowsSapi => {
-            synthesize_windows_sapi(cache_dir, text, &config.engineer_language, config.tts_rate)
-        }
+        TtsProvider::WindowsSapi => synthesize_windows_sapi(
+            cache_dir,
+            text,
+            &config.engineer_language,
+            config.tts_rate,
+            &config.tts_local_voice,
+        ),
     }
 }
 
@@ -243,10 +368,11 @@ fn synthesize_windows_sapi(
     text: &str,
     language: &str,
     tts_rate: i8,
+    local_voice: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     use std::os::windows::process::CommandExt;
     use std::sync::atomic::{AtomicU64, Ordering};
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     static TTS_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let seq = TTS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -260,11 +386,88 @@ fn synthesize_windows_sapi(
     let voice_prefix = if language == "en" { "en-" } else { "zh-" };
     let wav_str = out_wav.display().to_string().replace('\'', "''");
     let txt_str = txt_file.display().to_string().replace('\'', "''");
+    let trimmed_voice = local_voice.trim();
+
+    // If the user picked a Windows 10/11 OneCore voice (`onecore:<DisplayName>`),
+    // synthesize via WinRT SpeechSynthesizer and fall back to SAPI if unavailable.
+    if let Some(onecore_name) = trimmed_voice.strip_prefix("onecore:") {
+        let speaking_rate = (1.0 + f64::from(rate) * 0.12).clamp(0.5, 2.0);
+        let escaped_name = onecore_name.trim().replace('\'', "''");
+        let onecore_script = format!(
+            r#"
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+}})[0]
+function Await-WinRT($op, $resultType) {{
+  $asTask = $asTaskGeneric.MakeGenericMethod($resultType)
+  $netTask = $asTask.Invoke($null, @($op))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}}
+[Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime] | Out-Null
+$synth = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer
+$v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object {{ $_.DisplayName -eq '{escaped_name}' }} | Select-Object -First 1
+if ($v -eq $null) {{
+  $v = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object {{ $_.DisplayName -like '*{escaped_name}*' }} | Select-Object -First 1
+}}
+if ($v -ne $null) {{ $synth.Voice = $v }}
+try {{ $synth.Options.SpeakingRate = {speaking_rate:.2} }} catch {{}}
+$text = [System.IO.File]::ReadAllText('{txt_str}', [System.Text.Encoding]::UTF8)
+$stream = Await-WinRT ($synth.SynthesizeTextToStreamAsync($text)) ([Windows.Media.SpeechSynthesis.SpeechSynthesisStream])
+$inStream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($stream)
+$outStream = [System.IO.File]::Create('{wav_str}')
+try {{ $inStream.CopyTo($outStream) }} finally {{
+  $outStream.Dispose()
+  $inStream.Dispose()
+  $stream.Dispose()
+  $synth.Dispose()
+}}
+"#
+        );
+        if let Ok(output) = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &onecore_script,
+            ])
+            .output()
+            && output.status.success()
+            && let Ok(bytes) = std::fs::read(&out_wav)
+            && bytes.len() > 44
+        {
+            let _ = std::fs::remove_file(&txt_file);
+            let _ = std::fs::remove_file(&out_wav);
+            return Ok(Some(bytes));
+        }
+        let _ = std::fs::remove_file(&out_wav);
+    }
+
+    let escaped_sapi_voice = trimmed_voice
+        .strip_prefix("onecore:")
+        .unwrap_or(trimmed_voice)
+        .replace('\'', "''");
     let script = format!(
         r#"
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$match = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled -and $_.VoiceInfo.Culture.Name.StartsWith('{voice_prefix}', [System.StringComparison]::OrdinalIgnoreCase) }} | Select-Object -First 1
+$voices = $s.GetInstalledVoices() | Where-Object {{ $_.Enabled }}
+$match = $null
+$wanted = '{escaped_sapi_voice}'
+if ($wanted -ne '') {{
+  $match = $voices | Where-Object {{ $_.VoiceInfo.Name -eq $wanted }} | Select-Object -First 1
+  if ($match -eq $null) {{
+    $match = $voices | Where-Object {{ $_.VoiceInfo.Name -like "*$wanted*" }} | Select-Object -First 1
+  }}
+}}
+if ($match -eq $null) {{
+  $match = $voices | Where-Object {{ $_.VoiceInfo.Culture.Name.StartsWith('{voice_prefix}', [System.StringComparison]::OrdinalIgnoreCase) }} | Select-Object -First 1
+}}
 if ($match -ne $null) {{ $s.SelectVoice($match.VoiceInfo.Name) }}
 $fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(22050, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
 $s.SetOutputToWaveFile('{wav_str}', $fmt)
@@ -306,6 +509,7 @@ fn synthesize_windows_sapi(
     _text: &str,
     _language: &str,
     _tts_rate: i8,
+    _local_voice: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     Ok(None)
 }

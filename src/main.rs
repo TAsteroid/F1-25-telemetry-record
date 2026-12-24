@@ -105,6 +105,21 @@ fn run_swofty_launcher_plugin() {
                 }
                 udp_worker = Some(UdpWorker::start(Arc::clone(&app_state)));
                 http_server = Some(HttpMcpServer::start(Arc::clone(&app_state)));
+                #[cfg(windows)]
+                {
+                    let voice_state = Arc::clone(&app_state);
+                    let _ = std::thread::Builder::new()
+                        .name("f1-tts-voice-scan".to_string())
+                        .spawn(move || {
+                            if let Ok(voices) = f1_ai_engineer::voice_io::list_local_tts_voices() {
+                                let mut guard =
+                                    voice_state.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.local_tts_voices = voices;
+                                guard.local_tts_voices_probed = true;
+                                guard.bump_ui_version();
+                            }
+                        });
+                }
                 state = Some(app_state);
 
                 Ok(json!({ "api": SWOFTY_LAUNCHER_API }))

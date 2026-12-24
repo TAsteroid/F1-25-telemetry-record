@@ -37,11 +37,11 @@
     - **赛道实时 MFD**：刹车平衡（`brake_bias_pct`）、开油/收油差速器（`diff_on/off_throttle_pct`）、燃油模式（`target_fuel_mix`），在游戏主线程即时写入生效；
     - **下一次进站设置**：轮胎配方切换（全雨胎 `Wet` / 半雨胎 `Inter` / 软 / 中 / 硬胎）、前翼角度调整（`next_front_wing_action: up/down/balance`）、本圈进站（`Box`）、策略弹窗确认/保持（`confirm/keep`），通过语音指令队列结合 `speech.line.end` 防冲突顺次下发；
     - **下一次进站胎压**：`next_tyre_pressure_psi` 通过 Swofty Core `queue_setup_step` 自动挂入下一次进站换胎队列，并在 **AI Commands** 与 MCP `get_command_status` 中回传逐项执行日志。
-  - **工程师语音播回游戏电台（`swofty::radio`）与风格/语速自定义**：AI 回复自动经 Windows SAPI（离线免 Key，支持按中/英文选音色、**可调语速 `tts_rate`** 与并发唯一临时文件清理）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台；支持 **干练（`terse`）/ 技术（`technical`）/ 亲和（`friendly`）/ 自定义人设（`custom`）** 风格及补充提示词（TTS 播报完整内容，游戏内字幕自动安全截断至 240 UTF-8 字节）。
-- **三模式自由切换：Antigravity CLI（`agy` 自动唤醒） / DeepSeek API / MCP Only（v0.3.0+）**：
-  - 在 Swofty 侧边栏 **Settings → AI Race Engineer & Voice Radio** 中可随时切换模式：`Antigravity CLI (agy)` / `Both` / `DeepSeek API` / `MCP Only`；
-  - **Antigravity CLI（`agy` 常驻热会话模式，推荐）**：后台常驻运行 `agy --input-format stream-json --output-format stream-json`（Windows 下静默无黑框，带 75s 回合超时保护与自动策略/车手提问优先级合并），车内按电台说话后直接零冷启动唤醒 Antigravity，自动调 MCP 读遥测并改游戏内 MFD/进站设置，同时保留整场比赛上下文；赛后在终端运行页面显示的 `agy --conversation <id>` 即可无缝接管同一场对话继续复盘调车。只需先登录一次 `agy`，执行 `agy mcp add f1-25-ai-engineer http://127.0.0.1:20779/mcp` 并在 `~/.gemini/antigravity-cli/settings.json` 中放行 `mcp(f1-25-ai-engineer/*)` 即可；
-  - **DeepSeek / OpenAI 兼容 API**：填入 DeepSeek API Key（支持 `deepseek-chat` / `deepseek-reasoner`），车内喊话后自动带遥测+天气预报+车损+燃油/ERS+前后车距分析并语音回播；
+  - **工程师语音播回游戏电台（`swofty::radio`）与风格/音色/语速自定义**：AI 回复自动经 Windows 本地离线语音（支持经典 **SAPI** 与 Windows 10/11 原生 **OneCore** 音色自动探测与下拉选择，如 `Microsoft Kangkang` 男声、`Huihui`、`Yaoyao` 等，并支持**可调语速 `tts_rate`**）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台；支持 **干练（`terse`）/ 技术（`technical`）/ 亲和（`friendly`）/ 自定义人设（`custom`）** 风格及补充提示词（TTS 播报完整内容，游戏内字幕自动安全截断至 240 UTF-8 字节）。
+- **按模式分栏设置 + 一键验证与模型下拉选择（v0.3.0 / v0.4.3）**：
+  - 在 Swofty 侧边栏 **Settings → AI Race Engineer — Mode, Language & Reply Style** 选择接入模式（`Antigravity CLI (agy)` / `DeepSeek API` / `MCP Only` / `Both`）保存后，下方仅展示该模式及所选 STT/TTS 后端对应的专属卡片，不再混排；
+  - **CLI 模式（预留多 CLI 扩展模板，当前支持 Antigravity CLI `agy`）**：提供 **Detect CLI & Fetch Models** 一键验证按钮，自动探测本机 `agy` 安装路径（`PATH` 与常见默认目录）并回填，运行 `agy --version` 与 `agy models` 直接将全部可用模型填充为**下拉选择框**（含 `CLI Default`）。后台常驻 `agy --input-format stream-json --output-format stream-json`（静默无黑框，带 75s 回合超时保护与自动策略/车手提问优先级合并），赛后可通过页面显示的 `agy --conversation <id>` 接管对话复盘；
+  - **DeepSeek / OpenAI 兼容 API 模式**：填入 Base URL 与 API Key 后点击 **Verify API & Fetch Models**，自动调用 `GET /models` 验证连通性与鉴权并将返回模型渲染为**下拉选择框**；
   - **Antigravity / MCP**：提供 **9 个 MCP Tools**（含 `execute_mfd_command`、`get_radio_requests`、`reply_to_radio`、`propose_setup_change`）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流（含 `auto_strategy_trigger`），详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
   - **多后端 STT**：默认 Windows 原生离线语音识别（免配置），也可切换为 OpenAI 兼容 STT API（如 SiliconFlow `FunAudioLLM/SenseVoiceSmall`、Groq Whisper）或本地 `whisper-cli.exe` 提升中文 F1 术语识别精度。
 

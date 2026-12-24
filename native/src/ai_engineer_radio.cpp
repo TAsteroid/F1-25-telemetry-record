@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.4.2).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.4.3).
 // Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
 // and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
 // next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
@@ -56,7 +56,7 @@ SWOFTY_SETTING(bool, enable_live_mfd_control, true);
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.4.2";
+constexpr const char *DLL_VERSION = "0.4.3";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
@@ -224,7 +224,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.4.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.4.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;

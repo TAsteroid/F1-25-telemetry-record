@@ -4311,5 +4311,426 @@ fn damage_debounce_merges_multi_impact_and_custom_engineer_style_and_rate() {
     assert_eq!(saved.tts_rate, 2);
     assert_eq!(saved.auto_strategy_damage_debounce_s, 6);
 
+    // 9. Verify every rendered UI tab only emits icons in Swofty Launcher's allowlist.
+    const SWOFTY_ICONS: &[&str] = &[
+        "activity",
+        "arrow-right-left",
+        "chevron-down",
+        "chevron-up",
+        "circle-alert",
+        "circle-check",
+        "copy",
+        "eraser",
+        "folder-open",
+        "gamepad",
+        "layers",
+        "lock",
+        "map",
+        "package",
+        "pencil",
+        "play",
+        "plus",
+        "puzzle",
+        "settings",
+        "shield-check",
+        "trash",
+        "upload",
+        "calendar",
+        "car",
+        "clock",
+        "cloud-rain",
+        "flag",
+        "gauge",
+        "history",
+        "info",
+        "refresh",
+        "save",
+        "search",
+        "timer",
+        "trending-down",
+        "trending-up",
+        "triangle-alert",
+        "trophy",
+        "undo",
+        "user",
+        "users",
+        "wallet",
+        "wrench",
+        "zap",
+    ];
+    fn assert_valid_icons(val: &serde_json::Value, tab: &str) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(icon) = map.get("icon").and_then(|v| v.as_str()) {
+                    assert!(
+                        SWOFTY_ICONS.contains(&icon),
+                        "tab '{tab}' emitted unsupported Swofty icon '{icon}'"
+                    );
+                }
+                for child in map.values() {
+                    assert_valid_icons(child, tab);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    assert_valid_icons(child, tab);
+                }
+            }
+            _ => {}
+        }
+    }
+    for tab in ["live", "laps", "radio", "commands", "settings"] {
+        ui.active_tab = tab.to_string();
+        let view = ui.build_view(&shared).unwrap();
+        assert_valid_icons(&view, tab);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn conditional_settings_ui_cli_api_verification_and_local_tts_voices() {
+    use f1_ai_engineer::agy_cli::parse_agy_models_output;
+    use f1_ai_engineer::config::{CliProvider, EngineerMode, SttProvider, TtsProvider};
+    use f1_ai_engineer::llm_client::verify_llm_api_and_list_models;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+    use f1_ai_engineer::voice_io::parse_local_tts_voices_output;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    // 1. Parse tabular `agy models` output (including ANSI codes) & JSON fallback.
+    let parsed_cli_models = parse_agy_models_output(
+        "\x1b[32mgemini-4-hydrogen-low\x1b[0m   Gemini Hydrogen (Low)\n\
+         gemini-helium-low       Gemini Helium (Low)\n\
+         gemini-4-neon-high      Gemini Neon (High)\n\
+         gemini-4-hydrogen-low   Duplicate Ignored\n",
+    );
+    assert_eq!(parsed_cli_models.len(), 3);
+    assert_eq!(parsed_cli_models[0].id, "gemini-4-hydrogen-low");
+    assert_eq!(
+        parsed_cli_models[0].label,
+        "Gemini Hydrogen (Low) [gemini-4-hydrogen-low]"
+    );
+    let parsed_json_models = parse_agy_models_output(
+        r#"[{"id":"gemini-4-carbon-low","displayName":"Gemini Carbon (Low)"}]"#,
+    );
+    assert_eq!(parsed_json_models.len(), 1);
+    assert_eq!(parsed_json_models[0].id, "gemini-4-carbon-low");
+
+    // 2. Parse SAPI + OneCore Windows local TTS voice output.
+    let parsed_voices = parse_local_tts_voices_output(
+        "sapi\tMicrosoft Huihui Desktop\tMicrosoft Huihui Desktop\tzh-CN\tFemale\n\
+         onecore\tonecore:Microsoft Kangkang\tMicrosoft Kangkang\tzh-CN\tMale\n\
+         sapi\tMicrosoft David Desktop\tMicrosoft David Desktop\ten-US\tMale\n",
+    );
+    assert_eq!(parsed_voices.len(), 3);
+    assert_eq!(parsed_voices[1].id, "onecore:Microsoft Kangkang");
+    assert!(parsed_voices[1].label.contains("Male"));
+    assert!(parsed_voices[1].label.contains("OneCore"));
+
+    // 3. Conditional Settings UI rendering per EngineerMode & STT/TTS providers.
+    let tmp_dir = temp_dir("v043_conditional_ui");
+    let shared = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.join("data"),
+        tmp_dir.join("cache"),
+        AddonConfig {
+            engineer_mode: EngineerMode::AntigravityCli,
+            stt_provider: SttProvider::WindowsNative,
+            tts_provider: TtsProvider::WindowsSapi,
+            ..AddonConfig::default()
+        },
+    )));
+    let mut ui = UiController {
+        active_tab: "settings".to_string(),
+        ..UiController::default()
+    };
+
+    // CLI mode: shows CLI card & verify_cli_models, hides API card & Cloud STT/TTS fields.
+    let cli_view = serde_json::to_string(&ui.build_view(&shared).unwrap()).unwrap();
+    assert!(cli_view.contains("cli_settings_form"));
+    assert!(cli_view.contains("verify_cli_models"));
+    assert!(cli_view.contains("tts_local_voice"));
+    assert!(!cli_view.contains("api_settings_form"));
+    assert!(!cli_view.contains("llm_api_key"));
+    assert!(!cli_view.contains("stt_base_url"));
+    assert!(!cli_view.contains("tts_base_url"));
+
+    // DeepSeek API mode: shows API card & verify_llm_api, hides CLI card.
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "ai_mode_settings_form",
+                "values": { "engineer_mode": "deepseek_api" }
+            }
+        }),
+    )
+    .unwrap();
+    let api_view = serde_json::to_string(&ui.build_view(&shared).unwrap()).unwrap();
+    assert!(api_view.contains("api_settings_form"));
+    assert!(api_view.contains("verify_llm_api"));
+    assert!(!api_view.contains("cli_settings_form"));
+    assert!(!api_view.contains("agy_cli_path"));
+
+    // MCP Only mode: hides both CLI and API cards, shows MCP endpoints card.
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "ai_mode_settings_form",
+                "values": { "engineer_mode": "mcp_only" }
+            }
+        }),
+    )
+    .unwrap();
+    let mcp_view = serde_json::to_string(&ui.build_view(&shared).unwrap()).unwrap();
+    assert!(mcp_view.contains("External MCP Server Endpoints"));
+    assert!(!mcp_view.contains("cli_settings_form"));
+    assert!(!mcp_view.contains("api_settings_form"));
+
+    // 4. End-to-end API verification (`verify_llm_api`) via local mock HTTP server.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.contains("Bearer sk-valid-test") {
+                let body = r#"{"data":[{"id":"deepseek-reasoner"},{"id":"deepseek-chat"}]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                let body = r#"{"error":"invalid_api_key"}"#;
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let bad_err = verify_llm_api_and_list_models(&base_url, "sk-wrong").unwrap_err();
+    assert!(
+        bad_err.contains("401"),
+        "expected 401 error, got: {bad_err}"
+    );
+
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "ai_mode_settings_form",
+                "values": { "engineer_mode": "deepseek_api" }
+            }
+        }),
+    )
+    .unwrap();
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "api_settings_form",
+                "values": {
+                    "llm_base_url": base_url,
+                    "llm_api_key": "sk-valid-test"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let verify_notice = ui
+        .handle_event(&shared, &json!({ "click": { "id": "verify_llm_api" } }))
+        .unwrap();
+    assert!(
+        verify_notice["notice"]
+            .as_str()
+            .unwrap()
+            .contains("loaded 2 model(s)"),
+        "unexpected notice: {verify_notice}"
+    );
+    let verified_api_view = serde_json::to_string(&ui.build_view(&shared).unwrap()).unwrap();
+    assert!(verified_api_view.contains("deepseek-reasoner"));
+    assert!(verified_api_view.contains("Verified · 2 model(s)"));
+    server_thread.join().unwrap();
+
+    // 5. End-to-end CLI verification (`verify_cli_models`) with a fake executable script on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_agy = tmp_dir.join("fake_agy.sh");
+        std::fs::write(
+            &fake_agy,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'agy 1.6.2'\n  exit 0\nfi\nif [ \"$1\" = \"models\" ]; then\n  echo 'gemini-4-hydrogen-low   Gemini Hydrogen (Low)'\n  echo 'gemini-helium-low       Gemini Helium (Low)'\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_agy).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_agy, perms).unwrap();
+
+        ui.handle_event(
+            &shared,
+            &json!({
+                "submit": {
+                    "form": "ai_mode_settings_form",
+                    "values": { "engineer_mode": "antigravity_cli" }
+                }
+            }),
+        )
+        .unwrap();
+        ui.handle_event(
+            &shared,
+            &json!({
+                "submit": {
+                    "form": "cli_settings_form",
+                    "values": {
+                        "cli_provider": "antigravity",
+                        "agy_cli_path": fake_agy.display().to_string()
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let cli_notice = ui
+            .handle_event(&shared, &json!({ "click": { "id": "verify_cli_models" } }))
+            .unwrap();
+        assert!(
+            cli_notice["notice"]
+                .as_str()
+                .unwrap()
+                .contains("loaded 2 model(s)"),
+            "unexpected cli notice: {cli_notice}"
+        );
+        let cli_verified_view = serde_json::to_string(&ui.build_view(&shared).unwrap()).unwrap();
+        assert!(cli_verified_view.contains("Gemini Hydrogen (Low) [gemini-4-hydrogen-low]"));
+        assert!(cli_verified_view.contains("Gemini Helium (Low) [gemini-helium-low]"));
+    }
+
+    // 6. Local TTS voice selection persistence & STT/TTS conditional rendering.
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.local_tts_voices = parsed_voices;
+    }
+    let voice_view = serde_json::to_string(&ui.build_view(&shared).unwrap()).unwrap();
+    assert!(voice_view.contains("onecore:Microsoft Kangkang"));
+    ui.handle_event(
+        &shared,
+        &json!({
+            "submit": {
+                "form": "voice_io_settings_form",
+                "values": {
+                    "tts_provider": "windows_sapi",
+                    "tts_local_voice": "onecore:Microsoft Kangkang",
+                    "tts_rate": "2"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let reloaded = AddonConfig::load(&tmp_dir.join("data"));
+    assert_eq!(reloaded.cli_provider, CliProvider::Antigravity);
+    assert_eq!(reloaded.tts_local_voice, "onecore:Microsoft Kangkang");
+    assert_eq!(reloaded.tts_rate, 2);
+
+    // Exhaustively validate Swofty icons across every EngineerMode & STT/TTS provider combination.
+    const SWOFTY_ICONS: &[&str] = &[
+        "activity",
+        "arrow-right-left",
+        "chevron-down",
+        "chevron-up",
+        "circle-alert",
+        "circle-check",
+        "copy",
+        "eraser",
+        "folder-open",
+        "gamepad",
+        "layers",
+        "lock",
+        "map",
+        "package",
+        "pencil",
+        "play",
+        "plus",
+        "puzzle",
+        "settings",
+        "shield-check",
+        "trash",
+        "upload",
+        "calendar",
+        "car",
+        "clock",
+        "cloud-rain",
+        "flag",
+        "gauge",
+        "history",
+        "info",
+        "refresh",
+        "save",
+        "search",
+        "timer",
+        "trending-down",
+        "trending-up",
+        "triangle-alert",
+        "trophy",
+        "undo",
+        "user",
+        "users",
+        "wallet",
+        "wrench",
+        "zap",
+    ];
+    fn check_icons(val: &serde_json::Value, ctx: &str) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(icon) = map.get("icon").and_then(|v| v.as_str()) {
+                    assert!(
+                        SWOFTY_ICONS.contains(&icon),
+                        "{ctx} emitted unsupported Swofty icon '{icon}'"
+                    );
+                }
+                for child in map.values() {
+                    check_icons(child, ctx);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    check_icons(child, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+    for mode in [
+        EngineerMode::AntigravityCli,
+        EngineerMode::DeepseekApi,
+        EngineerMode::McpOnly,
+        EngineerMode::Both,
+    ] {
+        for (stt, tts) in [
+            (SttProvider::WindowsNative, TtsProvider::WindowsSapi),
+            (SttProvider::OpenaiCompatible, TtsProvider::OpenaiCompatible),
+            (SttProvider::WhisperCli, TtsProvider::TextOnly),
+        ] {
+            {
+                let mut g = shared.lock().unwrap();
+                g.config.engineer_mode = mode;
+                g.config.stt_provider = stt;
+                g.config.tts_provider = tts;
+            }
+            for tab in ["live", "laps", "radio", "commands", "settings"] {
+                ui.active_tab = tab.to_string();
+                let view = ui.build_view(&shared).unwrap();
+                check_icons(&view, &format!("{mode:?}/{stt:?}/{tts:?}/{tab}"));
+            }
+        }
+    }
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

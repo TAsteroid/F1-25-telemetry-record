@@ -3,12 +3,14 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::agy_cli::probe_agy_cli;
+use crate::agy_cli::probe_cli_and_models;
 use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
 use crate::config::{
-    EngineerMode, EngineerStyle, HotlapSelectionMode, SamplingMode, SttProvider, TtsProvider,
+    CliProvider, EngineerMode, EngineerStyle, HotlapSelectionMode, SamplingMode, SttProvider,
+    TtsProvider,
 };
 use crate::exporter::{export_telemetry, write_mcp_config_example};
+use crate::llm_client::verify_llm_api_and_list_models;
 use crate::protocol::types::{
     actual_tyre_compound_name, ers_deploy_mode_name_for_format, forecast_accuracy_name,
     format_lap_time_ms, fuel_mix_name, safety_car_status_name, session_type_name,
@@ -17,6 +19,7 @@ use crate::protocol::types::{
 use crate::radio_hub::RadioRequestStatus;
 use crate::radio_service::submit_radio_question;
 use crate::state::AppState;
+use crate::voice_io::list_local_tts_voices;
 
 /// UI state owned by the Swofty RPC loop (active tab & last rendered version).
 pub struct UiController {
@@ -258,7 +261,13 @@ impl UiController {
         if let Some(submit) = event.get("submit") {
             match submit["form"].as_str() {
                 Some("settings_form") => return apply_settings_submit(state, &submit["values"]),
-                Some("ai_voice_settings_form") => {
+                Some(
+                    "ai_mode_settings_form"
+                    | "cli_settings_form"
+                    | "api_settings_form"
+                    | "voice_io_settings_form"
+                    | "ai_voice_settings_form",
+                ) => {
                     return apply_ai_voice_settings_submit(state, &submit["values"]);
                 }
                 Some("auto_strategy_settings_form") => {
@@ -1181,14 +1190,14 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         }
     });
 
-    let ai_voice_card = json!({
+    let ai_mode_card = json!({
         "card": {
-            "title": "AI Race Engineer (Antigravity CLI / DeepSeek API / MCP) & Voice Radio",
+            "title": "AI Race Engineer — Mode, Language & Reply Style",
             "blocks": [{
                 "form": {
-                    "id": "ai_voice_settings_form",
+                    "id": "ai_mode_settings_form",
                     "columns": 2,
-                    "apply": "Save AI & Voice Settings",
+                    "apply": "Save Mode & Style",
                     "fields": [
                         {
                             "select": {
@@ -1197,11 +1206,11 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                                 "value": cfg.engineer_mode.as_str(),
                                 "options": [
                                     { "value": "antigravity_cli", "label": EngineerMode::AntigravityCli.label() },
-                                    { "value": "both", "label": EngineerMode::Both.label() },
                                     { "value": "deepseek_api", "label": EngineerMode::DeepseekApi.label() },
-                                    { "value": "mcp_only", "label": EngineerMode::McpOnly.label() }
+                                    { "value": "mcp_only", "label": EngineerMode::McpOnly.label() },
+                                    { "value": "both", "label": EngineerMode::Both.label() }
                                 ],
-                                "help": "Choose Antigravity CLI (`agy`) for hands-free in-race MCP auto-wake, or Both/DeepSeek API."
+                                "help": "Pick your backend and click Save — only matching configuration cards will be shown below."
                             }
                         },
                         {
@@ -1226,7 +1235,7 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                                     { "value": "friendly", "label": EngineerStyle::Friendly.label() },
                                     { "value": "custom", "label": EngineerStyle::Custom.label() }
                                 ],
-                                "help": "Controls response length and tone across agy CLI, DeepSeek API, and MCP. TTS speaks full reply; game subtitles auto-cap at 240B."
+                                "help": "Controls response length and tone across CLI, LLM API, and MCP. TTS speaks full reply; game subtitles auto-cap at 240B."
                             }
                         },
                         {
@@ -1237,193 +1246,508 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                                 "placeholder": "e.g. Call me Boss; always report gap to car ahead & tyre core temps.",
                                 "help": "Appended to presets, or used as the full style instruction in Custom mode (max 600 chars)."
                             }
-                        },
-                        {
-                            "text": {
-                                "id": "agy_cli_path",
-                                "label": "Antigravity CLI Executable (`agy`)",
-                                "value": cfg.agy_cli_path,
-                                "placeholder": "agy",
-                                "help": "Command name on PATH or full path to agy.exe (sign in once interactively first)."
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "agy_model",
-                                "label": "Antigravity CLI Model (Optional)",
-                                "value": cfg.agy_model,
-                                "placeholder": "Leave blank for CLI default (e.g. gemini-4-hydrogen-medium)",
-                                "help": "Run `agy models` to see available slugs. Fast models keep radio latency low."
-                            }
-                        },
-                        {
-                            "select": {
-                                "id": "agy_effort",
-                                "label": "Antigravity CLI Effort",
-                                "value": cfg.agy_effort,
-                                "options": [
-                                    { "value": "", "label": "CLI Default" },
-                                    { "value": "low", "label": "Low (Fastest Pit-Wall Radio)" },
-                                    { "value": "medium", "label": "Medium (Balanced)" },
-                                    { "value": "high", "label": "High (Deep Strategy)" }
-                                ]
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "agy_mcp_server_name",
-                                "label": "Antigravity MCP Server ID",
-                                "value": cfg.agy_mcp_server_name,
-                                "placeholder": "f1-25-ai-engineer",
-                                "help": "Must match the server name in ~/.gemini/config/mcp_config.json."
-                            }
-                        },
-                        {
-                            "toggle": {
-                                "id": "agy_skip_permissions",
-                                "label": "agy --dangerously-skip-permissions",
-                                "value": cfg.agy_skip_permissions,
-                                "help": "Off by default (recommended: add mcp(f1-25-ai-engineer/*) to ~/.gemini/antigravity-cli/settings.json instead)."
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "llm_base_url",
-                                "label": "LLM API Base URL (DeepSeek / OpenAI)",
-                                "value": cfg.llm_base_url,
-                                "placeholder": "https://api.deepseek.com/v1",
-                                "help": "Used in Both or DeepSeek API mode."
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "llm_model",
-                                "label": "LLM Model Name",
-                                "value": cfg.llm_model,
-                                "placeholder": "deepseek-chat",
-                                "help": "e.g. deepseek-chat (fast radio) or deepseek-reasoner."
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "llm_api_key",
-                                "label": "DeepSeek / LLM API Key",
-                                "value": cfg.llm_api_key,
-                                "placeholder": "sk-...",
-                                "help": "Stored locally in your Swofty addon config.json only."
-                            }
-                        },
-                        {
-                            "select": {
-                                "id": "stt_provider",
-                                "label": "Voice-to-Text (STT) Backend",
-                                "value": cfg.stt_provider.as_str(),
-                                "options": [
-                                    { "value": "windows_native", "label": "Windows Built-in Speech (Free, Offline)" },
-                                    { "value": "openai_compatible", "label": "OpenAI-Compatible STT API (SiliconFlow / Groq / Whisper)" },
-                                    { "value": "whisper_cli", "label": "Local whisper-cli.exe" }
-                                ],
-                                "help": "Used when you press F1 25's Talk button to speak to your AI Engineer."
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "stt_base_url",
-                                "label": "Cloud STT Base URL (if API mode)",
-                                "value": cfg.stt_base_url,
-                                "placeholder": "https://api.siliconflow.cn/v1"
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "stt_model",
-                                "label": "Cloud STT Model",
-                                "value": cfg.stt_model,
-                                "placeholder": "FunAudioLLM/SenseVoiceSmall"
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "stt_api_key",
-                                "label": "Cloud STT API Key",
-                                "value": cfg.stt_api_key,
-                                "placeholder": "Optional API key for Groq / SiliconFlow / OpenAI STT"
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "whisper_cli_cmd",
-                                "label": "Local Whisper CLI (exe|model)",
-                                "value": cfg.whisper_cli_cmd,
-                                "placeholder": "C:\\tools\\whisper-cli.exe|C:\\tools\\ggml-small.bin"
-                            }
-                        },
-                        {
-                            "select": {
-                                "id": "tts_provider",
-                                "label": "Radio Voice Playback (TTS)",
-                                "value": cfg.tts_provider.as_str(),
-                                "options": [
-                                    { "value": "windows_sapi", "label": "Windows SAPI Offline Voice (Free, 16-bit WAV)" },
-                                    { "value": "openai_compatible", "label": "OpenAI-Compatible TTS API (/audio/speech)" },
-                                    { "value": "text_only", "label": "Text Only (Subtitles & UI Log)" }
-                                ]
-                            }
-                        },
-                        {
-                            "select": {
-                                "id": "tts_rate",
-                                "label": "Windows SAPI Speech Rate",
-                                "value": cfg.tts_rate.to_string(),
-                                "options": [
-                                    { "value": "-2", "label": "Slow (-2 · Calm)" },
-                                    { "value": "-1", "label": "Slightly Slow (-1)" },
-                                    { "value": "0", "label": "Normal (0 · Standard)" },
-                                    { "value": "1", "label": "Brisk (+1 · Default)" },
-                                    { "value": "2", "label": "Fast (+2 · Race Pace)" },
-                                    { "value": "3", "label": "Very Fast (+3 · Rapid)" },
-                                    { "value": "4", "label": "Ultra Fast (+4)" }
-                                ],
-                                "help": "Applies to offline Windows SAPI voice playback (cloud TTS deferred)."
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "tts_base_url",
-                                "label": "Cloud TTS Base URL (if API mode)",
-                                "value": cfg.tts_base_url,
-                                "placeholder": "Optional /v1 base URL"
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "tts_api_key",
-                                "label": "Cloud TTS API Key",
-                                "value": cfg.tts_api_key,
-                                "placeholder": "Optional API key"
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "tts_model",
-                                "label": "Cloud TTS Model",
-                                "value": cfg.tts_model,
-                                "placeholder": "tts-1"
-                            }
-                        },
-                        {
-                            "text": {
-                                "id": "tts_voice",
-                                "label": "Cloud TTS Voice",
-                                "value": cfg.tts_voice,
-                                "placeholder": "alloy"
-                            }
                         }
                     ]
                 }
             }]
         }
     });
+
+    let mut cards = vec![folder_card, form, ai_mode_card];
+
+    // Conditional Card A: CLI Agent Settings (extensible template for Antigravity CLI and future CLIs).
+    if cfg.engineer_mode.uses_agy_cli() {
+        let cli_pill = if let Some(probe) = &guard.cli_probe {
+            json!({
+                "text": format!("Verified · {} model(s)", probe.models.len()),
+                "tone": "good",
+                "dot": true
+            })
+        } else if guard.cli_probe_error.is_some() {
+            json!({ "text": "CLI Check Failed", "tone": "bad", "dot": true })
+        } else {
+            json!({ "text": "Click Detect CLI & Fetch Models", "tone": "accent" })
+        };
+
+        let mut cli_blocks: Vec<Value> = Vec::new();
+        let mut cli_facts: Vec<Value> = Vec::new();
+        if let Some(probe) = &guard.cli_probe {
+            cli_facts
+                .push(json!({ "label": "Detected Executable", "value": probe.executable_path }));
+            cli_facts.push(json!({ "label": "CLI Version", "value": probe.version }));
+        }
+        if let Some(err) = &guard.cli_probe_error {
+            cli_facts.push(json!({ "label": "Last Verification Error", "value": err }));
+        }
+        if !cli_facts.is_empty() {
+            cli_blocks.push(json!({ "facts": cli_facts }));
+        }
+
+        cli_blocks.push(json!({
+            "buttons": [
+                {
+                    "id": "verify_cli_models",
+                    "label": "Detect CLI & Fetch Models",
+                    "icon": "search",
+                    "style": "primary"
+                },
+                {
+                    "id": "reset_agy_session",
+                    "label": "Reset CLI Race Session",
+                    "icon": "refresh"
+                },
+                {
+                    "id": "write_mcp_config",
+                    "label": "Generate MCP Setup Guide",
+                    "icon": "save"
+                }
+            ]
+        }));
+
+        let mut cli_model_options = vec![json!({
+            "value": "",
+            "label": if guard.cli_probe.is_some() {
+                "CLI Default Model"
+            } else {
+                "CLI Default (click 'Detect CLI & Fetch Models' above to load list)"
+            }
+        })];
+        let mut has_current_cli_model = cfg.agy_model.is_empty();
+        if let Some(probe) = &guard.cli_probe {
+            for m in &probe.models {
+                if m.id == cfg.agy_model {
+                    has_current_cli_model = true;
+                }
+                cli_model_options.push(json!({
+                    "value": m.id,
+                    "label": m.label
+                }));
+            }
+        }
+        if !has_current_cli_model {
+            cli_model_options.push(json!({
+                "value": cfg.agy_model,
+                "label": format!("{} (Saved)", cfg.agy_model)
+            }));
+        }
+
+        cli_blocks.push(json!({
+            "form": {
+                "id": "cli_settings_form",
+                "columns": 2,
+                "apply": "Save CLI Settings",
+                "fields": [
+                    {
+                        "select": {
+                            "id": "cli_provider",
+                            "label": "CLI Agent Provider",
+                            "value": cfg.cli_provider.as_str(),
+                            "options": [
+                                { "value": "antigravity", "label": CliProvider::Antigravity.label() }
+                            ],
+                            "help": "Extensible CLI adapter slot (Antigravity CLI currently supported)."
+                        }
+                    },
+                    {
+                        "text": {
+                            "id": "agy_cli_path",
+                            "label": "CLI Executable Path",
+                            "value": cfg.agy_cli_path,
+                            "placeholder": "agy (auto-filled when you click Detect CLI)",
+                            "help": "Auto-detects PATH and default Windows/Unix install folders when verified."
+                        }
+                    },
+                    {
+                        "select": {
+                            "id": "agy_model",
+                            "label": "CLI Model",
+                            "value": cfg.agy_model,
+                            "options": cli_model_options,
+                            "help": "Click 'Detect CLI & Fetch Models' above to populate all available models. Fast low-effort models minimize radio latency."
+                        }
+                    },
+                    {
+                        "select": {
+                            "id": "agy_effort",
+                            "label": "CLI Reasoning Effort",
+                            "value": cfg.agy_effort,
+                            "options": [
+                                { "value": "", "label": "CLI Default (Recommended when model already includes -low/-medium/-high)" },
+                                { "value": "low", "label": "Low (Fastest Pit-Wall Radio)" },
+                                { "value": "medium", "label": "Medium (Balanced)" },
+                                { "value": "high", "label": "High (Deep Strategy)" }
+                            ]
+                        }
+                    },
+                    {
+                        "text": {
+                            "id": "agy_mcp_server_name",
+                            "label": "MCP Server ID",
+                            "value": cfg.agy_mcp_server_name,
+                            "placeholder": "f1-25-ai-engineer",
+                            "help": "Must match the server name in ~/.gemini/config/mcp_config.json."
+                        }
+                    },
+                    {
+                        "toggle": {
+                            "id": "agy_skip_permissions",
+                            "label": "CLI --dangerously-skip-permissions",
+                            "value": cfg.agy_skip_permissions,
+                            "help": "Off by default (recommended: allow mcp(f1-25-ai-engineer/*) in ~/.gemini/antigravity-cli/settings.json instead)."
+                        }
+                    }
+                ]
+            }
+        }));
+
+        cards.push(json!({
+            "card": {
+                "title": format!("CLI Agent Settings ({})", cfg.cli_provider.label()),
+                "pills": [cli_pill],
+                "blocks": cli_blocks
+            }
+        }));
+    }
+
+    // Conditional Card B: OpenAI-Compatible / DeepSeek API Settings.
+    if cfg.engineer_mode.uses_llm() {
+        let api_pill = if let Some(verify) = &guard.api_verify {
+            json!({
+                "text": format!("Verified · {} model(s)", verify.models.len()),
+                "tone": "good",
+                "dot": true
+            })
+        } else if guard.api_verify_error.is_some() {
+            json!({ "text": "API Check Failed", "tone": "bad", "dot": true })
+        } else if cfg.llm_api_key.is_empty() {
+            json!({ "text": "API Key Not Set", "tone": "warn" })
+        } else {
+            json!({ "text": "Ready to Verify", "tone": "accent" })
+        };
+
+        let mut api_blocks: Vec<Value> = Vec::new();
+        let mut api_facts: Vec<Value> = Vec::new();
+        if let Some(verify) = &guard.api_verify {
+            api_facts.push(json!({
+                "label": "Verified Endpoint",
+                "value": format!("{} ({} models)", verify.base_url, verify.models.len())
+            }));
+        }
+        if let Some(err) = &guard.api_verify_error {
+            api_facts.push(json!({ "label": "Last API Verification Error", "value": err }));
+        }
+        if !api_facts.is_empty() {
+            api_blocks.push(json!({ "facts": api_facts }));
+        }
+
+        api_blocks.push(json!({
+            "buttons": [
+                {
+                    "id": "verify_llm_api",
+                    "label": "Verify API & Fetch Models",
+                    "icon": "search",
+                    "style": "primary"
+                }
+            ]
+        }));
+
+        let llm_model_field = if let Some(verify) = &guard.api_verify
+            && !verify.models.is_empty()
+        {
+            let mut opts = Vec::new();
+            let mut found_saved = false;
+            for m in &verify.models {
+                if m == &cfg.llm_model {
+                    found_saved = true;
+                }
+                opts.push(json!({ "value": m, "label": m }));
+            }
+            if !found_saved && !cfg.llm_model.is_empty() {
+                opts.insert(
+                    0,
+                    json!({
+                        "value": cfg.llm_model,
+                        "label": format!("{} (Saved)", cfg.llm_model)
+                    }),
+                );
+            }
+            json!({
+                "select": {
+                    "id": "llm_model",
+                    "label": "LLM Model",
+                    "value": cfg.llm_model,
+                    "options": opts,
+                    "help": "Loaded from GET /models. Select a fast chat model for low-latency pit-wall radio."
+                }
+            })
+        } else {
+            json!({
+                "text": {
+                    "id": "llm_model",
+                    "label": "LLM Model Name",
+                    "value": cfg.llm_model,
+                    "placeholder": "deepseek-chat",
+                    "help": "Save Base URL & API Key first, then click 'Verify API & Fetch Models' above to pick from a dropdown."
+                }
+            })
+        };
+
+        api_blocks.push(json!({
+            "form": {
+                "id": "api_settings_form",
+                "columns": 2,
+                "apply": "Save API Settings",
+                "fields": [
+                    {
+                        "text": {
+                            "id": "llm_base_url",
+                            "label": "LLM API Base URL (DeepSeek / OpenAI)",
+                            "value": cfg.llm_base_url,
+                            "placeholder": "https://api.deepseek.com/v1",
+                            "help": "OpenAI-compatible /v1 endpoint. Save before clicking Verify."
+                        }
+                    },
+                    {
+                        "text": {
+                            "id": "llm_api_key",
+                            "label": "LLM API Key",
+                            "value": cfg.llm_api_key,
+                            "placeholder": "sk-...",
+                            "help": "Stored locally in your Swofty addon config.json only."
+                        }
+                    },
+                    llm_model_field
+                ]
+            }
+        }));
+
+        cards.push(json!({
+            "card": {
+                "title": "LLM API Settings (DeepSeek / OpenAI-Compatible)",
+                "pills": [api_pill],
+                "blocks": api_blocks
+            }
+        }));
+    }
+
+    // Conditional Card C: MCP Server Integration info for MCP-Only / Both modes.
+    if matches!(
+        cfg.engineer_mode,
+        EngineerMode::McpOnly | EngineerMode::Both
+    ) {
+        let mcp_url = format!("http://127.0.0.1:{}/mcp", cfg.mcp_http_port);
+        let sse_url = format!("http://127.0.0.1:{}/api/v1/events", cfg.mcp_http_port);
+        cards.push(json!({
+            "card": {
+                "title": "External MCP Server Endpoints",
+                "blocks": [
+                    {
+                        "facts": [
+                            { "label": "Streamable HTTP MCP", "value": mcp_url },
+                            { "label": "SSE Event Stream", "value": sse_url }
+                        ]
+                    },
+                    {
+                        "buttons": [
+                            {
+                                "id": "write_mcp_config",
+                                "label": "Generate MCP Setup Guide",
+                                "icon": "save"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }));
+    }
+
+    // Conditional Voice Input (STT) & Radio Playback (TTS) Card.
+    let mut voice_blocks: Vec<Value> = Vec::new();
+    if cfg.tts_provider == TtsProvider::WindowsSapi {
+        voice_blocks.push(json!({
+            "buttons": [
+                {
+                    "id": "refresh_local_voices",
+                    "label": "Detect Local Windows Voices",
+                    "icon": "refresh"
+                }
+            ]
+        }));
+    }
+
+    let mut voice_fields: Vec<Value> = vec![json!({
+        "select": {
+            "id": "stt_provider",
+            "label": "Voice-to-Text (STT) Backend",
+            "value": cfg.stt_provider.as_str(),
+            "options": [
+                { "value": "windows_native", "label": "Windows Built-in Speech (Free, Offline)" },
+                { "value": "openai_compatible", "label": "OpenAI-Compatible STT API (SiliconFlow / Groq / Whisper)" },
+                { "value": "whisper_cli", "label": "Local whisper-cli.exe" }
+            ],
+            "help": "Used when you press F1 25's Talk button. Save after switching to show matching backend options."
+        }
+    })];
+
+    match cfg.stt_provider {
+        SttProvider::WindowsNative => {}
+        SttProvider::OpenaiCompatible => {
+            voice_fields.push(json!({
+                "text": {
+                    "id": "stt_base_url",
+                    "label": "Cloud STT Base URL",
+                    "value": cfg.stt_base_url,
+                    "placeholder": "https://api.siliconflow.cn/v1"
+                }
+            }));
+            voice_fields.push(json!({
+                "text": {
+                    "id": "stt_model",
+                    "label": "Cloud STT Model",
+                    "value": cfg.stt_model,
+                    "placeholder": "FunAudioLLM/SenseVoiceSmall"
+                }
+            }));
+            voice_fields.push(json!({
+                "text": {
+                    "id": "stt_api_key",
+                    "label": "Cloud STT API Key",
+                    "value": cfg.stt_api_key,
+                    "placeholder": "API key for Groq / SiliconFlow / OpenAI STT"
+                }
+            }));
+        }
+        SttProvider::WhisperCli => {
+            voice_fields.push(json!({
+                "text": {
+                    "id": "whisper_cli_cmd",
+                    "label": "Local Whisper CLI (exe|model)",
+                    "value": cfg.whisper_cli_cmd,
+                    "placeholder": "C:\\tools\\whisper-cli.exe|C:\\tools\\ggml-small.bin"
+                }
+            }));
+        }
+    }
+
+    voice_fields.push(json!({
+        "select": {
+            "id": "tts_provider",
+            "label": "Radio Voice Playback (TTS)",
+            "value": cfg.tts_provider.as_str(),
+            "options": [
+                { "value": "windows_sapi", "label": "Windows Local Offline Voice (SAPI / OneCore, Free)" },
+                { "value": "openai_compatible", "label": "OpenAI-Compatible Cloud TTS (/audio/speech)" },
+                { "value": "text_only", "label": "Text Only (Subtitles & UI Log)" }
+            ],
+            "help": "Save after switching to show only the selected TTS backend's options."
+        }
+    }));
+
+    match cfg.tts_provider {
+        TtsProvider::WindowsSapi => {
+            let mut local_voice_opts = vec![json!({
+                "value": "",
+                "label": if guard.local_tts_voices.is_empty() {
+                    "Auto (Match Language — click 'Detect Local Windows Voices' above)"
+                } else {
+                    "Auto (Match Language)"
+                }
+            })];
+            let mut has_saved_voice = cfg.tts_local_voice.is_empty();
+            for v in &guard.local_tts_voices {
+                if v.id == cfg.tts_local_voice {
+                    has_saved_voice = true;
+                }
+                local_voice_opts.push(json!({
+                    "value": v.id,
+                    "label": v.label
+                }));
+            }
+            if !has_saved_voice {
+                local_voice_opts.push(json!({
+                    "value": cfg.tts_local_voice,
+                    "label": format!("{} (Saved)", cfg.tts_local_voice)
+                }));
+            }
+            voice_fields.push(json!({
+                "select": {
+                    "id": "tts_local_voice",
+                    "label": "Windows Local Voice (SAPI / OneCore)",
+                    "value": cfg.tts_local_voice,
+                    "options": local_voice_opts,
+                    "help": "Supports installed SAPI voices and Windows 10/11 OneCore voices (e.g. Kangkang Male / Yaoyao / Huihui)."
+                }
+            }));
+            voice_fields.push(json!({
+                "select": {
+                    "id": "tts_rate",
+                    "label": "Windows Local Speech Rate",
+                    "value": cfg.tts_rate.to_string(),
+                    "options": [
+                        { "value": "-2", "label": "Slow (-2 · Calm)" },
+                        { "value": "-1", "label": "Slightly Slow (-1)" },
+                        { "value": "0", "label": "Normal (0 · Standard)" },
+                        { "value": "1", "label": "Brisk (+1 · Default)" },
+                        { "value": "2", "label": "Fast (+2 · Race Pace)" },
+                        { "value": "3", "label": "Very Fast (+3 · Rapid)" },
+                        { "value": "4", "label": "Ultra Fast (+4)" }
+                    ],
+                    "help": "Applies to offline Windows SAPI & OneCore voice playback."
+                }
+            }));
+        }
+        TtsProvider::OpenaiCompatible => {
+            voice_fields.push(json!({
+                "text": {
+                    "id": "tts_base_url",
+                    "label": "Cloud TTS Base URL",
+                    "value": cfg.tts_base_url,
+                    "placeholder": "Optional /v1 base URL"
+                }
+            }));
+            voice_fields.push(json!({
+                "text": {
+                    "id": "tts_api_key",
+                    "label": "Cloud TTS API Key",
+                    "value": cfg.tts_api_key,
+                    "placeholder": "Optional API key"
+                }
+            }));
+            voice_fields.push(json!({
+                "text": {
+                    "id": "tts_model",
+                    "label": "Cloud TTS Model",
+                    "value": cfg.tts_model,
+                    "placeholder": "tts-1"
+                }
+            }));
+            voice_fields.push(json!({
+                "text": {
+                    "id": "tts_voice",
+                    "label": "Cloud TTS Voice",
+                    "value": cfg.tts_voice,
+                    "placeholder": "alloy"
+                }
+            }));
+        }
+        TtsProvider::TextOnly => {}
+    }
+
+    voice_blocks.push(json!({
+        "form": {
+            "id": "voice_io_settings_form",
+            "columns": 2,
+            "apply": "Save Voice Settings",
+            "fields": voice_fields
+        }
+    }));
+
+    cards.push(json!({
+        "card": {
+            "title": "Voice Input (STT) & Radio Playback (TTS)",
+            "blocks": voice_blocks
+        }
+    }));
 
     let auto_strategy_card = json!({
         "card": {
@@ -1532,7 +1856,8 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         }
     });
 
-    vec![folder_card, form, ai_voice_card, auto_strategy_card]
+    cards.push(auto_strategy_card);
+    cards
 }
 
 fn build_radio_tab(guard: &AppState) -> Vec<Value> {
@@ -1602,11 +1927,17 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         "OFF".to_string()
     };
 
+    let tts_display =
+        if cfg.tts_provider == TtsProvider::WindowsSapi && !cfg.tts_local_voice.is_empty() {
+            format!("{} ({})", cfg.tts_provider.as_str(), cfg.tts_local_voice)
+        } else {
+            cfg.tts_provider.as_str().to_string()
+        };
     let mut status_facts = vec![
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
         json!({ "label": "Reply Style / SAPI Rate", "value": format!("{} ({}) · rate {:+}", cfg.engineer_style.as_str(), cfg.engineer_language, cfg.tts_rate) }),
         json!({ "label": "Auto Race Strategy", "value": format!("{auto_strat_summary} · Dmg Debounce {}s", cfg.auto_strategy_damage_debounce_s) }),
-        json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), cfg.tts_provider.as_str()) }),
+        json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), tts_display) }),
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
         json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
     ];
@@ -1653,7 +1984,7 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
                 { "facts": status_facts },
                 {
                     "buttons": [
-                        { "id": "test_agy_cli", "label": "Test `agy` CLI", "icon": "terminal" },
+                        { "id": "test_agy_cli", "label": "Test `agy` CLI", "icon": "play" },
                         { "id": "reset_agy_session", "label": "Reset `agy` Race Session", "icon": "refresh" },
                         { "id": "write_mcp_config", "label": "Generate MCP & `agy` Setup Guide", "icon": "save" }
                     ]
@@ -1776,6 +2107,9 @@ fn apply_ai_voice_settings_submit(
     values: &Value,
 ) -> Result<Value, String> {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_cli_provider = guard.config.cli_provider;
+    let prev_cli_path = guard.config.agy_cli_path.clone();
+    let prev_llm_base = guard.config.llm_base_url.clone();
     let cfg = &mut guard.config;
 
     if let Some(s) = values["engineer_mode"].as_str()
@@ -1793,6 +2127,11 @@ fn apply_ai_voice_settings_submit(
     }
     if let Some(s) = values["engineer_custom_style_prompt"].as_str() {
         cfg.engineer_custom_style_prompt = s.to_string();
+    }
+    if let Some(s) = values["cli_provider"].as_str()
+        && let Some(provider) = CliProvider::from_str_opt(s)
+    {
+        cfg.cli_provider = provider;
     }
     if let Some(s) = values["agy_cli_path"].as_str() {
         cfg.agy_cli_path = s.to_string();
@@ -1840,6 +2179,9 @@ fn apply_ai_voice_settings_submit(
     {
         cfg.tts_provider = p;
     }
+    if let Some(s) = values["tts_local_voice"].as_str() {
+        cfg.tts_local_voice = s.to_string();
+    }
     if let Some(rate) = values["tts_rate"]
         .as_str()
         .and_then(|s| s.parse::<i8>().ok())
@@ -1861,8 +2203,18 @@ fn apply_ai_voice_settings_submit(
     }
 
     cfg.sanitize();
+    let cli_changed = cfg.cli_provider != prev_cli_provider || cfg.agy_cli_path != prev_cli_path;
+    let api_base_changed = cfg.llm_base_url != prev_llm_base;
     let cfg_clone = cfg.clone();
     let data_dir = guard.data_dir.clone();
+    if cli_changed {
+        guard.cli_probe = None;
+        guard.cli_probe_error = None;
+    }
+    if api_base_changed {
+        guard.api_verify = None;
+        guard.api_verify_error = None;
+    }
     cfg_clone.save(&data_dir)?;
     let _ = write_mcp_config_example(&cfg_clone, &data_dir);
     guard.bump_ui_version();
@@ -2041,27 +2393,102 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
                 json!({ "notice": format!("Wrote MCP & Antigravity CLI setup guide to {}", path.display()) }),
             )
         }
-        "test_agy_cli" => {
-            let cli_path = {
+        "verify_cli_models" | "test_agy_cli" => {
+            let (provider, cli_path) = {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.config.agy_cli_path.clone()
+                (guard.config.cli_provider, guard.config.agy_cli_path.clone())
             };
-            match probe_agy_cli(&cli_path) {
-                Ok(ver) => {
+            match probe_cli_and_models(provider, &cli_path) {
+                Ok(res) => {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.radio_hub.agy_status.last_cli_version = Some(ver.clone());
+                    if !res.executable_path.is_empty()
+                        && guard.config.agy_cli_path != res.executable_path
+                    {
+                        guard.config.agy_cli_path = res.executable_path.clone();
+                        let cfg_clone = guard.config.clone();
+                        let data_dir = guard.data_dir.clone();
+                        let _ = cfg_clone.save(&data_dir);
+                    }
+                    guard.radio_hub.agy_status.last_cli_version = Some(res.version.clone());
                     guard.radio_hub.agy_status.last_error = None;
+                    let model_count = res.models.len();
+                    let exe = res.executable_path.clone();
+                    let ver = res.version.clone();
+                    guard.cli_probe = Some(res);
+                    guard.cli_probe_error = None;
                     guard.bump_ui_version();
-                    Ok(json!({ "notice": format!("Antigravity CLI OK: {ver}") }))
+                    Ok(json!({
+                        "notice": format!(
+                            "{} verified ({ver}) at {exe} — loaded {model_count} model(s).",
+                            provider.label()
+                        )
+                    }))
                 }
                 Err(err) => {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cli_probe = None;
+                    guard.cli_probe_error = Some(err.clone());
                     guard.radio_hub.agy_status.last_error = Some(err.clone());
                     guard.bump_ui_version();
                     Err(err)
                 }
             }
         }
+        "verify_llm_api" => {
+            let (base_url, api_key) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.llm_base_url.clone(),
+                    guard.config.llm_api_key.clone(),
+                )
+            };
+            match verify_llm_api_and_list_models(&base_url, &api_key) {
+                Ok(res) => {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let model_count = res.models.len();
+                    let verified_url = res.base_url.clone();
+                    guard.api_verify = Some(res);
+                    guard.api_verify_error = None;
+                    guard.bump_ui_version();
+                    let notice = if model_count > 0 {
+                        format!(
+                            "API verified ({verified_url}) — loaded {model_count} model(s). Select a model from the dropdown below."
+                        )
+                    } else {
+                        format!(
+                            "API reachable ({verified_url}), but /models returned 0 entries — enter your model name manually."
+                        )
+                    };
+                    Ok(json!({ "notice": notice }))
+                }
+                Err(err) => {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.api_verify = None;
+                    guard.api_verify_error = Some(err.clone());
+                    guard.bump_ui_version();
+                    Err(err)
+                }
+            }
+        }
+        "refresh_local_voices" => match list_local_tts_voices() {
+            Ok(voices) => {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let count = voices.len();
+                guard.local_tts_voices = voices;
+                guard.local_tts_voices_probed = true;
+                guard.bump_ui_version();
+                let notice = if count > 0 {
+                    format!(
+                        "Detected {count} local Windows TTS voice(s). Pick one from the dropdown and click Save."
+                    )
+                } else {
+                    "No local Windows TTS voices detected on this OS (auto language fallback active)."
+                        .to_string()
+                };
+                Ok(json!({ "notice": notice }))
+            }
+            Err(err) => Err(err),
+        },
         "reset_agy_session" => {
             {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
