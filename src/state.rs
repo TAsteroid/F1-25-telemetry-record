@@ -2,11 +2,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::agy_cli::AgyCliBridge;
+use crate::agy_cli::{AgyCliBridge, CliProbeResult};
 use crate::command_bridge::CommandBridge;
 use crate::config::AddonConfig;
+use crate::llm_client::ApiVerifyResult;
 use crate::radio_hub::RadioHub;
 use crate::tracker::TelemetryTracker;
+use crate::voice_io::LocalTtsVoice;
 
 /// Shared runtime state synchronized across the Swofty RPC loop, UDP listener, and MCP HTTP server.
 pub struct AppState {
@@ -24,6 +26,16 @@ pub struct AppState {
     pub mcp_error: Option<String>,
     pub last_export_path: Option<PathBuf>,
     pub last_export_error: Option<String>,
+
+    /// Cached result from the latest CLI agent detection & `models` probe.
+    pub cli_probe: Option<CliProbeResult>,
+    pub cli_probe_error: Option<String>,
+    /// Cached result from the latest LLM API verification (`GET /models`).
+    pub api_verify: Option<ApiVerifyResult>,
+    pub api_verify_error: Option<String>,
+    /// Cached local Windows TTS voices (SAPI + OneCore) enumerated on demand / startup.
+    pub local_tts_voices: Vec<LocalTtsVoice>,
+    pub local_tts_voices_probed: bool,
 
     pub ui_version: Arc<AtomicU64>,
 }
@@ -48,6 +60,12 @@ impl AppState {
             mcp_error: None,
             last_export_path: None,
             last_export_error: None,
+            cli_probe: None,
+            cli_probe_error: None,
+            api_verify: None,
+            api_verify_error: None,
+            local_tts_voices: Vec::new(),
+            local_tts_voices_probed: false,
             ui_version: Arc::new(AtomicU64::new(1)),
         }
     }

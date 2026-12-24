@@ -1,5 +1,6 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::AddonConfig;
+use crate::config::{AddonConfig, CliProvider};
 use crate::radio_hub::{RadioRequestStatus, sanitize_for_tts};
 use crate::radio_service::submit_external_radio_reply;
 use crate::state::AppState;
@@ -129,7 +130,9 @@ struct ActiveAgyProcess {
 
 impl ActiveAgyProcess {
     fn spawn(spec: AgyLaunchSpec) -> Result<Self, String> {
-        let mut cmd = Command::new(&spec.cli_path);
+        let resolved_path = detect_cli_binary(CliProvider::Antigravity, &spec.cli_path)
+            .unwrap_or_else(|| spec.cli_path.clone());
+        let mut cmd = Command::new(&resolved_path);
         cmd.args([
             "--input-format",
             "stream-json",
@@ -783,6 +786,218 @@ pub fn build_agy_radio_prompt(
     )
 }
 
+/// A single model option returned by a CLI agent (e.g. `agy models`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliModelOption {
+    /// CLI `--model` slug (e.g. `gemini-4-hydrogen-low`).
+    pub id: String,
+    /// Human-readable dropdown label (e.g. `Gemini Hydrogen (Low) [gemini-4-hydrogen-low]`).
+    pub label: String,
+}
+
+/// Result of detecting and verifying a local CLI agent plus enumerating its available models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliProbeResult {
+    pub provider: CliProvider,
+    pub executable_path: String,
+    pub version: String,
+    pub models: Vec<CliModelOption>,
+}
+
+fn is_existing_file(p: &Path) -> bool {
+    std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+}
+
+fn search_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if is_existing_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-detect the local installation path of a CLI agent binary.
+/// Checks: (1) explicit configured path, (2) system `PATH`, (3) well-known OS install folders
+/// (e.g. `%LOCALAPPDATA%\agy\bin\agy.exe` on Windows, `~/.local/bin/agy` on Unix).
+pub fn detect_cli_binary(provider: CliProvider, configured_path: &str) -> Option<String> {
+    let trimmed = configured_path.trim();
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if p.components().count() > 1 && is_existing_file(p) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let (exe_names, extra_candidates): (Vec<&str>, Vec<PathBuf>) = match provider {
+        CliProvider::Antigravity => {
+            #[cfg(windows)]
+            let names = vec!["agy.exe", "agy.cmd", "agy.bat", "agy"];
+            #[cfg(not(windows))]
+            let names = vec!["agy"];
+
+            let mut extras = Vec::new();
+            #[cfg(windows)]
+            {
+                if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+                    let base = PathBuf::from(local_app);
+                    extras.push(base.join("agy").join("bin").join("agy.exe"));
+                    extras.push(base.join("Programs").join("agy").join("agy.exe"));
+                    extras.push(base.join("Programs").join("Antigravity").join("agy.exe"));
+                }
+                if let Some(profile) = std::env::var_os("USERPROFILE") {
+                    let base = PathBuf::from(profile);
+                    extras.push(base.join(".local").join("bin").join("agy.exe"));
+                    extras.push(base.join(".agy").join("bin").join("agy.exe"));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                if let Some(home) = std::env::var_os("HOME") {
+                    let base = PathBuf::from(home);
+                    extras.push(base.join(".local").join("bin").join("agy"));
+                    extras.push(base.join(".agy").join("bin").join("agy"));
+                }
+                extras.push(PathBuf::from("/usr/local/bin/agy"));
+                extras.push(PathBuf::from("/opt/homebrew/bin/agy"));
+            }
+            (names, extras)
+        }
+    };
+
+    if !trimmed.is_empty()
+        && trimmed != provider.default_executable()
+        && let Some(found) = search_in_path(&[trimmed])
+    {
+        return Some(found.display().to_string());
+    }
+    if let Some(found) = search_in_path(&exe_names) {
+        return Some(found.display().to_string());
+    }
+    for cand in extra_candidates {
+        if is_existing_file(&cand) {
+            return Some(cand.display().to_string());
+        }
+    }
+    None
+}
+
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for ch in chars.by_ref() {
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Parse the output of `agy models` into deduplicated dropdown options.
+/// Supports both tabular output (`slug   Display Name`) and JSON array output.
+pub fn parse_agy_models_output(raw: &str) -> Vec<CliModelOption> {
+    let cleaned = strip_ansi_csi(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    // JSON fallback if a CLI version emits JSON.
+    if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        let arr = val
+            .as_array()
+            .or_else(|| val["models"].as_array())
+            .or_else(|| val["data"].as_array());
+        if let Some(items) = arr {
+            for item in items {
+                let id = item
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .or_else(|| item["slug"].as_str())
+                    .or_else(|| item["name"].as_str())
+                    .unwrap_or_default()
+                    .trim();
+                if id.is_empty() || !seen.insert(id.to_string()) {
+                    continue;
+                }
+                let display = item["label"]
+                    .as_str()
+                    .or_else(|| item["display_name"].as_str())
+                    .or_else(|| item["displayName"].as_str())
+                    .unwrap_or_default()
+                    .trim();
+                let label = if display.is_empty() || display == id {
+                    id.to_string()
+                } else {
+                    format!("{display} [{id}]")
+                };
+                out.push(CliModelOption {
+                    id: id.to_string(),
+                    label,
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    for line in cleaned.lines() {
+        let line = line.trim();
+        if line.is_empty()
+            || line.starts_with('-')
+            || line.starts_with('=')
+            || line.starts_with('#')
+        {
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let slug = parts.next().unwrap_or_default().trim();
+        let display = parts.next().unwrap_or_default().trim();
+        if slug.is_empty()
+            || matches!(
+                slug.to_ascii_lowercase().as_str(),
+                "model" | "models" | "id" | "slug" | "name" | "available"
+            )
+            || !slug
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'))
+            || !slug.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        if !seen.insert(slug.to_string()) {
+            continue;
+        }
+        let label = if display.is_empty() || display == slug {
+            slug.to_string()
+        } else {
+            format!("{display} [{slug}]")
+        };
+        out.push(CliModelOption {
+            id: slug.to_string(),
+            label,
+        });
+    }
+    out
+}
+
 /// Probe whether the configured `agy` CLI binary is runnable and return its version string.
 pub fn probe_agy_cli(cli_path: &str) -> Result<String, String> {
     let mut cmd = Command::new(cli_path);
@@ -813,4 +1028,60 @@ pub fn probe_agy_cli(cli_path: &str) -> Result<String, String> {
             stderr
         })
     }
+}
+
+/// Unified CLI adapter probe:
+/// 1. Auto-detects the local binary installation path if needed;
+/// 2. Verifies `--version`;
+/// 3. Fetches available models via `<cli> models` for the Settings dropdown.
+pub fn probe_cli_and_models(
+    provider: CliProvider,
+    configured_path: &str,
+) -> Result<CliProbeResult, String> {
+    let fallback = if configured_path.trim().is_empty() {
+        provider.default_executable().to_string()
+    } else {
+        configured_path.trim().to_string()
+    };
+    let executable_path = detect_cli_binary(provider, configured_path).unwrap_or(fallback);
+    let version = probe_agy_cli(&executable_path)?;
+
+    let mut cmd = Command::new(&executable_path);
+    match provider {
+        CliProvider::Antigravity => {
+            cmd.arg("models");
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let output = cmd.output().map_err(|e| {
+        format!("Detected `{executable_path}` ({version}), but failed to list models: {e}")
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        let reason = if stderr.is_empty() {
+            format!("exited with {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(format!(
+            "Detected `{executable_path}` ({version}), but `models` query failed ({reason}). Ensure you are signed in and network/proxy is reachable."
+        ));
+    }
+
+    let models = parse_agy_models_output(&stdout);
+    Ok(CliProbeResult {
+        provider,
+        executable_path,
+        version,
+        models,
+    })
 }
