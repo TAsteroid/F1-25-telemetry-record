@@ -14,7 +14,8 @@ use f1_ai_engineer::config::{AddonConfig, HotlapSelectionMode, SamplingMode};
 use f1_ai_engineer::protocol::{
     DecodedPacket, PACKET_ID_CAR_DAMAGE, PACKET_ID_CAR_SETUPS, PACKET_ID_CAR_STATUS,
     PACKET_ID_CAR_TELEMETRY, PACKET_ID_LAP_DATA, PACKET_ID_MOTION, PACKET_ID_MOTION_EX,
-    PACKET_ID_SESSION, PACKET_ID_SWOFTY_TRACK, decode_packet, header::HEADER_SIZE,
+    PACKET_ID_SESSION, PACKET_ID_SWOFTY_TRACK, PACKET_ID_TYRE_SETS, decode_packet,
+    header::HEADER_SIZE,
 };
 use f1_ai_engineer::tracker::TelemetryTracker;
 
@@ -309,6 +310,29 @@ fn build_telemetry_packet(
     speed: u16,
     inner_temps: [u8; 4],
 ) -> Vec<u8> {
+    build_telemetry_packet_with_psi(
+        format,
+        session_uid,
+        session_time,
+        frame_id,
+        player_idx,
+        speed,
+        inner_temps,
+        [21.6, 21.7, 23.4, 23.5],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_telemetry_packet_with_psi(
+    format: u16,
+    session_uid: u64,
+    session_time: f32,
+    frame_id: u32,
+    player_idx: u8,
+    speed: u16,
+    inner_temps: [u8; 4],
+    pressures_psi: [f32; 4],
+) -> Vec<u8> {
     let (max_cars, car_size) = if format == 2026 { (24, 59) } else { (22, 60) };
     let mut buf = vec![0u8; HEADER_SIZE + max_cars * car_size + 3];
     write_header(
@@ -332,6 +356,11 @@ fn build_telemetry_packet(
     }
     buf[base + 30..base + 34].copy_from_slice(&[90, 91, 96, 94]); // surface
     buf[base + 34..base + 38].copy_from_slice(&inner_temps); // inner
+    let psi_offset = if format == 2026 { 39 } else { 40 };
+    for (i, p) in pressures_psi.iter().enumerate() {
+        buf[base + psi_offset + i * 4..base + psi_offset + (i + 1) * 4]
+            .copy_from_slice(&p.to_le_bytes());
+    }
     buf
 }
 
@@ -419,6 +448,30 @@ fn decodes_both_2025_and_2026_formats_and_swofty_track() {
         other => panic!("unexpected: {other:?}"),
     }
 
+    let t25 = build_telemetry_packet_with_psi(
+        2025,
+        42,
+        5.0,
+        100,
+        3,
+        305,
+        [97, 96, 101, 100],
+        [21.4, 21.5, 23.1, 23.2],
+    );
+    match decode_packet(&t25).unwrap() {
+        DecodedPacket::CarTelemetry(_, t) => {
+            assert_eq!(t.speed_kph, 305);
+            assert_eq!(t.tyres_inner_temperature_c, [97, 96, 101, 100]);
+            for (got, exp) in t.tyres_pressure_psi.iter().zip([21.4, 21.5, 23.1, 23.2]) {
+                assert!(
+                    (got - exp).abs() < 1e-4,
+                    "2025 psi mismatch: {got} != {exp}"
+                );
+            }
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+
     // 2026 Season Pack (24 cars, player index 23, quantized int16 G-forces)
     let m26 = build_motion_packet(2026, 99, 6.0, 101, 23, -3.45, -4.12);
     match decode_packet(&m26).unwrap() {
@@ -435,6 +488,12 @@ fn decodes_both_2025_and_2026_formats_and_swofty_track() {
         DecodedPacket::CarTelemetry(_, t) => {
             assert_eq!(t.speed_kph, 318);
             assert_eq!(t.tyres_inner_temperature_c, [99, 98, 105, 103]);
+            for (got, exp) in t.tyres_pressure_psi.iter().zip([21.6, 21.7, 23.4, 23.5]) {
+                assert!(
+                    (got - exp).abs() < 1e-4,
+                    "2026 psi mismatch: {got} != {exp}"
+                );
+            }
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -3331,5 +3390,371 @@ done
         );
     }
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[derive(Clone, Copy)]
+struct TyreSetSpec {
+    slot: usize,
+    actual: u8,
+    visual: u8,
+    wear: u8,
+    available: bool,
+    recommended_session: u8,
+    life_span: u8,
+    usable_life: u8,
+    lap_delta_ms: i16,
+    fitted: bool,
+}
+
+fn build_tyre_sets_packet(
+    format: u16,
+    session_uid: u64,
+    frame_id: u32,
+    player_idx: u8,
+    car_idx: u8,
+    fitted_index: u8,
+    specs: &[TyreSetSpec],
+) -> Vec<u8> {
+    let mut buf = vec![0u8; 231];
+    write_header(
+        &mut buf,
+        format,
+        PACKET_ID_TYRE_SETS,
+        session_uid,
+        12.0,
+        frame_id,
+        player_idx,
+    );
+    buf[HEADER_SIZE] = car_idx;
+    for s in specs {
+        let base = HEADER_SIZE + 1 + s.slot * 10;
+        buf[base] = s.actual;
+        buf[base + 1] = s.visual;
+        buf[base + 2] = s.wear;
+        buf[base + 3] = if s.available { 1 } else { 0 };
+        buf[base + 4] = s.recommended_session;
+        buf[base + 5] = s.life_span;
+        buf[base + 6] = s.usable_life;
+        buf[base + 7..base + 9].copy_from_slice(&s.lap_delta_ms.to_le_bytes());
+        buf[base + 9] = if s.fitted { 1 } else { 0 };
+    }
+    buf[230] = fitted_index;
+    buf
+}
+
+fn raw_ts26_for(
+    uid: u64,
+    frame_id: u32,
+    player_idx: u8,
+    fitted_idx: u8,
+    specs: &[TyreSetSpec],
+) -> Vec<u8> {
+    build_tyre_sets_packet(
+        2026, uid, frame_id, player_idx, player_idx, fitted_idx, specs,
+    )
+}
+
+#[test]
+fn decodes_live_tyres_hot_psi_and_tyre_sets_for_2025_and_2026() {
+    use f1_ai_engineer::agy_cli::build_agy_radio_prompt;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+    use std::sync::{Arc, Mutex};
+
+    let cfg = AddonConfig::default();
+
+    // 1. PacketTyreSetsData decoding in both 2025 (car 3) and 2026 (car 23) + signed lap_delta_ms.
+    let initial_sets = [
+        TyreSetSpec {
+            slot: 0,
+            actual: 22, // C6
+            visual: 16, // Soft
+            wear: 18,
+            available: true,
+            recommended_session: 15, // Race
+            life_span: 10,
+            usable_life: 16,
+            lap_delta_ms: 0,
+            fitted: true,
+        },
+        TyreSetSpec {
+            slot: 1,
+            actual: 22, // C6
+            visual: 16, // Soft
+            wear: 0,
+            available: true,
+            recommended_session: 15,
+            life_span: 16,
+            usable_life: 16,
+            lap_delta_ms: -420,
+            fitted: false,
+        },
+        TyreSetSpec {
+            slot: 2,
+            actual: 22, // C6
+            visual: 16, // Soft
+            wear: 35,
+            available: true,
+            recommended_session: 7, // Qualifying 3
+            life_span: 7,
+            usable_life: 16,
+            lap_delta_ms: 315,
+            fitted: false,
+        },
+        TyreSetSpec {
+            slot: 5,
+            actual: 17, // C4
+            visual: 17, // Medium
+            wear: 0,
+            available: true,
+            recommended_session: 15,
+            life_span: 24,
+            usable_life: 24,
+            lap_delta_ms: 190,
+            fitted: false,
+        },
+        TyreSetSpec {
+            slot: 13,
+            actual: 7, // Inter
+            visual: 7, // Inter
+            wear: 0,
+            available: true,
+            recommended_session: 15,
+            life_span: 30,
+            usable_life: 30,
+            lap_delta_ms: 4800,
+            fitted: false,
+        },
+        TyreSetSpec {
+            slot: 14,
+            actual: 18, // C3
+            visual: 18, // Hard
+            wear: 100,
+            available: false, // Spent/unavailable set should not count as spare
+            recommended_session: 15,
+            life_span: 0,
+            usable_life: 34,
+            lap_delta_ms: 1200,
+            fitted: false,
+        },
+    ];
+
+    let raw_ts25 = build_tyre_sets_packet(2025, 500, 1, 3, 3, 0, &initial_sets);
+    match decode_packet(&raw_ts25).unwrap() {
+        DecodedPacket::TyreSets(h, ts) => {
+            assert_eq!(h.packet_format, 2025);
+            assert_eq!(ts.car_index, 3);
+            assert_eq!(ts.fitted_index, 0);
+            assert_eq!(ts.sets[1].lap_delta_time_ms, -420);
+            assert_eq!(ts.sets[2].lap_delta_time_ms, 315);
+            assert!(ts.sets[0].fitted);
+        }
+        other => panic!("unexpected 2025 tyre sets: {other:?}"),
+    }
+
+    // 2026 car_idx = 23 must parse cleanly (whereas 2025 rejects car_idx = 23).
+    assert!(decode_packet(&build_tyre_sets_packet(2025, 500, 1, 0, 23, 0, &[])).is_none());
+    let raw_ts26 = build_tyre_sets_packet(2026, 501, 1, 23, 23, 0, &initial_sets);
+    match decode_packet(&raw_ts26).unwrap() {
+        DecodedPacket::TyreSets(h, ts) => {
+            assert_eq!(h.packet_format, 2026);
+            assert_eq!(ts.car_index, 23);
+            assert_eq!(ts.sets[0].actual_tyre_compound, 22);
+            assert_eq!(ts.sets[1].lap_delta_time_ms, -420);
+        }
+        other => panic!("unexpected 2026 tyre sets: {other:?}"),
+    }
+
+    // 2. Tracker live_tyres on Lap 1 (0 completed laps), player filtering, and structural change gating.
+    let mut tracker = TelemetryTracker::new();
+    let uid = 9001u64;
+    let player_idx = 23u8;
+
+    tracker.ingest(
+        decode_packet(&build_session_packet(2026, uid, 7, 20)).unwrap(),
+        &cfg,
+    );
+    // C6 actual (22), age 3
+    let mut st_buf = build_status_packet(2026, uid, player_idx, 22, 3, 45.0, 20.0, 3_000_000.0);
+    let st_base = HEADER_SIZE + (player_idx as usize) * 59;
+    st_buf[st_base + 26] = 16; // Soft visual
+    tracker.ingest(decode_packet(&st_buf).unwrap(), &cfg);
+    tracker.ingest(
+        decode_packet(&build_damage_packet(
+            2026,
+            uid,
+            player_idx,
+            [14.25, 13.75, 22.5, 19.125],
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_telemetry_packet_with_psi(
+            2026,
+            uid,
+            10.0,
+            100,
+            player_idx,
+            290,
+            [96, 95, 104, 101],
+            [21.8, 21.9, 23.6, 23.7],
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    tracker.ingest(
+        decode_packet(&build_lap_packet(
+            2026, uid, 10.0, 100, player_idx, 1, 200.0, 5000, 0, 0, 0, false, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+
+    // Non-player TyreSets packet must be ignored.
+    let trig_other = tracker.ingest(
+        decode_packet(&build_tyre_sets_packet(
+            2026,
+            uid,
+            101,
+            player_idx,
+            5,
+            0,
+            &initial_sets,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    assert!(!trig_other.export_summary);
+    assert!(tracker.latest_tyre_sets.is_none());
+
+    // First player TyreSets packet exports summary.
+    let trig_first = tracker.ingest(
+        decode_packet(&raw_ts26_for(uid, 102, player_idx, 0, &initial_sets)).unwrap(),
+        &cfg,
+    );
+    assert!(trig_first.export_summary);
+    assert!(tracker.latest_tyre_sets.is_some());
+
+    // Wear-only refresh updates memory without triggering summary export.
+    let mut worn_sets = initial_sets;
+    worn_sets[0].wear = 21;
+    worn_sets[0].life_span = 9;
+    let trig_wear = tracker.ingest(
+        decode_packet(&raw_ts26_for(uid, 103, player_idx, 0, &worn_sets)).unwrap(),
+        &cfg,
+    );
+    assert!(!trig_wear.export_summary);
+    assert_eq!(tracker.latest_tyre_sets.unwrap().sets[0].wear_pct, 21);
+
+    // Changing fitted set triggers summary export.
+    worn_sets[0].fitted = false;
+    worn_sets[1].fitted = true;
+    let trig_swap = tracker.ingest(
+        decode_packet(&raw_ts26_for(uid, 104, player_idx, 1, &worn_sets)).unwrap(),
+        &cfg,
+    );
+    assert!(trig_swap.export_summary);
+
+    // Build summary on Lap 1 with 0 completed laps.
+    let summary = tracker.build_summary(&cfg, None);
+    assert_eq!(summary.total_completed_laps, 0);
+
+    let lt = summary
+        .live_tyres
+        .as_ref()
+        .expect("live_tyres must exist on Lap 1");
+    assert_eq!(lt.actual_compound.as_deref(), Some("C6"));
+    assert_eq!(lt.visual_compound.as_deref(), Some("Soft"));
+    assert_eq!(lt.age_laps, Some(3));
+    let wear = lt.wear_pct.unwrap();
+    assert!((wear.fl - 22.5).abs() < 1e-2);
+    assert!((wear.fr - 19.13).abs() < 1e-2);
+    assert_eq!(lt.surface_temp_c.unwrap().fl, 96);
+    assert_eq!(lt.inner_temp_c.unwrap().fl, 104);
+    let psi = lt.pressure_psi.unwrap();
+    assert!((psi.rl - 21.8).abs() < 1e-2);
+    assert!((psi.rr - 21.9).abs() < 1e-2);
+    assert!((psi.fl - 23.6).abs() < 1e-2);
+    assert!((psi.fr - 23.7).abs() < 1e-2);
+
+    let ts = summary.tyre_sets.as_ref().expect("tyre_sets must exist");
+    assert_eq!(ts.fitted_index, 1);
+    assert_eq!(ts.sets.len(), 6, "empty slots should be filtered out");
+    assert_eq!(ts.available_summary.len(), 3, "Soft/Medium/Inter expected");
+
+    let soft = &ts.available_summary[0];
+    assert_eq!(soft.visual_compound, "Soft");
+    assert_eq!(soft.actual_compound, "C6");
+    assert_eq!(soft.available_total, 3);
+    assert_eq!(soft.available_unfitted, 2);
+    assert_eq!(soft.fresh_unfitted, 0);
+    assert_eq!(soft.used_unfitted, 2);
+    assert_eq!(soft.fitted_count, 1);
+    assert_eq!(soft.best_unfitted_wear_pct, Some(21));
+    assert_eq!(soft.max_unfitted_life_span_laps, Some(9));
+
+    let med = &ts.available_summary[1];
+    assert_eq!(med.visual_compound, "Medium");
+    assert_eq!(med.fresh_unfitted, 1);
+    assert_eq!(med.used_unfitted, 0);
+
+    let inter = &ts.available_summary[2];
+    assert_eq!(inter.visual_compound, "Inter");
+    assert_eq!(inter.fresh_unfitted, 1);
+
+    // 3. Verify agy prompt includes live tyres + spare sets and Swofty UI renders cleanly.
+    let prompt = build_agy_radio_prompt(&cfg, "req-1", "voice", "tyre status?", &summary, false);
+    assert!(prompt.contains("Tyres: Soft(C6) age 3L"));
+    assert!(prompt.contains("hot PSI 23.6/23.7/21.8/21.9"));
+    assert!(
+        prompt.contains("Spare Sets: Soft(C6) 2(0new), Medium(C4) 1(1new), Inter(Inter) 1(1new)")
+    );
+
+    let tmp_dir = temp_dir("ui_tyre_sets");
+    let app_state = AppState::new(tmp_dir.clone(), tmp_dir.clone(), cfg.clone());
+    let shared = Arc::new(Mutex::new(app_state));
+    shared.lock().unwrap().tracker = tracker;
+    let mut ui = UiController::default();
+    let view = ui.build_view(&shared).unwrap();
+    let view_str = serde_json::to_string(&view).unwrap();
+    assert!(view_str.contains("Live Tyre Wear, Temps & Hot Pressure"));
+    assert!(view_str.contains("23.6 PSI"));
+    assert!(view_str.contains("Available Tyre Sets (PacketTyreSetsData)"));
+
+    // 4. Verify hotlap.csv ends with hot tyre pressure columns and values.
+    let mut t_guard = shared.lock().unwrap();
+    t_guard.tracker.ingest(
+        decode_packet(&build_lap_packet(
+            2026, uid, 100.0, 200, player_idx, 2, 10.0, 100, 90_000, 0, 0, false, 0,
+        ))
+        .unwrap(),
+        &cfg,
+    );
+    let csv = t_guard
+        .tracker
+        .render_hotlap_csv(cfg.hotlap_selection)
+        .expect("completed lap CSV should render");
+    let mut lines = csv.lines();
+    let header = lines.next().unwrap();
+    assert!(
+        header.ends_with("tyre_psi_rl,tyre_psi_rr,tyre_psi_fl,tyre_psi_fr"),
+        "unexpected CSV header: {header}"
+    );
+    let row = lines.next().unwrap();
+    assert!(
+        row.ends_with("21.80,21.90,23.60,23.70"),
+        "unexpected CSV PSI row: {row}"
+    );
+
+    // 5. Session UID switch clears latest_tyre_sets.
+    t_guard.tracker.ingest(
+        decode_packet(&build_session_packet(2026, uid + 1, 7, 20)).unwrap(),
+        &cfg,
+    );
+    assert!(t_guard.tracker.latest_tyre_sets.is_none());
+
+    drop(t_guard);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -147,6 +147,7 @@ pub struct CarTelemetrySnapshot {
     pub brakes_temperature_c: [u16; 4],
     pub tyres_surface_temperature_c: [u8; 4],
     pub tyres_inner_temperature_c: [u8; 4],
+    pub tyres_pressure_psi: [f32; 4],
 }
 
 /// Normalized `PacketMotionData` (player car G-forces).
@@ -274,6 +275,31 @@ pub struct CarStatusPacket {
     pub player: CarStatusSnapshot,
     pub grid: [GridCarStatusSnapshot; MAX_GRID_CARS],
     pub grid_len: u8,
+}
+
+/// Fixed slot count in `PacketTyreSetsData` (13 dry + 7 wet sets).
+pub const TYRE_SETS_COUNT: usize = 20;
+
+/// Single tyre set slot from `PacketTyreSetsData` (Packet ID 12, 10 bytes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TyreSetSnapshot {
+    pub actual_tyre_compound: u8,
+    pub visual_tyre_compound: u8,
+    pub wear_pct: u8,
+    pub available: bool,
+    pub recommended_session_id: u8,
+    pub life_span_laps: u8,
+    pub usable_life_laps: u8,
+    pub lap_delta_time_ms: i16,
+    pub fitted: bool,
+}
+
+/// Full parsed `PacketTyreSetsData` for a single car (Packet ID 12, 231 bytes in 2025 & 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TyreSetsPacket {
+    pub car_index: u8,
+    pub sets: [TyreSetSnapshot; TYRE_SETS_COUNT],
+    pub fitted_index: u8,
 }
 
 pub fn pit_status_name(id: u8) -> &'static str {

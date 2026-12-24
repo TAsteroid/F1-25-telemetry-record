@@ -47,9 +47,9 @@
 
 ### Tools（共 9 个）
 1. **`get_telemetry_summary`** (`{ recent_laps?: number }`)
-   返回当前赛道环境（含 SC/VSC/红旗累计次数 `num_*_periods`）、`race_position`（含对手 `laps_delta`、`result_status`）、`fuel_and_ers`（混油模式、油量/油箱上限、剩余圈数、ERS 百分比/模式/单圈释放与回收/2026 回收上限）、`car_damage`（四轮磨损/损伤/起泡/刹车损伤、六处空力面、DRS/ERS 故障、变速箱与六大 PU 磨损及爆缸/卡死状态）、完整 `CarSetupData`、进站/换胎/调校历史，以及最近 N 圈汇总（含单圈 `fuel_used_kg`、`ers_deployed_mj`、`ers_harvested_total_mj`、`ers_net_energy_mj` 与部署模式占比）。
+   返回当前赛道环境（含 SC/VSC/红旗累计次数 `num_*_periods`）、`race_position`（含对手 `laps_delta`、`result_status`）、`live_tyres`（实时配方/胎龄/四轮磨损/表温与胎芯温/动态热胎压 `pressure_psi`）、`tyre_sets`（来自 `PacketTyreSetsData` ID 12，仅追踪玩家赛车，含装配索引、按配方汇总的全新/已用备胎 `available_summary` 与各套寿命/单圈差）、`fuel_and_ers`（混油模式、油量/油箱上限、剩余圈数、ERS 百分比/模式/单圈释放与回收/2026 回收上限）、`car_damage`（四轮磨损/损伤/起泡/刹车损伤、六处空力面、DRS/ERS 故障、变速箱与六大 PU 磨损及爆缸/卡死状态）、完整 `CarSetupData`、进站/换胎/调校历史，以及最近 N 圈汇总（含单圈 `fuel_used_kg`、`ers_deployed_mj`、`ers_harvested_total_mj`、`ers_net_energy_mj` 与部署模式占比）。
 2. **`get_hotlap_csv`** (`{ lap_number?: number }`)
-   返回降采样（默认 5Hz，支持 10Hz / 12m / 15m）单圈轨迹 CSV；不传 `lap_number` 返回当前选定的 `hotlap.csv`。
+   返回降采样（默认 5Hz，支持 10Hz / 12m / 15m）单圈轨迹 CSV（末尾含四轮动态热胎压 `tyre_psi_rl,tyre_psi_rr,tyre_psi_fl,tyre_psi_fr`）；不传 `lap_number` 返回当前选定的 `hotlap.csv`。
 3. **`list_recorded_laps`** (`{}`)
    返回当前会话所有已完成单圈的摘要列表。
 4. **`select_hotlap`** (`{ lap_number: number }`)

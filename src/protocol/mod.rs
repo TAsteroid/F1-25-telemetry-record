@@ -7,7 +7,7 @@ use header::{HEADER_SIZE, PacketHeader, read_u8, read_u32};
 use types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot, EventSnapshot,
     LapDataPacket, MotionExSnapshot, MotionSnapshot, ParticipantsPacket, SessionSnapshot,
-    SwoftyTrackSnapshot,
+    SwoftyTrackSnapshot, TyreSetsPacket,
 };
 
 pub const PACKET_ID_MOTION: u8 = 0;
@@ -19,6 +19,7 @@ pub const PACKET_ID_CAR_SETUPS: u8 = 5;
 pub const PACKET_ID_CAR_TELEMETRY: u8 = 6;
 pub const PACKET_ID_CAR_STATUS: u8 = 7;
 pub const PACKET_ID_CAR_DAMAGE: u8 = 10;
+pub const PACKET_ID_TYRE_SETS: u8 = 12;
 pub const PACKET_ID_MOTION_EX: u8 = 13;
 pub const PACKET_ID_SWOFTY_TRACK: u8 = 200;
 
@@ -34,6 +35,7 @@ pub enum DecodedPacket {
     CarTelemetry(PacketHeader, CarTelemetrySnapshot),
     CarStatus(PacketHeader, CarStatusPacket),
     CarDamage(PacketHeader, CarDamageSnapshot),
+    TyreSets(PacketHeader, TyreSetsPacket),
     MotionEx(PacketHeader, MotionExSnapshot),
     SwoftyTrack(PacketHeader, SwoftyTrackSnapshot),
     Ignored(PacketHeader),
@@ -77,6 +79,8 @@ pub fn decode_packet_with_options(buf: &[u8], include_lap_grid: bool) -> Option<
             }
             PACKET_ID_CAR_DAMAGE => v2025::parse_car_damage(buf, player_idx, v2025::MAX_CARS_2025)
                 .map(|d| DecodedPacket::CarDamage(hdr, d)),
+            PACKET_ID_TYRE_SETS => v2025::parse_tyre_sets(buf, v2025::MAX_CARS_2025)
+                .map(|ts| DecodedPacket::TyreSets(hdr, ts)),
             PACKET_ID_MOTION_EX => {
                 v2025::parse_motion_ex(buf).map(|m| DecodedPacket::MotionEx(hdr, m))
             }
@@ -103,6 +107,9 @@ pub fn decode_packet_with_options(buf: &[u8], include_lap_grid: bool) -> Option<
             }
             PACKET_ID_CAR_DAMAGE => {
                 v2026::parse_car_damage(buf, player_idx).map(|d| DecodedPacket::CarDamage(hdr, d))
+            }
+            PACKET_ID_TYRE_SETS => {
+                v2026::parse_tyre_sets(buf).map(|ts| DecodedPacket::TyreSets(hdr, ts))
             }
             PACKET_ID_MOTION_EX => {
                 v2026::parse_motion_ex(buf).map(|m| DecodedPacket::MotionEx(hdr, m))

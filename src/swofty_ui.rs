@@ -371,23 +371,35 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
         ]
     });
 
-    // Four-wheel wear + inner temp meters
+    // Four-wheel wear + surface/inner temps + dynamic hot PSI meters
     let wear = guard
         .tracker
         .latest_damage
         .map(|d| d.tyres_wear_pct)
         .unwrap_or([0.0; 4]);
+    let surf = guard
+        .tracker
+        .latest_telemetry
+        .map(|t| t.tyres_surface_temperature_c)
+        .unwrap_or([0; 4]);
     let inner = guard
         .tracker
         .latest_telemetry
         .map(|t| t.tyres_inner_temperature_c)
         .unwrap_or([0; 4]);
+    let psi = guard
+        .tracker
+        .latest_telemetry
+        .map(|t| t.tyres_pressure_psi)
+        .unwrap_or([0.0; 4]);
     let wheel_labels = [("FL", 2), ("FR", 3), ("RL", 0), ("RR", 1)];
     let meters: Vec<Value> = wheel_labels
         .iter()
         .map(|(label, idx)| {
             let w = wear[*idx];
+            let surf_t = surf[*idx];
             let temp = inner[*idx];
+            let p = psi[*idx];
             let tone = if w >= 65.0 || temp >= 108 {
                 "bad"
             } else if w >= 40.0 || temp >= 102 {
@@ -395,11 +407,16 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
             } else {
                 "good"
             };
+            let text = if p.is_finite() && p > 0.0 {
+                format!("{w:.1}% · {temp}°C core ({surf_t}°C surf) · {p:.1} PSI")
+            } else {
+                format!("{w:.1}% wear · {temp}°C core")
+            };
             json!({
                 "label": format!("{label} Tyre"),
                 "value": w,
                 "max": 100.0,
-                "text": format!("{w:.1}% wear · {temp}°C core"),
+                "text": text,
                 "tone": tone
             })
         })
@@ -429,7 +446,7 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
             "blocks": [
                 {
                     "card": {
-                        "title": "Live Tyre Wear & Core Temperature",
+                        "title": "Live Tyre Wear, Temps & Hot Pressure",
                         "blocks": [{ "meters": meters }]
                     }
                 },
@@ -444,6 +461,59 @@ fn build_live_tab(guard: &AppState) -> Vec<Value> {
     });
 
     let mut out = vec![tiles, grid];
+
+    if let Some(ts) = guard.tracker.build_tyre_sets() {
+        let mut set_facts = Vec::new();
+        if let Some(fitted) = ts
+            .sets
+            .iter()
+            .find(|s| s.index == ts.fitted_index || s.fitted)
+        {
+            set_facts.push(json!({
+                "label": "Fitted Set",
+                "value": format!(
+                    "#{} · {} ({}) · {}% wear · {} / {} laps life",
+                    fitted.index,
+                    fitted.visual_compound,
+                    fitted.actual_compound,
+                    fitted.wear_pct,
+                    fitted.life_span_laps,
+                    fitted.usable_life_laps
+                )
+            }));
+        }
+        for c in &ts.available_summary {
+            let fitted_tag = if c.fitted_count > 0 { " [Fitted]" } else { "" };
+            let detail = if c.available_unfitted > 0 {
+                let best_wear = c
+                    .best_unfitted_wear_pct
+                    .map(|w| format!(" · best {w}% wear"))
+                    .unwrap_or_default();
+                let max_life = c
+                    .max_unfitted_life_span_laps
+                    .map(|l| format!(" · max {l}L life"))
+                    .unwrap_or_default();
+                format!(
+                    "{} spare ({} fresh / {} used){best_wear}{max_life}{fitted_tag}",
+                    c.available_unfitted, c.fresh_unfitted, c.used_unfitted
+                )
+            } else {
+                format!("0 spare{fitted_tag}")
+            };
+            set_facts.push(json!({
+                "label": format!("{} ({})", c.visual_compound, c.actual_compound),
+                "value": detail
+            }));
+        }
+        if !set_facts.is_empty() {
+            out.push(json!({
+                "card": {
+                    "title": "Available Tyre Sets (PacketTyreSetsData)",
+                    "blocks": [{ "facts": set_facts }]
+                }
+            }));
+        }
+    }
 
     if let Some(d) = guard.tracker.latest_damage {
         let mut fault_flags = Vec::new();
