@@ -1,9 +1,12 @@
-use crate::protocol::header::{HEADER_SIZE, read_f32, read_i8, read_u8, read_u16, read_u32};
+use crate::protocol::header::{
+    HEADER_SIZE, read_f32, read_i8, read_i16, read_u8, read_u16, read_u32,
+};
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarStatusSnapshot, CarTelemetrySnapshot,
     EventSnapshot, GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot,
     LapDataPacket, LapDataSnapshot, MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID,
-    ParticipantsPacket, SessionSnapshot, WheelValues,
+    ParticipantsPacket, SessionSnapshot, TYRE_SETS_COUNT, TyreSetSnapshot, TyreSetsPacket,
+    WheelValues,
 };
 
 pub const MAX_CARS_2025: usize = 22;
@@ -14,6 +17,8 @@ pub const SETUP_CAR_SIZE: usize = 50;
 pub const TELEMETRY_CAR_SIZE_2025: usize = 60;
 pub const STATUS_CAR_SIZE_2025: usize = 55;
 pub const DAMAGE_CAR_SIZE: usize = 46;
+pub const TYRE_SET_ENTRY_SIZE: usize = 10;
+pub const TYRE_SETS_MIN_LEN: usize = HEADER_SIZE + 1 + TYRE_SETS_COUNT * TYRE_SET_ENTRY_SIZE + 1;
 pub const MOTION_EX_BODY_SIZE: usize = 244;
 
 pub fn parse_motion(buf: &[u8], player_idx: usize) -> Option<MotionSnapshot> {
@@ -314,11 +319,17 @@ pub fn parse_car_telemetry(buf: &[u8], player_idx: usize) -> Option<CarTelemetry
         return None;
     }
     let base = HEADER_SIZE + player_idx * TELEMETRY_CAR_SIZE_2025;
-    parse_car_telemetry_common(buf, base)
+    parse_car_telemetry_common(buf, base, false)
 }
 
-/// Shared layout up to offset 38 (identical in 2025 and 2026; only engine_temp at 38 differs in width).
-pub(crate) fn parse_car_telemetry_common(buf: &[u8], base: usize) -> Option<CarTelemetrySnapshot> {
+/// Shared layout up to offset 38 (identical in 2025 and 2026; engine_temp at 38 is u16 in 2025
+/// and u8 in 2026, shifting `m_tyresPressure[4]` from +40 to +39).
+pub(crate) fn parse_car_telemetry_common(
+    buf: &[u8],
+    base: usize,
+    is_2026: bool,
+) -> Option<CarTelemetrySnapshot> {
+    let psi_offset = if is_2026 { 39 } else { 40 };
     Some(CarTelemetrySnapshot {
         speed_kph: read_u16(buf, base)?,
         throttle: read_f32(buf, base + 2)?,
@@ -344,6 +355,12 @@ pub(crate) fn parse_car_telemetry_common(buf: &[u8], base: usize) -> Option<CarT
             read_u8(buf, base + 35)?,
             read_u8(buf, base + 36)?,
             read_u8(buf, base + 37)?,
+        ],
+        tyres_pressure_psi: [
+            read_f32(buf, base + psi_offset)?,
+            read_f32(buf, base + psi_offset + 4)?,
+            read_f32(buf, base + psi_offset + 8)?,
+            read_f32(buf, base + psi_offset + 12)?,
         ],
     })
 }
@@ -480,6 +497,38 @@ pub fn parse_car_damage(
         engine_tc_wear_pct: read_u8(buf, base + 43)?,
         engine_blown: read_u8(buf, base + 44)? != 0,
         engine_seized: read_u8(buf, base + 45)? != 0,
+    })
+}
+
+/// Parse `PacketTyreSetsData` (Packet ID 12, 231 bytes, shared layout in 2025 and 2026).
+pub fn parse_tyre_sets(buf: &[u8], max_cars: usize) -> Option<TyreSetsPacket> {
+    if buf.len() < TYRE_SETS_MIN_LEN {
+        return None;
+    }
+    let car_index = read_u8(buf, HEADER_SIZE)?;
+    if (car_index as usize) >= max_cars {
+        return None;
+    }
+    let mut sets = [TyreSetSnapshot::default(); TYRE_SETS_COUNT];
+    for (idx, slot) in sets.iter_mut().enumerate() {
+        let entry_base = HEADER_SIZE + 1 + idx * TYRE_SET_ENTRY_SIZE;
+        *slot = TyreSetSnapshot {
+            actual_tyre_compound: read_u8(buf, entry_base)?,
+            visual_tyre_compound: read_u8(buf, entry_base + 1)?,
+            wear_pct: read_u8(buf, entry_base + 2)?,
+            available: read_u8(buf, entry_base + 3)? != 0,
+            recommended_session_id: read_u8(buf, entry_base + 4)?,
+            life_span_laps: read_u8(buf, entry_base + 5)?,
+            usable_life_laps: read_u8(buf, entry_base + 6)?,
+            lap_delta_time_ms: read_i16(buf, entry_base + 7)?,
+            fitted: read_u8(buf, entry_base + 9)? != 0,
+        };
+    }
+    let fitted_index = read_u8(buf, HEADER_SIZE + 1 + TYRE_SETS_COUNT * TYRE_SET_ENTRY_SIZE)?;
+    Some(TyreSetsPacket {
+        car_index,
+        sets,
+        fitted_index,
     })
 }
 

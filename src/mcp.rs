@@ -73,7 +73,7 @@ fn handle_initialize(params: &Value) -> Value {
             "name": SERVER_NAME,
             "version": SERVER_VERSION
         },
-        "instructions": "F1 25 / F1 26 AI Race Engineer telemetry & team radio MCP server. Use get_telemetry_summary for track conditions, weather forecast with rain %, safety car status, active CarSetupData, stint/pit events, and recent lap summaries. Use get_hotlap_csv for the 5-10Hz corner-by-corner trace. Use get_radio_requests to read spoken driver calls from F1 25's in-game radio/MFD, and reply_to_radio to speak concise engineering answers back into F1 25's team radio (with optional car_setup_patch / pit_strategy_patch / run_game_command)."
+        "instructions": "F1 25 / F1 26 AI Race Engineer telemetry & team radio MCP server. Use get_telemetry_summary for track conditions, weather forecast with rain %, safety car status, live_tyres (compound, age, wear, surface/inner temps, live hot pressure_psi), tyre_sets (remaining fresh/used sets & lifespan), active CarSetupData, stint/pit events, and recent lap summaries. Use get_hotlap_csv for the 5-10Hz corner-by-corner trace (including hot tyre pressures). Use get_radio_requests to read spoken driver calls from F1 25's in-game radio/MFD, and reply_to_radio to speak concise engineering answers back into F1 25's team radio (with optional car_setup_patch / pit_strategy_patch / run_game_command)."
     })
 }
 
@@ -82,7 +82,7 @@ pub fn tools_list_payload() -> Value {
         "tools": [
             {
                 "name": "get_telemetry_summary",
-                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, SC/VSC/red flag period counts, game pit stop window, temperatures), live race_position (current position, delta to leader, signed time deltas + laps_delta/result_status/driver name/tyre compound/age/pit status for P-1/P-2, P+1/P+2, AND your teammate), fuel_and_ers (mix, tank/capacity kg, remaining laps, ERS %/mode/harvest/deploy/limit), car_damage (tyre wear/damage/blisters, brake damage, 6 aero surfaces, DRS/ERS faults, gearbox + 6 PU wear & blown/seized), full CarSetupData, pit/setup change events, and recent laps summary (lap times, S1/S2/S3, position/deltas, wear & wear delta, max/avg core temp, fuel_used_kg, ERS deployed/harvested/net MJ, deploy mode %).",
+                "description": "Get the active F1 25 / F1 26 session environment (track, current weather, upcoming weather forecast with rain percentages, safety car/VSC status, SC/VSC/red flag period counts, game pit stop window, temperatures), live race_position (current position, delta to leader, signed time deltas + laps_delta/result_status/driver name/tyre compound/age/pit status for P-1/P-2, P+1/P+2, AND your teammate), live_tyres (current compound, age, wear, surface/inner temps, and dynamic hot pressure_psi), tyre_sets (fitted set, compact per-compound spare fresh/used counts, and remaining sets with lifespan & lap delta vs fitted), fuel_and_ers (mix, tank/capacity kg, remaining laps, ERS %/mode/harvest/deploy/limit), car_damage (tyre wear/damage/blisters, brake damage, 6 aero surfaces, DRS/ERS faults, gearbox + 6 PU wear & blown/seized), full CarSetupData, pit/setup change events, and recent laps summary (lap times, S1/S2/S3, position/deltas, wear & wear delta, max/avg core temp, fuel_used_kg, ERS deployed/harvested/net MJ, deploy mode %).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -98,7 +98,7 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "get_hotlap_csv",
-                "description": "Get the downsampled (5-10Hz or 12-15m) single-lap CSV telemetry trace aligned by lap_distance_m with tyre/brake temps, wheel slip ratio & angle, suspension position, aero heights, driver inputs, and lateral/longitudinal G-forces.",
+                "description": "Get the downsampled (5-10Hz or 12-15m) single-lap CSV telemetry trace aligned by lap_distance_m with tyre/brake temps, dynamic hot tyre pressures (tyre_psi_*), wheel slip ratio & angle, suspension position, aero heights, driver inputs, and lateral/longitudinal G-forces.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

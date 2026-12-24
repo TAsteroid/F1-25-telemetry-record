@@ -12,10 +12,12 @@
 - **双协议自动兼容**：无缝解析 F1 25（`2025` 格式，22 车）与 2026 Season Pack（`2026` 格式，24 车、量化 `int16` G 值），自动识别 Swofty 自定义赛道名。
 - **四类核心遥测全覆盖**：
   1. **环境与当前调校**（进站/换胎/调校变动及天气/安全车变化时自动刷新）：赛道、实时天气、赛道/空气温度、**未来天气预报（`weather_forecast`，含未来分钟偏移、降雨概率 `rain_percentage`、温变趋势及预报准确度）**、安全车/虚拟安全车状态、游戏预测进站窗口，以及完整 `PacketCarSetupData` 整包。
-  2. **轮胎与底盘诊断**：四轮表温/胎芯温、刹车温度、`wheelSlipRatio`、`wheelSlipAngle`、`suspensionPosition`、`frontAeroHeight`、`rearAeroHeight`（所有四轮字段显式展开为 `rl/rr/fl/fr`）。
+  2. **轮胎与底盘诊断**：四轮表温/胎芯温、**实时动态热胎压（`pressure_psi` / `hotlap.csv` 中的 `tyre_psi_rl/rr/fl/fr`，兼容 2025 与 2026 不同字节偏移）**、刹车温度、`wheelSlipRatio`、`wheelSlipAngle`、`suspensionPosition`、`frontAeroHeight`、`rearAeroHeight`（所有四轮字段显式展开为 `rl/rr/fl/fr`）。
   3. **车手输入与弯道动态**（按 `lapDistance` 对齐，支持闪回自动裁剪）：`speed`、`throttle`、`brake`、`steer`、`gear`、`drs`、`gForceLateral`、`gForceLongitudinal`、单圈时间与分段成绩。
-  4. **正赛策略、车损与动力单元耐久、燃油/ERS、排名与自动策略播报（v0.3.3 / v0.4.0）**：
+  4. **正赛策略、实时轮胎快照与可用胎套、车损与动力单元耐久、燃油/ERS、排名与自动策略播报（v0.3.3 / v0.4.0+）**：
      - 过终点线自动结算 S1/S2/自动推导 S3、四轮磨损与单圈磨损增量、全帧最高/平均胎芯温、轮胎配方与胎龄、**单圈耗油量 `fuel_used_kg` 与燃油模式 `fuel_mix`**、**ERS 单圈释放/MGU-K与MGU-H回收/净能耗（`+` 充 `-` 放）与四种部署模式时长占比**，以及每圈排名与车距演化；
+     - **实时 `live_tyres` 顶层快照**：第 1 圈未完赛前即可直接获取当前配方（含 C6）、胎龄、四轮磨损、表温/胎芯温与动态热胎压；
+     - **可用轮胎套数 `tyre_sets`（`PacketTyreSetsData`，ID 12）**：仅追踪玩家赛车（过滤其他车辆轮询包），导出当前装配胎索引、按配方汇总的全新/已用备胎数量与寿命（`available_summary`），以及各套胎的磨损、预期寿命与相对当前套单圈差（`lap_delta_ms`）；
      - **完整 46B `PacketCarDamageData` 车损与动力单元耐久（`car_damage`）**：六处空力面（左/右前翼、尾翼、底板、扩散器、侧箱）、四轮损伤/起泡/刹车损伤、DRS/ERS 故障标志、变速箱与发动机损伤、六大动力单元部件磨损（`MGU-H`/`ES`/`CE`/`ICE`/`MGU-K`/`TC` 严格匹配官方字节序）及爆缸/卡死状态；
      - **实时 `fuel_and_ers` 顶层快照**：兼容 F1 25（55B）与 2026（59B，含 `ers_harvest_limit_per_lap_mj` 与 `Boost` 模式命名）；
      - **SC/VSC/红旗累计次数与 `PacketEventData`（ID 3）事件支持**：解析 `RDFL`、`SCAR`、`FLBK`（闪回时自动重置单圈燃油/ERS 累计器）；

@@ -9,7 +9,7 @@ use crate::protocol::DecodedPacket;
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusSnapshot, CarTelemetrySnapshot, EventSnapshot,
     GridCarLapSnapshot, GridCarStatusSnapshot, GridParticipantSnapshot, LapDataSnapshot,
-    MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, SessionSnapshot,
+    MAX_GRID_CARS, MotionExSnapshot, MotionSnapshot, NO_TEAM_ID, SessionSnapshot, TyreSetsPacket,
     WeatherForecastSample, WheelValues, actual_tyre_compound_name, ers_deploy_mode_name_for_format,
     forecast_accuracy_name, fuel_mix_name, is_race_session, pit_status_name, result_status_name,
     safety_car_status_name, session_type_name, session_type_short, track_name,
@@ -192,6 +192,69 @@ pub struct HotlapCsvInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTyresExport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_compound_id: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_compound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_compound_id: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual_compound: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_laps: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wear_pct: Option<WheelValues<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_temp_c: Option<WheelValues<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_temp_c: Option<WheelValues<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_psi: Option<WheelValues<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TyreCompoundAvailability {
+    pub visual_compound_id: u8,
+    pub visual_compound: String,
+    pub actual_compound_id: u8,
+    pub actual_compound: String,
+    pub available_total: u8,
+    pub available_unfitted: u8,
+    pub fresh_unfitted: u8,
+    pub used_unfitted: u8,
+    pub fitted_count: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_unfitted_wear_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unfitted_life_span_laps: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TyreSetExport {
+    pub index: u8,
+    pub actual_compound_id: u8,
+    pub actual_compound: String,
+    pub visual_compound_id: u8,
+    pub visual_compound: String,
+    pub wear_pct: u8,
+    pub available: bool,
+    pub fitted: bool,
+    pub life_span_laps: u8,
+    pub usable_life_laps: u8,
+    pub lap_delta_ms: i16,
+    pub recommended_session_id: u8,
+    pub recommended_session: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TyreSetsExport {
+    pub fitted_index: u8,
+    pub available_summary: Vec<TyreCompoundAvailability>,
+    pub sets: Vec<TyreSetExport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SummaryExport {
     pub schema_version: u32,
     pub exported_at_utc: String,
@@ -199,6 +262,10 @@ pub struct SummaryExport {
     pub session: Option<SessionInfoExport>,
     #[serde(default)]
     pub race_position: Option<RacePositionExport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_tyres: Option<LiveTyresExport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tyre_sets: Option<TyreSetsExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuel_and_ers: Option<FuelAndErsExport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +407,7 @@ pub struct TelemetryTracker {
     pub latest_motion_ex: Option<MotionExSnapshot>,
     pub latest_status: Option<CarStatusSnapshot>,
     pub latest_damage: Option<CarDamageSnapshot>,
+    pub latest_tyre_sets: Option<TyreSetsPacket>,
     /// Per-lap cached race position, P-2..P+2 rival deltas, and teammate delta (updated once per lap).
     pub cached_race_position: Option<RacePositionExport>,
 
@@ -403,6 +471,7 @@ impl TelemetryTracker {
             latest_motion_ex: None,
             latest_status: None,
             latest_damage: None,
+            latest_tyre_sets: None,
             cached_race_position: None,
             packets_received: 0,
             last_packet_utc: None,
@@ -485,6 +554,7 @@ impl TelemetryTracker {
             | DecodedPacket::CarTelemetry(h, _)
             | DecodedPacket::CarStatus(h, _)
             | DecodedPacket::CarDamage(h, _)
+            | DecodedPacket::TyreSets(h, _)
             | DecodedPacket::MotionEx(h, _)
             | DecodedPacket::SwoftyTrack(h, _)
             | DecodedPacket::Ignored(h) => *h,
@@ -659,6 +729,27 @@ impl TelemetryTracker {
                 self.latest_damage = Some(dmg);
                 self.active_lap.observe_wear(dmg.tyres_wear_pct);
                 self.evaluate_damage_trigger(dmg, config, hdr.session_time, &mut trigger);
+            }
+            DecodedPacket::TyreSets(_, ts) => {
+                // PacketTyreSetsData cycles across all cars at 20Hz; only retain the player's car.
+                if ts.car_index == hdr.player_car_index {
+                    let structurally_changed = match self.latest_tyre_sets {
+                        None => true,
+                        Some(prev) => {
+                            prev.fitted_index != ts.fitted_index
+                                || prev.sets.iter().zip(ts.sets.iter()).any(|(a, b)| {
+                                    a.actual_tyre_compound != b.actual_tyre_compound
+                                        || a.visual_tyre_compound != b.visual_tyre_compound
+                                        || a.available != b.available
+                                        || a.fitted != b.fitted
+                                })
+                        }
+                    };
+                    self.latest_tyre_sets = Some(ts);
+                    if structurally_changed {
+                        trigger.export_summary = true;
+                    }
+                }
             }
             DecodedPacket::CarStatus(_, st_pkt) => {
                 let st = st_pkt.player;
@@ -1261,6 +1352,7 @@ impl TelemetryTracker {
             susp_pos: mex.suspension_position,
             front_aero_height: mex.front_aero_height,
             rear_aero_height: mex.rear_aero_height,
+            tyre_psi: tel.tyres_pressure_psi,
         };
         self.trace_buf.consider(sample, config.sampling_mode);
     }
@@ -1576,6 +1668,162 @@ impl TelemetryTracker {
         })
     }
 
+    /// Build real-time player tyre snapshot (compound, age, wear, temps, hot PSI) even on Lap 1.
+    pub fn build_live_tyres(&self) -> Option<LiveTyresExport> {
+        if self.latest_status.is_none()
+            && self.latest_telemetry.is_none()
+            && self.latest_damage.is_none()
+        {
+            return None;
+        }
+        Some(LiveTyresExport {
+            actual_compound_id: self.latest_status.map(|s| s.actual_tyre_compound),
+            actual_compound: self
+                .latest_status
+                .map(|s| actual_tyre_compound_name(s.actual_tyre_compound).to_string()),
+            visual_compound_id: self.latest_status.map(|s| s.visual_tyre_compound),
+            visual_compound: self
+                .latest_status
+                .map(|s| visual_tyre_compound_name(s.visual_tyre_compound).to_string()),
+            age_laps: self.latest_status.map(|s| s.tyres_age_laps),
+            wear_pct: self.latest_damage.map(|d| {
+                WheelValues::from_udp_array([
+                    round2(d.tyres_wear_pct[0]),
+                    round2(d.tyres_wear_pct[1]),
+                    round2(d.tyres_wear_pct[2]),
+                    round2(d.tyres_wear_pct[3]),
+                ])
+            }),
+            surface_temp_c: self
+                .latest_telemetry
+                .map(|t| WheelValues::from_udp_array(t.tyres_surface_temperature_c)),
+            inner_temp_c: self
+                .latest_telemetry
+                .map(|t| WheelValues::from_udp_array(t.tyres_inner_temperature_c)),
+            pressure_psi: self.latest_telemetry.map(|t| {
+                WheelValues::from_udp_array([
+                    round2(t.tyres_pressure_psi[0]),
+                    round2(t.tyres_pressure_psi[1]),
+                    round2(t.tyres_pressure_psi[2]),
+                    round2(t.tyres_pressure_psi[3]),
+                ])
+            }),
+        })
+    }
+
+    /// Build compact player tyre sets summary and filtered populated set list from `PacketTyreSetsData`.
+    pub fn build_tyre_sets(&self) -> Option<TyreSetsExport> {
+        let pkt = self.latest_tyre_sets?;
+        let mut sets = Vec::new();
+        let mut groups: Vec<TyreCompoundAvailability> = Vec::new();
+
+        for (idx, set) in pkt.sets.iter().enumerate() {
+            let populated = set.actual_tyre_compound != 0
+                || set.visual_tyre_compound != 0
+                || set.available
+                || set.fitted;
+            if !populated {
+                continue;
+            }
+            let actual_name = actual_tyre_compound_name(set.actual_tyre_compound).to_string();
+            let visual_name = visual_tyre_compound_name(set.visual_tyre_compound).to_string();
+            let rec_session = if set.recommended_session_id == 0 {
+                "None".to_string()
+            } else {
+                session_type_name(set.recommended_session_id).to_string()
+            };
+            sets.push(TyreSetExport {
+                index: idx as u8,
+                actual_compound_id: set.actual_tyre_compound,
+                actual_compound: actual_name.clone(),
+                visual_compound_id: set.visual_tyre_compound,
+                visual_compound: visual_name.clone(),
+                wear_pct: set.wear_pct,
+                available: set.available,
+                fitted: set.fitted,
+                life_span_laps: set.life_span_laps,
+                usable_life_laps: set.usable_life_laps,
+                lap_delta_ms: set.lap_delta_time_ms,
+                recommended_session_id: set.recommended_session_id,
+                recommended_session: rec_session,
+            });
+
+            if !set.available && !set.fitted {
+                continue;
+            }
+            let group = if let Some(existing) = groups.iter_mut().find(|g| {
+                g.visual_compound_id == set.visual_tyre_compound
+                    && g.actual_compound_id == set.actual_tyre_compound
+            }) {
+                existing
+            } else {
+                groups.push(TyreCompoundAvailability {
+                    visual_compound_id: set.visual_tyre_compound,
+                    visual_compound: visual_name,
+                    actual_compound_id: set.actual_tyre_compound,
+                    actual_compound: actual_name,
+                    available_total: 0,
+                    available_unfitted: 0,
+                    fresh_unfitted: 0,
+                    used_unfitted: 0,
+                    fitted_count: 0,
+                    best_unfitted_wear_pct: None,
+                    max_unfitted_life_span_laps: None,
+                });
+                groups.last_mut().unwrap()
+            };
+
+            if set.available {
+                group.available_total = group.available_total.saturating_add(1);
+            }
+            if set.fitted {
+                group.fitted_count = group.fitted_count.saturating_add(1);
+            }
+            if set.available && !set.fitted {
+                group.available_unfitted = group.available_unfitted.saturating_add(1);
+                if set.wear_pct == 0 {
+                    group.fresh_unfitted = group.fresh_unfitted.saturating_add(1);
+                } else {
+                    group.used_unfitted = group.used_unfitted.saturating_add(1);
+                }
+                group.best_unfitted_wear_pct = Some(
+                    group
+                        .best_unfitted_wear_pct
+                        .map_or(set.wear_pct, |prev| prev.min(set.wear_pct)),
+                );
+                group.max_unfitted_life_span_laps = Some(
+                    group
+                        .max_unfitted_life_span_laps
+                        .map_or(set.life_span_laps, |prev| prev.max(set.life_span_laps)),
+                );
+            }
+        }
+
+        let compound_rank = |visual_id: u8| -> u8 {
+            match visual_id {
+                16 => 0, // Soft
+                17 => 1, // Medium
+                18 => 2, // Hard
+                7 => 3,  // Inter
+                8 => 4,  // Wet
+                _ => 5,
+            }
+        };
+        groups.sort_by_key(|g| {
+            (
+                compound_rank(g.visual_compound_id),
+                g.visual_compound_id,
+                g.actual_compound_id,
+            )
+        });
+
+        Some(TyreSetsExport {
+            fitted_index: pkt.fitted_index,
+            available_summary: groups,
+            sets,
+        })
+    }
+
     pub fn build_summary(
         &self,
         config: &AddonConfig,
@@ -1701,6 +1949,8 @@ impl TelemetryTracker {
             udp_format: self.udp_format,
             session: session_info,
             race_position: self.build_race_position(),
+            live_tyres: self.build_live_tyres(),
+            tyre_sets: self.build_tyre_sets(),
             fuel_and_ers,
             car_damage,
             car_setup: self.car_setup.clone(),

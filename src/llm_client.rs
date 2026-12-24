@@ -74,9 +74,11 @@ pub fn query_engineer_llm(
         concat!(
             "You are an expert F1 25 / F1 26 Formula 1 Race Engineer on the pit wall. ",
             "Analyze the telemetry summary (track, weather & rain forecast, safety car & SC/VSC/red flag period counts, ",
-            "race_position including rival laps_delta & result_status, fuel_and_ers, car_damage with aero/tyre/brake/blister/faults/PU durability, ",
+            "race_position including rival laps_delta & result_status, live_tyres (compound, age, wear, surface/inner temps, live hot pressure_psi), ",
+            "tyre_sets (remaining spare fresh/used sets, lifespan, lap delta vs fitted), ",
+            "fuel_and_ers, car_damage with aero/tyre/brake/blister/faults/PU durability, ",
             "active CarSetupData, and recent_laps with S1/S2/S3, tyre wear delta, max/avg core temps, fuel_used_kg, ",
-            "ers_deployed_mj, ers_harvested_total_mj, ers_net_energy_mj (+ charge, - drain), ers_deploy_mode_pct) and hotlap trace.\n",
+            "ers_deployed_mj, ers_harvested_total_mj, ers_net_energy_mj (+ charge, - drain), ers_deploy_mode_pct) and hotlap trace (including hot tyre_psi_*).\n",
             "{action_instruction}\n",
             "{lang}\n",
             "Return ONLY a single valid JSON object (no markdown fences) with this schema:\n",

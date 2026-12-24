@@ -25,6 +25,7 @@ pub struct TraceSample {
     pub susp_pos: [f32; 4],
     pub front_aero_height: f32,
     pub rear_aero_height: f32,
+    pub tyre_psi: [f32; 4],
 }
 
 pub const HOTLAP_CSV_HEADER: &str = concat!(
@@ -37,13 +38,19 @@ pub const HOTLAP_CSV_HEADER: &str = concat!(
     "slip_ratio_rl,slip_ratio_rr,slip_ratio_fl,slip_ratio_fr,",
     "slip_angle_rl,slip_angle_rr,slip_angle_fl,slip_angle_fr,",
     "susp_pos_rl,susp_pos_rr,susp_pos_fl,susp_pos_fr,",
-    "front_aero_height,rear_aero_height"
+    "front_aero_height,rear_aero_height,",
+    "tyre_psi_rl,tyre_psi_rr,tyre_psi_fl,tyre_psi_fr"
 );
+
+#[inline]
+fn clean_f32(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
 
 impl TraceSample {
     pub fn to_csv_row(&self) -> String {
         format!(
-            "{:.1},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            "{:.1},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{:.3},{:.3},{},{},{},{},{},{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{:.2},{:.2},{:.2}",
             self.lap_distance_m,
             self.current_lap_time_ms,
             self.sector1_ms,
@@ -83,12 +90,16 @@ impl TraceSample {
             self.susp_pos[3],
             self.front_aero_height,
             self.rear_aero_height,
+            clean_f32(self.tyre_psi[0]),
+            clean_f32(self.tyre_psi[1]),
+            clean_f32(self.tyre_psi[2]),
+            clean_f32(self.tyre_psi[3]),
         )
     }
 }
 
 pub fn render_trace_csv(samples: &[TraceSample]) -> String {
-    let mut out = String::with_capacity(HOTLAP_CSV_HEADER.len() + 2 + samples.len() * 190);
+    let mut out = String::with_capacity(HOTLAP_CSV_HEADER.len() + 2 + samples.len() * 220);
     out.push_str(HOTLAP_CSV_HEADER);
     out.push('\n');
     for sample in samples {

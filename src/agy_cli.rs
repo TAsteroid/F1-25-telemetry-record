@@ -655,6 +655,74 @@ pub fn build_agy_radio_prompt(
         None => "Track: waiting for session".to_string(),
     };
 
+    let tyres_line = match &summary.live_tyres {
+        Some(lt) => {
+            let mut parts = Vec::new();
+            if let Some(vis) = &lt.visual_compound {
+                let comp = match &lt.actual_compound {
+                    Some(act) => format!("{vis}({act})"),
+                    None => vis.clone(),
+                };
+                match lt.age_laps {
+                    Some(age) => parts.push(format!("{comp} age {age}L")),
+                    None => parts.push(comp),
+                }
+            }
+            if let Some(w) = &lt.wear_pct {
+                parts.push(format!(
+                    "wear FL{:.0}/FR{:.0}/RL{:.0}/RR{:.0}%",
+                    w.fl, w.fr, w.rl, w.rr
+                ));
+            }
+            if let Some(t) = &lt.inner_temp_c {
+                match &lt.surface_temp_c {
+                    Some(s) => parts.push(format!(
+                        "core {}/{}/{}/{}°C surf {}/{}/{}/{}°C",
+                        t.fl, t.fr, t.rl, t.rr, s.fl, s.fr, s.rl, s.rr
+                    )),
+                    None => parts.push(format!("core {}/{}/{}/{}°C", t.fl, t.fr, t.rl, t.rr)),
+                }
+            }
+            if let Some(p) = &lt.pressure_psi {
+                parts.push(format!(
+                    "hot PSI {:.1}/{:.1}/{:.1}/{:.1}",
+                    p.fl, p.fr, p.rl, p.rr
+                ));
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" | Tyres: {}", parts.join(" "))
+            }
+        }
+        None => String::new(),
+    };
+
+    let tyre_sets_line = match &summary.tyre_sets {
+        Some(ts) => {
+            let spares: Vec<String> = ts
+                .available_summary
+                .iter()
+                .filter(|c| c.available_unfitted > 0)
+                .map(|c| {
+                    format!(
+                        "{}({}) {}({}new)",
+                        c.visual_compound,
+                        c.actual_compound,
+                        c.available_unfitted,
+                        c.fresh_unfitted
+                    )
+                })
+                .collect();
+            if spares.is_empty() {
+                " | Spare Sets: none".to_string()
+            } else {
+                format!(" | Spare Sets: {}", spares.join(", "))
+            }
+        }
+        None => String::new(),
+    };
+
     let fuel_ers_line = match &summary.fuel_and_ers {
         Some(fe) => format!(
             " | Fuel: {:.1}/{:.1}kg ({:+.2}L rem, {}) | ERS: {:.0}% ({}, Dep {:.2}MJ)",
@@ -698,9 +766,9 @@ pub fn build_agy_radio_prompt(
         concat!(
             "[F1 25 In-Game Radio Call | request_id={req_id} | source={source}]\n",
             "Driver says: \"{question}\"\n",
-            "Quick context: {sess_line} | {pos_line}{fuel_ers_line}{damage_line}\n\n",
+            "Quick context: {sess_line} | {pos_line}{tyres_line}{tyre_sets_line}{fuel_ers_line}{damage_line}\n\n",
             "Instructions:\n",
-            "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, weather forecast, car damage/PU durability, fuel/ERS trends, and P-2..P+2 rival deltas.\n",
+            "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, live tyres/hot PSI, remaining tyre sets, weather forecast, car damage/PU durability, fuel/ERS trends, and P-2..P+2 rival deltas.\n",
             "{action_rule}\n",
             "3. Call `reply_to_radio` with `request_id: \"{req_id}\"` to play your concise reply over F1 25 team radio. {lang_hint}"
         ),
@@ -709,6 +777,8 @@ pub fn build_agy_radio_prompt(
         question = driver_question,
         sess_line = sess_line,
         pos_line = pos_line,
+        tyres_line = tyres_line,
+        tyre_sets_line = tyre_sets_line,
         fuel_ers_line = fuel_ers_line,
         damage_line = damage_line,
         mcp_srv = cfg.agy_mcp_server_name,

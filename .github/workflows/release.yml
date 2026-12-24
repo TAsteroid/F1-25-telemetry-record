@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.0)"
+        description: "Release tag (e.g. v0.4.1)"
         required: true
-        default: "v0.4.0"
+        default: "v0.4.1"
 
 permissions:
   contents: write
@@ -131,7 +131,7 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Auto Strategy + CarDamage/PU + Fuel/ERS + agy CLI + MCP)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Live Tyres + Hot PSI + TyreSets + Auto Strategy + MCP)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
@@ -141,8 +141,13 @@ jobs:
              - 在 **Auto Race Strategy Briefings** 卡片中按需调整定期圈数间隔、SC/VSC、红旗、车损阈值、最后 N 圈以及是否允许自动播报执行 MFD 动作（默认仅口播建议）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 核心特性（v0.4.0）
-          - **自动正赛策略播报**：正赛/冲刺赛自动触发周期汇报、SC/VSC、红旗（提醒免费换胎修翼）、新增车损/系统故障/爆缸卡死、最后 N 圈冲刺/防守，默认服务端拦截自动 MFD/进站指令确保安全。
-          - **全量 46B 车损与动力单元耐久 + 实时燃油/ERS**：完整导出六处空力面、四轮损伤/起泡/刹车损伤、DRS/ERS 故障、六大 PU 磨损（严格匹配官方字节序）及单圈耗油、ERS 释放/回收/净能耗与部署模式占比（兼容 2025 55B / 2026 59B）。
-          - **游戏内电台 + MFD + 三引擎并存**：提供 **9 个 MCP Tools**（含 \`execute_mfd_command\`、\`get_radio_requests\`、\`reply_to_radio\`）、4 个 Resources 及 \`GET /api/v1/events\` SSE 事件流（含 \`auto_strategy_trigger\`）。
-          - **可靠性与安全性加固**：\`agy\` 回合超时与优先级合并、HTTP Chunked 解码与并发上限、原生 DLL 独立轮询/任务线程及 \`DllMain\` 安全卸载。"
+          ## 核心特性（v0.4.1）
+          - **顶层 \`live_tyres\` 实时轮胎快照**：第 1 圈未完赛前即可直接获取当前配方（含 C6）、胎龄、四轮磨损、表温/胎芯温与动态热胎压（\`pressure_psi\`）。
+          - **动态热胎压（\`m_tyresPressure[4]\`，Packet ID 6）**：严格兼容 2025 格式（60B/车，\`+40\`）与 2026 格式（59B/车，\`+39\`），同步写入 \`hotlap.csv\` 末尾 \`tyre_psi_rl,tyre_psi_rr,tyre_psi_fl,tyre_psi_fr\`（保留既有列顺序）。
+          - **可用轮胎套数（\`PacketTyreSetsData\`，Packet ID 12）**：231B 共享布局解析并仅保留玩家赛车（过滤其他车辆轮询包），仅在装配索引/配方/可用性结构变化时触发 \`summary.json\` 导出；提供按 Soft/Medium/Hard/Inter/Wet 汇总的全新/已用备胎与寿命（\`available_summary\`）及各套 \`lap_delta_ms\`。
+          - **AI / MCP / UI 联动**：同步更新 \`agy\` 电台提示词（\`Tyres:\` 与 \`Spare Sets:\` 简表）、DeepSeek 系统提示词、MCP \`get_telemetry_summary\` / \`get_hotlap_csv\` 描述（维持 9 个工具）以及 Swofty Live 页四轮表温/芯温/热胎压进度条与 **Available Tyre Sets** 卡片。
+
+          ### 延续特性（v0.4.0）
+          - **自动正赛策略播报**：周期汇报、SC/VSC、红旗、新增车损/系统故障/爆缸卡死、最后 N 圈冲刺/防守（默认仅口播建议）。
+          - **全量 46B 车损与 PU 耐久 + 实时燃油/ERS**：空力/四轮/起泡/刹车/DRS/ERS 故障、六大 PU 磨损及单圈耗油、ERS 释放/回收/净能耗与部署模式占比（兼容 2025 55B / 2026 59B）。
+          - **游戏内电台 + MFD + 三引擎并存**：9 个 MCP Tools、4 个 Resources 及 \`GET /api/v1/events\` SSE 事件流，带回合超时、优先级合并与 DLL 安全卸载。"

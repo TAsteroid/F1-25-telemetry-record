@@ -2,7 +2,7 @@ use crate::protocol::header::{HEADER_SIZE, read_i16, read_u8, read_u16};
 use crate::protocol::types::{
     CarDamageSnapshot, CarSetupSnapshot, CarStatusPacket, CarTelemetrySnapshot,
     GridParticipantSnapshot, LapDataPacket, MotionExSnapshot, MotionSnapshot, ParticipantsPacket,
-    SessionSnapshot,
+    SessionSnapshot, TyreSetsPacket,
 };
 use crate::protocol::v2025;
 
@@ -83,7 +83,7 @@ pub fn parse_car_telemetry(buf: &[u8], player_idx: usize) -> Option<CarTelemetry
         return None;
     }
     let base = HEADER_SIZE + player_idx * TELEMETRY_CAR_SIZE_2026;
-    v2025::parse_car_telemetry_common(buf, base)
+    v2025::parse_car_telemetry_common(buf, base, true)
 }
 
 pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusPacket> {
@@ -92,6 +92,10 @@ pub fn parse_car_status(buf: &[u8], player_idx: usize) -> Option<CarStatusPacket
 
 pub fn parse_car_damage(buf: &[u8], player_idx: usize) -> Option<CarDamageSnapshot> {
     v2025::parse_car_damage(buf, player_idx, MAX_CARS_2026)
+}
+
+pub fn parse_tyre_sets(buf: &[u8]) -> Option<TyreSetsPacket> {
+    v2025::parse_tyre_sets(buf, MAX_CARS_2026)
 }
 
 pub fn parse_motion_ex(buf: &[u8]) -> Option<MotionExSnapshot> {
