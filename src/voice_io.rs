@@ -256,16 +256,24 @@ fn transcribe_whisper_cli(config: &AddonConfig, wav_path: &Path) -> Result<Strin
     let (exe, model) = config.whisper_cli_cmd.split_once('|').ok_or_else(|| {
         "whisper_cli_cmd must be formatted as `<exe_path>|<model_path>`".to_string()
     })?;
-    let output = std::process::Command::new(exe.trim())
-        .args([
-            "-m",
-            model.trim(),
-            "-f",
-            &wav_path.display().to_string(),
-            "-l",
-            &config.engineer_language,
-            "--no-timestamps",
-        ])
+    let mut cmd = std::process::Command::new(exe.trim());
+    cmd.args([
+        "-m",
+        model.trim(),
+        "-f",
+        &wav_path.display().to_string(),
+        "-l",
+        &config.engineer_language,
+        "--no-timestamps",
+    ])
+    .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW so whisper-cli.exe never flashes a console or steals focus from F1 25.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("failed to run whisper CLI: {e}"))?;
     if !output.status.success() {

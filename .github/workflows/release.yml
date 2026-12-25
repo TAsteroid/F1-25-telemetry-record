@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.4.3)"
+        description: "Release tag (e.g. v0.4.4)"
         required: true
-        default: "v0.4.3"
+        default: "v0.4.4"
 
 permissions:
   contents: write
@@ -131,7 +131,7 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Conditional Settings UI + CLI/API Verify & Model Picker + Local TTS Voices)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Whisper CLI Silent Spawn + Conditional Settings UI + Local TTS Voices)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
@@ -139,18 +139,14 @@ jobs:
              - 选择自定义遥测导出目录（默认采样率 \`5Hz\`）；
              - 在 **AI Race Engineer — Mode, Language & Reply Style** 卡片选择接入模式（**Antigravity CLI** / **DeepSeek API** / **MCP Only** / **Both**）并保存，下方仅展示对应模式的专属配置卡片；
              - 在专属卡片点击 **Detect CLI & Fetch Models**（自动探测本地 \`agy\` 路径并拉取可用模型）或 **Verify API & Fetch Models**（调用 \`GET /models\` 验证 Key 并拉取模型），直接从下拉框点选模型；
-             - 在 **Voice Input (STT) & Radio Playback (TTS)** 卡片可选择 Windows 本地离线音色（SAPI / OneCore）与语速（\`tts_rate\`）。
+             - 在 **Voice Input (STT) & Radio Playback (TTS)** 卡片可选择本地 \`whisper-cli.exe\` / Windows 原生语音识别 / Cloud STT，以及 Windows 本地离线音色（SAPI / OneCore）与语速（\`tts_rate\`）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 核心特性（v0.4.3）
-          - **修复 Radio & AI 页面崩溃**：将 \`test_agy_cli\` 按钮的非法图标 \`terminal\` 修复为 Swofty 白名单图标 \`play\`，并在集成测试新增全 5 个页面 × 全模式/语音后端组合的图标白名单回归校验。
-          - **Settings UI 按模式条件渲染（预留多 CLI 扩展模板）**：拆分模式与各后端配置卡片，仅展示当前所选 \`engineer_mode\`、\`stt_provider\`、\`tts_provider\` 对应的设置项，彻底告别字段混排与误填；CLI 卡片采用统一可扩展适配器结构（\`cli_provider\`，默认 \`Antigravity CLI (agy)\`），向后兼容既有 \`config.json\`。
-          - **一键验证 + 模型下拉选择**：
-            - CLI 模式点击 **Detect CLI & Fetch Models** 自动探测 \`PATH\` 与默认安装目录并回填路径，运行 \`agy --version\` 与 \`agy models\` 生成模型下拉列表；
-            - API 模式点击 **Verify API & Fetch Models** 调用 \`GET {base_url}/models\` 校验鉴权与连通性，并将可用模型渲染为下拉列表。
-          - **Windows 本地 TTS 音色选择（SAPI + OneCore）**：新增 \`tts_local_voice\` 配置项，启动时与手动刷新自动枚举本机 SAPI 与 Windows 10/11 原生 OneCore 音色（如中文男声 \`Microsoft Kangkang\`、\`Huihui\`、\`Yaoyao\` 等），支持下拉直选并带 SAPI 自动回退。
+          ## 本次修复（v0.4.4）
+          - **修复本地 \`whisper-cli.exe\` 闪终端黑框问题**：为 \`transcribe_whisper_cli\` 补充 Windows \`CREATE_NO_WINDOW\`（\`0x0800_0000\`）标志与 \`Stdio::null()\` 标准输入，彻底避免游戏内使用本地 Whisper STT 时闪现控制台窗口或抢占 F1 25 焦点（至此全仓所有 \`agy\`、PowerShell SAPI/OneCore 与 Whisper 子进程均已静默运行）。
 
-          ### 延续特性（v0.4.0 – v0.4.2）
+          ### 延续特性（v0.4.0 – v0.4.3）
+          - **Settings UI 按模式条件渲染 + 一键验证与模型下拉选择 + Windows 本地 TTS 音色选择（SAPI + OneCore）+ Radio & AI 页图标修复**。
           - **车损 5 秒滑动窗口防抖 + 自定义工程师回复风格 + TTS/字幕解耦 + SAPI 语速**。
           - **顶层 \`live_tyres\` 实时轮胎快照 + 动态热胎压 + 可用胎套（\`PacketTyreSetsData\`，ID 12）**。
           - **自动正赛策略播报 + 全量 46B 车损与 PU 耐久 + 实时燃油/ERS + 游戏内电台/MFD + 9 个 MCP Tools**。"
