@@ -19,7 +19,9 @@ use crate::protocol::types::{
 use crate::radio_hub::RadioRequestStatus;
 use crate::radio_service::submit_radio_question;
 use crate::state::AppState;
-use crate::voice_io::list_local_tts_voices;
+use crate::voice_io::{
+    list_local_tts_voices, start_mic_recording, stop_mic_and_transcribe_detailed,
+};
 
 /// UI state owned by the Swofty RPC loop (active tab & last rendered version).
 pub struct UiController {
@@ -1970,10 +1972,20 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
             )
         }));
     }
+    if let Some(mic_status) = &guard.radio_hub.last_mic_status
+        && !mic_status.is_empty()
+    {
+        status_facts.push(json!({ "label": "Last Mic Capture", "value": mic_status }));
+    }
     if let Some(heard) = &guard.radio_hub.last_heard_text
         && !heard.is_empty()
     {
         status_facts.push(json!({ "label": "Last Heard Mic Speech", "value": heard }));
+    }
+    if let Some(stt_err) = &guard.radio_hub.last_stt_error
+        && !stt_err.is_empty()
+    {
+        status_facts.push(json!({ "label": "Last Mic / STT Error", "value": stt_err }));
     }
 
     let status_card = json!({
@@ -1984,6 +1996,7 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
                 { "facts": status_facts },
                 {
                     "buttons": [
+                        { "id": "test_mic_stt", "label": "Test Mic & STT (3s)", "icon": "activity" },
                         { "id": "test_agy_cli", "label": "Test `agy` CLI", "icon": "play" },
                         { "id": "reset_agy_session", "label": "Reset `agy` Race Session", "icon": "refresh" },
                         { "id": "write_mcp_config", "label": "Generate MCP & `agy` Setup Guide", "icon": "save" }
@@ -2392,6 +2405,66 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
             Ok(
                 json!({ "notice": format!("Wrote MCP & Antigravity CLI setup guide to {}", path.display()) }),
             )
+        }
+        "test_mic_stt" => {
+            let (cfg, cache_dir, already_listening) = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.radio_hub.mic_listening {
+                    (guard.config.clone(), guard.cache_dir.clone(), true)
+                } else {
+                    guard.radio_hub.mic_listening = true;
+                    guard.radio_hub.last_mic_status =
+                        Some("Testing mic (recording 3s — speak now)...".to_string());
+                    guard.radio_hub.last_stt_error = None;
+                    guard.bump_ui_version();
+                    (guard.config.clone(), guard.cache_dir.clone(), false)
+                }
+            };
+            if already_listening {
+                return Ok(json!({
+                    "notice": "Microphone capture is already active — please wait for it to finish."
+                }));
+            }
+            if let Err(err) = start_mic_recording(&cache_dir) {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.radio_hub.mic_listening = false;
+                guard.radio_hub.last_mic_status = None;
+                guard.radio_hub.last_stt_error = Some(err.clone());
+                guard.bump_ui_version();
+                return Err(err);
+            }
+            let stt_label = cfg.stt_provider.as_str();
+            let st_clone = Arc::clone(state);
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let result = stop_mic_and_transcribe_detailed(&cfg, &cache_dir);
+                let mut guard = st_clone.lock().unwrap_or_else(|e| e.into_inner());
+                guard.radio_hub.mic_listening = false;
+                match result {
+                    Ok(res) => {
+                        guard.radio_hub.last_mic_status = Some(res.capture_summary);
+                        guard.radio_hub.last_heard_text = Some(res.heard_text.clone());
+                        guard.radio_hub.last_stt_error = if res.heard_text.is_empty() {
+                            Some(format!(
+                                "STT ({}) returned empty text during 3s test.",
+                                cfg.stt_provider.as_str()
+                            ))
+                        } else {
+                            None
+                        };
+                    }
+                    Err(err) => {
+                        guard.radio_hub.last_heard_text = Some(String::new());
+                        guard.radio_hub.last_stt_error = Some(err);
+                    }
+                }
+                guard.bump_ui_version();
+            });
+            Ok(json!({
+                "notice": format!(
+                    "Recording microphone for 3 seconds (STT: {stt_label}) — speak now, result will appear under Last Mic Capture / Last Heard Mic Speech."
+                )
+            }))
         }
         "verify_cli_models" | "test_agy_cli" => {
             let (provider, cli_path) = {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.4.4).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.4.5).
 // Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
 // and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
 // next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
@@ -56,7 +56,7 @@ SWOFTY_SETTING(bool, enable_live_mfd_control, true);
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.4.4";
+constexpr const char *DLL_VERSION = "0.4.5";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
@@ -224,7 +224,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.4.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.4.5", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;
@@ -719,13 +719,20 @@ void process_task(const WorkerTask &task)
         break;
     }
     case WorkerTask::Kind::ListenStop: {
-        HttpResponse resp = localhost_http(L"POST", L"/api/v1/radio/listen", R"({"listening":false})", 15000);
+        HttpResponse resp = localhost_http(L"POST", L"/api/v1/radio/listen", R"({"listening":false})", 25000);
         if (resp.status == 200 && !resp.body.empty()) {
             swofty::json::Error err;
             auto val = swofty::json::parse(resp.body, &err);
             if (err.ok() && val.is_object()) {
                 std::string_view heard = val["heard_text"].as_string("");
-                vc::heard(heard, heard.empty() ? 0.0f : 1.0f);
+                vc::Result hr = vc::heard(heard, heard.empty() ? 0.0f : 1.0f);
+                if (hr != vc::Result::ok) {
+                    swofty::log("[ai-engineer] voice::heard failed (%s): %.*s", vc::name(hr),
+                                static_cast<int>(heard.size()), heard.data());
+                }
+                if (!heard.empty() && !vc::live()) {
+                    enqueue_task({WorkerTask::Kind::AskText, "voice", std::string(heard)});
+                }
                 return;
             }
         }

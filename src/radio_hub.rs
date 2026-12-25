@@ -266,6 +266,8 @@ pub struct RadioHub {
     pub agy_status: crate::agy_cli::AgyCliStatus,
     pub active_agy_request_source: Option<String>,
     pub last_heard_text: Option<String>,
+    pub last_mic_status: Option<String>,
+    pub last_stt_error: Option<String>,
     pub mic_listening: bool,
     sse_subscribers: Vec<Sender<String>>,
     next_seq: u64,

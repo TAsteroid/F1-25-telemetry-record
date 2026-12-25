@@ -4734,3 +4734,79 @@ fn conditional_settings_ui_cli_api_verification_and_local_tts_voices() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_voice_capture_wav_and_stt_diagnostics() {
+    use std::sync::{Arc, Mutex};
+
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+    use f1_ai_engineer::voice_io::{build_pcm16_mono_wav, sanitize_stt_transcript};
+
+    // 1. Validate 44-byte RIFF/WAVE PCM header (16 kHz, 16-bit mono)
+    let pcm = [0x01u8, 0x02, 0xFE, 0xFF, 0x10, 0x00];
+    let wav = build_pcm16_mono_wav(16_000, &pcm);
+    assert_eq!(wav.len(), 44 + pcm.len());
+    assert_eq!(&wav[0..4], b"RIFF");
+    assert_eq!(
+        u32::from_le_bytes(wav[4..8].try_into().unwrap()),
+        36 + pcm.len() as u32
+    );
+    assert_eq!(&wav[8..12], b"WAVE");
+    assert_eq!(&wav[12..16], b"fmt ");
+    assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1); // PCM
+    assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1); // mono
+    assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+    assert_eq!(u32::from_le_bytes(wav[28..32].try_into().unwrap()), 32_000);
+    assert_eq!(u16::from_le_bytes(wav[32..34].try_into().unwrap()), 2); // block align
+    assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16); // bits
+    assert_eq!(&wav[36..40], b"data");
+    assert_eq!(
+        u32::from_le_bytes(wav[40..44].try_into().unwrap()),
+        pcm.len() as u32
+    );
+    assert_eq!(&wav[44..], &pcm);
+
+    // 2. Validate whisper noise marker filtering & 236-byte UTF-8 boundary clamping
+    assert_eq!(sanitize_stt_transcript("  [BLANK_AUDIO]\r\n"), "");
+    assert_eq!(sanitize_stt_transcript("(music)\n[静音]\n（叹气）"), "");
+    assert_eq!(
+        sanitize_stt_transcript("[BLANK_AUDIO]\n  现在轮胎磨损怎么样？ \n 这圈需要进站吗 \n"),
+        "现在轮胎磨损怎么样？ 这圈需要进站吗"
+    );
+    let long_zh = "轮胎温度偏高帮我看看这圈要不要进站换中性胎".repeat(10);
+    let clamped = sanitize_stt_transcript(&long_zh);
+    assert!(clamped.len() <= 236);
+    assert!(!clamped.is_empty());
+
+    // 3. Validate Radio & AI UI renders Last Mic Capture, Last Heard Mic Speech, and Last Mic / STT Error
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "f1_25_mic_diag_ui_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let mut app = AppState::new(tmp_dir.clone(), tmp_dir.clone(), AddonConfig::default());
+    app.radio_hub.last_mic_status = Some("2.4s · peak 28% · whisper_cli".to_string());
+    app.radio_hub.last_heard_text = Some("这圈轮胎磨损怎么样".to_string());
+    app.radio_hub.last_stt_error = Some("sample stt diagnostic".to_string());
+    let shared = Arc::new(Mutex::new(app));
+
+    let mut ui = UiController {
+        active_tab: "radio".to_string(),
+        ..UiController::default()
+    };
+    let view = ui.build_view(&shared).unwrap();
+    let view_str = view.to_string();
+    assert!(view_str.contains("Last Mic Capture"));
+    assert!(view_str.contains("2.4s · peak 28% · whisper_cli"));
+    assert!(view_str.contains("Last Heard Mic Speech"));
+    assert!(view_str.contains("这圈轮胎磨损怎么样"));
+    assert!(view_str.contains("Last Mic / STT Error"));
+    assert!(view_str.contains("sample stt diagnostic"));
+    assert!(view_str.contains("test_mic_stt"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
