@@ -14,7 +14,7 @@ use crate::mcp::handle_mcp_request;
 use crate::radio_hub::LiveGameActions;
 use crate::radio_service::{submit_external_radio_reply, submit_radio_question};
 use crate::state::AppState;
-use crate::voice_io::{start_mic_recording, stop_mic_and_transcribe};
+use crate::voice_io::{start_mic_recording, stop_mic_and_transcribe_detailed};
 
 const MAX_HTTP_CONNS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -562,24 +562,56 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
             if listening {
                 let res = start_mic_recording(&cache_dir);
                 match res {
-                    Ok(()) => send_json(&mut stream, "200 OK", &json!({ "listening": true })),
-                    Err(err) => send_json(
-                        &mut stream,
-                        "200 OK",
-                        &json!({ "listening": false, "error": err }),
-                    ),
+                    Ok(()) => {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.radio_hub.last_mic_status =
+                            Some("Listening (recording mic)...".to_string());
+                        guard.radio_hub.last_stt_error = None;
+                        guard.bump_ui_version();
+                        drop(guard);
+                        send_json(&mut stream, "200 OK", &json!({ "listening": true }));
+                    }
+                    Err(err) => {
+                        eprintln!("Mic start error: {err}");
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.radio_hub.mic_listening = false;
+                        guard.radio_hub.last_mic_status = None;
+                        guard.radio_hub.last_stt_error = Some(err.clone());
+                        guard.bump_ui_version();
+                        drop(guard);
+                        send_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({ "listening": false, "error": err }),
+                        );
+                    }
                 }
             } else {
-                let heard_text = match stop_mic_and_transcribe(&cfg, &cache_dir) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        eprintln!("STT error: {err}");
-                        String::new()
-                    }
-                };
+                let (heard_text, capture_summary, stt_error) =
+                    match stop_mic_and_transcribe_detailed(&cfg, &cache_dir) {
+                        Ok(res) => {
+                            let err = if res.heard_text.is_empty() {
+                                Some(format!(
+                                    "STT ({}) returned empty text (no speech recognized).",
+                                    cfg.stt_provider.as_str()
+                                ))
+                            } else {
+                                None
+                            };
+                            (res.heard_text, Some(res.capture_summary), err)
+                        }
+                        Err(err) => {
+                            eprintln!("STT error: {err}");
+                            (String::new(), None, Some(err))
+                        }
+                    };
                 {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.radio_hub.last_heard_text = Some(heard_text.clone());
+                    if let Some(summary) = capture_summary {
+                        guard.radio_hub.last_mic_status = Some(summary);
+                    }
+                    guard.radio_hub.last_stt_error = stt_error;
                     guard.bump_ui_version();
                 }
                 send_json(&mut stream, "200 OK", &json!({ "heard_text": heard_text }));

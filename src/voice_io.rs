@@ -123,12 +123,98 @@ pub fn list_local_tts_voices() -> Result<Vec<LocalTtsVoice>, String> {
     Ok(Vec::new())
 }
 
+/// Maximum UTF-8 bytes accepted by Swofty `vc::heard` (strictly under `SWOFTY_VOICE_TEXT_BYTES = 240`).
+const MAX_VOICE_HEARD_BYTES: usize = 236;
+
+/// Result of stopping a mic capture window and running STT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicTranscribeResult {
+    pub heard_text: String,
+    pub capture_summary: String,
+}
+
+/// Build a standard 44-byte RIFF/WAVE header + 16-bit mono PCM payload.
+pub fn build_pcm16_mono_wav(sample_rate: u32, pcm_bytes: &[u8]) -> Vec<u8> {
+    let data_len = u32::try_from(pcm_bytes.len()).unwrap_or(u32::MAX - 36);
+    let riff_len = 36u32.saturating_add(data_len);
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate * u32::from(block_align);
+
+    let mut out = Vec::with_capacity(44 + pcm_bytes.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_len.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    out.extend_from_slice(&1u16.to_le_bytes()); // WAVE_FORMAT_PCM
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits_per_sample.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(&pcm_bytes[..data_len as usize]);
+    out
+}
+
+fn is_standalone_non_speech_marker(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let wrapped = (t.starts_with('[') && t.ends_with(']'))
+        || (t.starts_with('(') && t.ends_with(')'))
+        || (t.starts_with('（') && t.ends_with('）'));
+    if !wrapped {
+        return false;
+    }
+    // Strip only standalone single-tag lines such as `[BLANK_AUDIO]`, `(music)`, `[静音]`.
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .or_else(|| t.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+        .or_else(|| t.strip_prefix('（').and_then(|s| s.strip_suffix('）')))
+        .unwrap_or("");
+    !inner.contains('[') && !inner.contains(']') && !inner.contains('(') && !inner.contains(')')
+}
+
+/// Clean STT transcript for Swofty `vc::heard`: drop whisper non-speech markers,
+/// flatten whitespace/control characters, and clamp to a valid UTF-8 boundary `<= 236` bytes.
+pub fn sanitize_stt_transcript(raw: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_standalone_non_speech_marker(trimmed) {
+            continue;
+        }
+        let cleaned: String = trimmed
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        for tok in cleaned.split_whitespace() {
+            parts.push(tok.to_string());
+        }
+    }
+    let joined = parts.join(" ");
+    if joined.len() <= MAX_VOICE_HEARD_BYTES {
+        return joined;
+    }
+    let mut end = MAX_VOICE_HEARD_BYTES;
+    while end > 0 && !joined.is_char_boundary(end) {
+        end -= 1;
+    }
+    joined[..end].trim_end().to_string()
+}
+
 /// Start capturing microphone audio when F1 25 opens its voice listening window.
 pub fn start_mic_recording(cache_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(cache_dir).map_err(|e| format!("failed to create cache dir: {e}"))?;
     #[cfg(windows)]
     {
-        win_audio::mci_start_recording()
+        win_audio::wavein_start_recording()
     }
     #[cfg(not(windows))]
     {
@@ -139,27 +225,61 @@ pub fn start_mic_recording(cache_dir: &Path) -> Result<(), String> {
 
 /// Stop capturing microphone audio and transcribe it according to `config.stt_provider`.
 pub fn stop_mic_and_transcribe(config: &AddonConfig, cache_dir: &Path) -> Result<String, String> {
+    stop_mic_and_transcribe_detailed(config, cache_dir).map(|res| res.heard_text)
+}
+
+/// Stop capturing microphone audio, transcribe it, and return diagnostic capture metadata.
+pub fn stop_mic_and_transcribe_detailed(
+    config: &AddonConfig,
+    cache_dir: &Path,
+) -> Result<MicTranscribeResult, String> {
     let wav_path = cache_dir.join("voice_capture.wav");
     #[cfg(windows)]
-    {
-        win_audio::mci_stop_and_save(&wav_path)?;
-    }
-    #[cfg(not(windows))]
-    {
-        if !wav_path.exists() {
-            return Ok(String::new());
+    let capture_summary = {
+        let info = win_audio::wavein_stop_and_save(&wav_path)?;
+        let secs = info.duration_ms as f64 / 1000.0;
+        let peak_pct = ((u32::from(info.peak_abs) * 100) / 32767).min(100);
+        if info.peak_abs == 0 {
+            format!(
+                "{secs:.1}s · silent (peak 0% — check Windows mic privacy/default input) · {}",
+                config.stt_provider.as_str()
+            )
+        } else {
+            format!(
+                "{secs:.1}s · peak {peak_pct}% · {}",
+                config.stt_provider.as_str()
+            )
         }
-    }
+    };
+    #[cfg(not(windows))]
+    let capture_summary = {
+        if !wav_path.exists() {
+            return Ok(MicTranscribeResult {
+                heard_text: String::new(),
+                capture_summary: format!("no capture wav · {}", config.stt_provider.as_str()),
+            });
+        }
+        format!("wav ready · {}", config.stt_provider.as_str())
+    };
 
     if !wav_path.exists() {
-        return Ok(String::new());
+        return Ok(MicTranscribeResult {
+            heard_text: String::new(),
+            capture_summary,
+        });
     }
 
-    match config.stt_provider {
+    let raw = match config.stt_provider {
         SttProvider::OpenaiCompatible => transcribe_openai_compatible(config, &wav_path),
         SttProvider::WhisperCli => transcribe_whisper_cli(config, &wav_path),
         SttProvider::WindowsNative => transcribe_windows_native(config, &wav_path),
     }
+    .map_err(|err| format!("{err} [mic: {capture_summary}]"))?;
+    let heard_text = sanitize_stt_transcript(&raw);
+    Ok(MicTranscribeResult {
+        heard_text,
+        capture_summary,
+    })
 }
 
 /// Synthesize a 16-bit PCM WAV clip for `swofty::radio::post`.
@@ -524,48 +644,366 @@ fn synthesize_windows_sapi(
 
 #[cfg(windows)]
 mod win_audio {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
+
+    use super::build_pcm16_mono_wav;
+
+    const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const CALLBACK_NULL: u32 = 0;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const SAMPLE_RATE: u32 = 16_000;
+    const BYTES_PER_SEC: usize = 32_000;
+    const BUF_COUNT: usize = 4;
+    const BUF_BYTES: usize = 3_200; // 100 ms @ 16 kHz, 16-bit mono
+    const MAX_PCM_BYTES: usize = BYTES_PER_SEC * 60;
+
+    #[repr(C, packed)]
+    struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    const _: () = assert!(std::mem::size_of::<WaveFormatEx>() == 18);
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(std::mem::size_of::<WaveHdr>() == 48);
 
     #[link(name = "winmm")]
     unsafe extern "system" {
-        fn mciSendStringW(
-            lpszCommand: *const u16,
-            lpszReturnString: *mut u16,
-            cchReturn: u32,
-            hwndCallback: usize,
+        fn waveInGetNumDevs() -> u32;
+        fn waveInOpen(
+            phwi: *mut usize,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
         ) -> u32;
+        fn waveInPrepareHeader(hwi: usize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInUnprepareHeader(hwi: usize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInAddBuffer(hwi: usize, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveInStart(hwi: usize) -> u32;
+        fn waveInStop(hwi: usize) -> u32;
+        fn waveInReset(hwi: usize) -> u32;
+        fn waveInClose(hwi: usize) -> u32;
     }
 
-    fn run_mci(cmd: &str) -> u32 {
-        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, 0) }
+    pub struct MicCaptureInfo {
+        pub duration_ms: u64,
+        pub peak_abs: u16,
     }
 
-    pub fn mci_start_recording() -> Result<(), String> {
-        let _ = run_mci("close f1ai_mic");
-        let rc = run_mci("open new type waveaudio alias f1ai_mic");
-        if rc != 0 {
-            return Err(format!("winmm MCI open failed (code {rc})"));
-        }
-        let _ =
-            run_mci("set f1ai_mic time format ms bitspersample 16 channels 1 samplespersec 16000");
-        let rc2 = run_mci("record f1ai_mic");
-        if rc2 != 0 {
-            let _ = run_mci("close f1ai_mic");
-            return Err(format!("winmm MCI record failed (code {rc2})"));
-        }
-        Ok(())
+    enum AudioCmd {
+        Start {
+            reply: mpsc::Sender<Result<(), String>>,
+        },
+        StopAndSave {
+            path: PathBuf,
+            reply: mpsc::Sender<Result<MicCaptureInfo, String>>,
+        },
     }
 
-    pub fn mci_stop_and_save(path: &Path) -> Result<(), String> {
-        let _ = run_mci("stop f1ai_mic");
-        let _ = std::fs::remove_file(path);
-        let save_cmd = format!("save f1ai_mic \"{}\"", path.display());
-        let rc = run_mci(&save_cmd);
-        let _ = run_mci("close f1ai_mic");
-        if rc != 0 {
-            return Err(format!("winmm MCI save failed (code {rc})"));
+    fn describe_mmresult(code: u32) -> &'static str {
+        match code {
+            2 => "MMSYSERR_BADDEVICEID (no matching mic device)",
+            4 => "MMSYSERR_ALLOCATED (microphone busy in exclusive mode)",
+            6 => "MMSYSERR_NODRIVER (no audio capture driver)",
+            11 => "MMSYSERR_INVALPARAM",
+            32 => "WAVERR_BADFORMAT (16kHz 16-bit mono unsupported)",
+            _ => "WinMM error",
         }
-        Ok(())
+    }
+
+    struct CaptureSession {
+        hwi: usize,
+        buffers: Box<[[u8; BUF_BYTES]]>,
+        headers: Box<[WaveHdr]>,
+        prepared: [bool; BUF_COUNT],
+        next_idx: usize,
+        pcm: Vec<u8>,
+    }
+
+    impl CaptureSession {
+        fn start() -> Result<Self, String> {
+            let num_devs = unsafe { waveInGetNumDevs() };
+            if num_devs == 0 {
+                return Err(
+                    "No Windows microphone input device detected (waveInGetNumDevs = 0)."
+                        .to_string(),
+                );
+            }
+
+            let wfx = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 1,
+                n_samples_per_sec: SAMPLE_RATE,
+                n_avg_bytes_per_sec: BYTES_PER_SEC as u32,
+                n_block_align: 2,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+
+            let mut hwi: usize = 0;
+            let rc = unsafe { waveInOpen(&mut hwi, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) };
+            if rc != 0 || hwi == 0 {
+                return Err(format!(
+                    "waveInOpen failed (code {rc}: {})",
+                    describe_mmresult(rc)
+                ));
+            }
+
+            let mut buffers: Box<[[u8; BUF_BYTES]]> =
+                vec![[0u8; BUF_BYTES]; BUF_COUNT].into_boxed_slice();
+            let headers: Box<[WaveHdr]> = buffers
+                .iter_mut()
+                .map(|buf| WaveHdr {
+                    lp_data: buf.as_mut_ptr(),
+                    dw_buffer_length: BUF_BYTES as u32,
+                    dw_bytes_recorded: 0,
+                    dw_user: 0,
+                    dw_flags: 0,
+                    dw_loops: 0,
+                    lp_next: std::ptr::null_mut(),
+                    reserved: 0,
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+
+            let mut session = Self {
+                hwi,
+                buffers,
+                headers,
+                prepared: [false; BUF_COUNT],
+                next_idx: 0,
+                pcm: Vec::with_capacity(BYTES_PER_SEC * 4),
+            };
+
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            for i in 0..BUF_COUNT {
+                let ptr: *mut WaveHdr = &mut session.headers[i];
+                let prep_rc = unsafe { waveInPrepareHeader(session.hwi, ptr, hdr_size) };
+                if prep_rc != 0 {
+                    session.close_now();
+                    return Err(format!("waveInPrepareHeader failed (code {prep_rc})"));
+                }
+                session.prepared[i] = true;
+                let add_rc = unsafe { waveInAddBuffer(session.hwi, ptr, hdr_size) };
+                if add_rc != 0 {
+                    session.close_now();
+                    return Err(format!("waveInAddBuffer failed (code {add_rc})"));
+                }
+            }
+
+            let start_rc = unsafe { waveInStart(session.hwi) };
+            if start_rc != 0 {
+                session.close_now();
+                return Err(format!(
+                    "waveInStart failed (code {start_rc}: {})",
+                    describe_mmresult(start_rc)
+                ));
+            }
+            Ok(session)
+        }
+
+        fn drain_ready(&mut self) {
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            for _ in 0..BUF_COUNT {
+                let idx = self.next_idx;
+                let hdr_ptr: *mut WaveHdr = &mut self.headers[idx];
+                let flags = unsafe { std::ptr::read_volatile(&(*hdr_ptr).dw_flags) };
+                if (flags & WHDR_DONE) == 0 {
+                    break;
+                }
+                let recorded = (unsafe { std::ptr::read_volatile(&(*hdr_ptr).dw_bytes_recorded) }
+                    as usize)
+                    .min(BUF_BYTES);
+                if recorded > 0 && self.pcm.len() < MAX_PCM_BYTES {
+                    let take = recorded.min(MAX_PCM_BYTES - self.pcm.len());
+                    self.pcm.extend_from_slice(&self.buffers[idx][..take]);
+                }
+                unsafe {
+                    std::ptr::write_volatile(&mut (*hdr_ptr).dw_bytes_recorded, 0);
+                }
+                let rc = unsafe { waveInAddBuffer(self.hwi, hdr_ptr, hdr_size) };
+                self.next_idx = (idx + 1) % BUF_COUNT;
+                if rc != 0 {
+                    break;
+                }
+            }
+        }
+
+        fn finish_and_save(mut self, path: &Path) -> Result<MicCaptureInfo, String> {
+            self.drain_ready();
+            unsafe {
+                let _ = waveInStop(self.hwi);
+                let _ = waveInReset(self.hwi);
+            }
+            // Collect any partially filled buffers returned by waveInReset in chronological ring order.
+            for offset in 0..BUF_COUNT {
+                let idx = (self.next_idx + offset) % BUF_COUNT;
+                let hdr_ptr: *const WaveHdr = &self.headers[idx];
+                let recorded = (unsafe { std::ptr::read_volatile(&(*hdr_ptr).dw_bytes_recorded) }
+                    as usize)
+                    .min(BUF_BYTES);
+                if recorded > 0 && self.pcm.len() < MAX_PCM_BYTES {
+                    let take = recorded.min(MAX_PCM_BYTES - self.pcm.len());
+                    self.pcm.extend_from_slice(&self.buffers[idx][..take]);
+                }
+            }
+            self.close_now();
+
+            if self.pcm.is_empty() {
+                return Err(
+                    "No microphone audio captured (0 bytes) — check Windows microphone privacy or default input device."
+                        .to_string(),
+                );
+            }
+
+            let mut peak_abs: u16 = 0;
+            let (chunks, _) = self.pcm.as_chunks::<2>();
+            for &chunk in chunks {
+                let sample = i16::from_le_bytes(chunk);
+                let mag = sample.unsigned_abs().min(32767);
+                if mag > peak_abs {
+                    peak_abs = mag;
+                }
+            }
+            let duration_ms = ((self.pcm.len() as u64) * 1000) / (BYTES_PER_SEC as u64);
+            let wav_bytes = build_pcm16_mono_wav(SAMPLE_RATE, &self.pcm);
+            std::fs::write(path, &wav_bytes)
+                .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+
+            Ok(MicCaptureInfo {
+                duration_ms,
+                peak_abs,
+            })
+        }
+
+        fn close_now(&mut self) {
+            if self.hwi == 0 {
+                return;
+            }
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            unsafe {
+                let _ = waveInReset(self.hwi);
+                for i in 0..BUF_COUNT {
+                    if self.prepared[i] {
+                        let ptr: *mut WaveHdr = &mut self.headers[i];
+                        let _ = waveInUnprepareHeader(self.hwi, ptr, hdr_size);
+                        self.prepared[i] = false;
+                    }
+                }
+                let _ = waveInClose(self.hwi);
+            }
+            self.hwi = 0;
+        }
+    }
+
+    impl Drop for CaptureSession {
+        fn drop(&mut self) {
+            self.close_now();
+        }
+    }
+
+    fn worker_tx() -> &'static mpsc::Sender<AudioCmd> {
+        static TX: OnceLock<mpsc::Sender<AudioCmd>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<AudioCmd>();
+            let _ = std::thread::Builder::new()
+                .name("f1-mic-capture".to_string())
+                .spawn(move || audio_worker_loop(rx));
+            tx
+        })
+    }
+
+    fn audio_worker_loop(rx: mpsc::Receiver<AudioCmd>) {
+        let mut active: Option<CaptureSession> = None;
+        loop {
+            let cmd = if let Some(sess) = active.as_mut() {
+                sess.drain_ready();
+                match rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(c) => c,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                }
+            };
+
+            match cmd {
+                AudioCmd::Start { reply } => {
+                    // Close any stale session if a previous Stop notification was missed.
+                    if let Some(mut prev) = active.take() {
+                        prev.close_now();
+                    }
+                    match CaptureSession::start() {
+                        Ok(sess) => {
+                            active = Some(sess);
+                            let _ = reply.send(Ok(()));
+                        }
+                        Err(err) => {
+                            let _ = reply.send(Err(err));
+                        }
+                    }
+                }
+                AudioCmd::StopAndSave { path, reply } => {
+                    let res = match active.take() {
+                        Some(sess) => sess.finish_and_save(&path),
+                        None => {
+                            Err("Microphone capture was not active when Talk stopped.".to_string())
+                        }
+                    };
+                    let _ = reply.send(res);
+                }
+            }
+        }
+        if let Some(mut prev) = active.take() {
+            prev.close_now();
+        }
+    }
+
+    pub fn wavein_start_recording() -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        worker_tx()
+            .send(AudioCmd::Start { reply: reply_tx })
+            .map_err(|_| "Mic capture worker thread is not running.".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "Timed out starting Windows microphone capture.".to_string())?
+    }
+
+    pub fn wavein_stop_and_save(path: &Path) -> Result<MicCaptureInfo, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        worker_tx()
+            .send(AudioCmd::StopAndSave {
+                path: path.to_path_buf(),
+                reply: reply_tx,
+            })
+            .map_err(|_| "Mic capture worker thread is not running.".to_string())?;
+        reply_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "Timed out stopping Windows microphone capture.".to_string())?
     }
 }
