@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.1)"
+        description: "Release tag (e.g. v0.5.2)"
         required: true
-        default: "v0.5.1"
+        default: "v0.5.2"
 
 permissions:
   contents: write
@@ -131,19 +131,19 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Setup Execution Clarity & AI Commands Grouping)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Radio Anti-Collision Queue & Stock Engineer Mute)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
-          3. 在侧边栏打开 **AI Engineer → Settings** 配置导出目录与接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**），详见 v0.5.0 说明。
+          3. 在侧边栏打开 **AI Engineer → Settings** 配置导出目录与接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**）；如需彻底屏蔽游戏原版工程师电台，可在 **Voice Input (STT) & Radio Playback (TTS)** 卡片开启 **Mute Stock Race Engineer Radio (F1 25)**（游戏内约 4 秒即时生效，无需重启）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 本次更新（v0.5.1）
-          - **明确区分自动 MFD / 进站与车库手动调校边界**：更新 CLI/API 赛道工程师系统提示词与 MCP 工具（\`propose_setup_change\` / \`execute_mfd_command\` / \`reply_to_radio\`）说明及返回字段（新增 \`manual_garage_setup_fields\`、\`skipped_live_actions\`、\`execution_note\`），防止 AI 在电台回复中误称车库车辆设置滑块已自动写入游戏。
-          - **非正赛自动过滤进站前翼语音指令**：在练习赛 / 排位赛 / 计时赛（\`is_race_session == false\`）自动过滤 \`wing:up\` / \`wing:down\` / \`wing:balance\` 进站语音指令，消除 \`AI Commands\` 中 \`voice:'wing:up' -> not active\` 的无效报错噪音。
-          - **AI Commands 面板去重与分组展示**：合并重复的实时 MFD diff 项，详情清晰拆分为 **LIVE MFD / PIT STOP (AUTO-EXECUTED IN-GAME)**、**GARAGE SETUP (MANUAL IN CAR SETUP SCREEN)** 与 **DRIVER WHEEL / ADVISORY** 三组，含车库手动项时在 \`Mark as Applied\` 上方展示明确提示，并在执行日志含失败/未激活项时自动切换为告警高亮。
+          ## 本次更新（v0.5.2）
+          - **AI 工程师电台防撞车排队 + 被抢占自动重播（默认生效）**：原生 DLL 新增出站电台排队机制并订阅 \`speech.line\` / \`speech.line.timed\` / \`speech.line.end\`（按真实音频时长追踪原版电台，避免解说或旧句回收误清状态），等待游戏原版工程师说完并冷却 450ms 后再投递 AI 语音；同时监听 \`radio.line.end\`，若播报途中被原版突发语音 \`preempted\` / \`expired\` / \`dropped\` 打断且尚未播完，自动等通道空闲后重播（最多 2 次），并保护待重播 WAV 不被提前清理。
+          - **可选一键静音原版工程师电台**：基于 Swofty 原生 \`speech::mute(\"engineer\", CATEGORY_RADIO)\`，在 \`swofty.json\` 原生选项与 **AI Engineer → Settings** 页同时新增 **Mute Stock Race Engineer Radio (F1 25)** 开关（默认关闭），通过心跳实时热同步到游戏内 DLL，卸载时自动恢复原版语音。
 
-          ### 近期延续特性（v0.4.0 – v0.5.0）
+          ### 近期延续特性（v0.4.0 – v0.5.1）
+          - **v0.5.1**：明确区分赛道实时 MFD 与车库手动调校边界、非正赛自动过滤 \`wing:*\` 语音指令、AI Commands 详情去重并按自动/手动/建议三组展示。
           - **v0.5.0**：支持 4 家 CLI Agent（Antigravity / Claude Code / Codex / Gemini CLI）、CLI 卡片一键 **Auto-Register MCP & Permissions**、API 模式原生多模态音频直传（跳过 STT）。
           - **v0.4.5**：Windows 麦克风常驻线程 + WinMM \`waveIn*\` 重写、\`Test Mic & STT (3s)\` 一键测麦与诊断。
           - **v0.4.0 – v0.4.4**：Whisper 无黑框静默启动、条件渲染 Settings UI、Windows 本地音色选择、车损 5 秒防抖、工程师风格自定义、顶层 \`live_tyres\` 热胎压与备胎集、自动正赛策略播报与游戏内实时 MFD 控制。"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.5.1).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.5.2).
 // Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
 // and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
 // next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
@@ -52,11 +52,12 @@ namespace vc = swofty::voice;
 SWOFTY_SETTING(bool, enable_voice_takeover, true);
 SWOFTY_SETTING(bool, enable_radio_playback, true);
 SWOFTY_SETTING(bool, enable_live_mfd_control, true);
+SWOFTY_SETTING(bool, mute_stock_engineer_radio, false);
 
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.5.1";
+constexpr const char *DLL_VERSION = "0.5.2";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
@@ -84,6 +85,16 @@ struct PendingActionBatch {
     std::vector<std::string> results;
 };
 
+struct PendingRadioMessage {
+    std::string id;
+    std::string text;
+    std::string rel_audio;
+    uint8_t vehicle = 0;
+    int64_t enqueued_ms = 0;
+    int64_t ready_at_ms = 0;
+    uint8_t retry_count = 0;
+};
+
 std::mutex g_mu;
 std::condition_variable g_cv;
 std::deque<WorkerTask> g_tasks;
@@ -92,14 +103,25 @@ std::mutex g_action_mu;
 std::deque<PendingActionBatch> g_action_batches;
 std::atomic<bool> g_has_pending_actions{false};
 
+std::mutex g_radio_mu;
+std::deque<PendingRadioMessage> g_radio_queue;
+std::optional<PendingRadioMessage> g_inflight_radio;
+uint32_t g_inflight_radio_id = 0;
+int64_t g_inflight_posted_ms = 0;
+
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_voice_armed{false};
 std::atomic<uint16_t> g_api_port{DEFAULT_API_PORT};
 std::atomic<int32_t> g_last_player_car_idx{-1};
+std::atomic<bool> g_ui_mute_stock_engineer{false};
+std::atomic<bool> g_stock_engineer_muted{false};
+std::atomic<bool> g_mute_unavailable_logged{false};
 
-// Speech playback tracking so multi-command voice sequences wait for engineer VO to finish.
+// Speech playback tracking so AI radio replies and multi-command voice sequences wait for stock engineer VO to finish.
 std::atomic<bool> g_speech_active{false};
+std::atomic<uint32_t> g_speech_line_id{0};
 std::atomic<int64_t> g_speech_started_ms{0};
+std::atomic<int64_t> g_speech_expected_end_ms{0};
 std::atomic<int64_t> g_last_speech_end_ms{0};
 std::atomic<int64_t> g_last_voice_run_ms{0};
 
@@ -225,7 +247,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.5.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.5.2", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;
@@ -290,10 +312,174 @@ std::string sanitize_clip_id(std::string_view raw)
     return out;
 }
 
+bool is_game_radio_speech_busy(int64_t now)
+{
+    if (!g_speech_active.load(std::memory_order_acquire))
+        return false;
+    int64_t started = g_speech_started_ms.load(std::memory_order_relaxed);
+    int64_t expected_end = g_speech_expected_end_ms.load(std::memory_order_relaxed);
+    return now < expected_end && (now - started) < 20000;
+}
+
+void sync_stock_engineer_mute()
+{
+    bool want_mute = mute_stock_engineer_radio.get() ||
+                     g_ui_mute_stock_engineer.load(std::memory_order_acquire);
+    bool currently_muted = g_stock_engineer_muted.load(std::memory_order_acquire);
+    if (want_mute == currently_muted)
+        return;
+
+    if (!sp::control_available()) {
+        if (want_mute && !g_mute_unavailable_logged.exchange(true, std::memory_order_relaxed)) {
+            swofty::log("[ai-engineer] mute_stock_engineer_radio requested, but SwoftyCoreSpeech is unavailable");
+        }
+        return;
+    }
+
+    if (want_mute) {
+        sp::Result r = sp::mute("engineer", sp::CATEGORY_RADIO);
+        if (r == sp::Result::ok) {
+            g_stock_engineer_muted.store(true, std::memory_order_release);
+            g_mute_unavailable_logged.store(false, std::memory_order_relaxed);
+            swofty::log("[ai-engineer] muted stock F1 25 race engineer radio");
+        } else if (!g_mute_unavailable_logged.exchange(true, std::memory_order_relaxed)) {
+            swofty::log("[ai-engineer] speech::mute(engineer) -> %s", sp::name(r));
+        }
+    } else {
+        sp::Result r = sp::unmute("engineer", sp::CATEGORY_RADIO);
+        if (r == sp::Result::ok || r == sp::Result::unknown) {
+            g_stock_engineer_muted.store(false, std::memory_order_release);
+            g_mute_unavailable_logged.store(false, std::memory_order_relaxed);
+            swofty::log("[ai-engineer] unmuted stock F1 25 race engineer radio");
+        } else {
+            swofty::log("[ai-engineer] speech::unmute(engineer) -> %s", sp::name(r));
+        }
+    }
+}
+
+void enqueue_radio_message(PendingRadioMessage item)
+{
+    std::lock_guard<std::mutex> lock(g_radio_mu);
+    while (g_radio_queue.size() >= 6) {
+        g_radio_queue.pop_front();
+    }
+    g_radio_queue.push_back(std::move(item));
+}
+
+void on_radio_line_ended(const rd::events::Ended &e)
+{
+    std::lock_guard<std::mutex> lock(g_radio_mu);
+    if (!g_inflight_radio.has_value() || e.id != g_inflight_radio_id)
+        return;
+
+    PendingRadioMessage item = std::move(*g_inflight_radio);
+    g_inflight_radio.reset();
+    g_inflight_radio_id = 0;
+
+    bool interrupted = (e.reason == rd::End::preempted || e.reason == rd::End::expired ||
+                        e.reason == rd::End::dropped || e.reason == rd::End::lost);
+    bool mostly_played = (e.duration_ms > 0 && e.played_ms + 1200 >= e.duration_ms);
+
+    if (interrupted && !mostly_played && item.retry_count < 2 && enable_radio_playback.get()) {
+        item.retry_count += 1;
+        item.ready_at_ms = now_ms() + 650;
+        swofty::log("[ai-engineer] radio line %u ended with '%s' (played %u/%ums) — requeued retry %u/2",
+                    static_cast<unsigned>(e.id), rd::name(e.reason), static_cast<unsigned>(e.played_ms),
+                    static_cast<unsigned>(e.duration_ms), static_cast<unsigned>(item.retry_count));
+        g_radio_queue.push_front(std::move(item));
+    }
+}
+
+void pump_pending_radio_queue()
+{
+    if (!enable_radio_playback.get() || !rd::available()) {
+        std::lock_guard<std::mutex> lock(g_radio_mu);
+        g_radio_queue.clear();
+        return;
+    }
+
+    PendingRadioMessage next_item;
+    bool have_item = false;
+    int64_t now = now_ms();
+    uint32_t core_pending = rd::pending();
+
+    {
+        std::lock_guard<std::mutex> lock(g_radio_mu);
+        if (g_inflight_radio.has_value()) {
+            bool stale_without_end = (core_pending == 0 && (now - g_inflight_posted_ms) > 2000);
+            bool hard_timeout = (now - g_inflight_posted_ms) > 45000;
+            if (stale_without_end || hard_timeout) {
+                g_inflight_radio.reset();
+                g_inflight_radio_id = 0;
+            }
+        }
+
+        if (g_inflight_radio.has_value() || core_pending > 0)
+            return;
+
+        while (!g_radio_queue.empty() && (now - g_radio_queue.front().enqueued_ms) > 60000) {
+            swofty::log("[ai-engineer] dropping expired queued radio message '%s'",
+                        g_radio_queue.front().id.c_str());
+            g_radio_queue.pop_front();
+        }
+        if (g_radio_queue.empty())
+            return;
+
+        const PendingRadioMessage &front = g_radio_queue.front();
+        if (now < front.ready_at_ms)
+            return;
+
+        bool speech_busy = is_game_radio_speech_busy(now);
+        bool speech_cooling = (now - g_last_speech_end_ms.load(std::memory_order_relaxed)) < 450;
+        if (speech_busy || speech_cooling)
+            return;
+
+        next_item = std::move(g_radio_queue.front());
+        g_radio_queue.pop_front();
+        have_item = true;
+    }
+
+    if (!have_item)
+        return;
+
+    rd::Message msg;
+    msg.text = next_item.text;
+    msg.vehicle = next_item.vehicle;
+    msg.role = rd::Role::engineer;
+    msg.category = rd::Category::strategy;
+    msg.audio = next_item.rel_audio;
+    rd::Posted posted = rd::post(msg);
+
+    std::lock_guard<std::mutex> lock(g_radio_mu);
+    if (posted.ok()) {
+        if (next_item.retry_count > 0) {
+            swofty::log("[ai-engineer] radio re-posted successfully (retry %u) id=%u",
+                        static_cast<unsigned>(next_item.retry_count), static_cast<unsigned>(posted.id));
+        }
+        g_inflight_radio = std::move(next_item);
+        g_inflight_radio_id = posted.id;
+        g_inflight_posted_ms = now_ms();
+    } else if ((posted.result == rd::Result::rate_limited || posted.result == rd::Result::full) &&
+               next_item.retry_count < 3) {
+        next_item.retry_count += 1;
+        next_item.ready_at_ms = now_ms() + 900;
+        swofty::log("[ai-engineer] radio post busy (%s), retrying (%u/3)", rd::name(posted.result),
+                    static_cast<unsigned>(next_item.retry_count));
+        g_radio_queue.push_front(std::move(next_item));
+    } else {
+        swofty::log("[ai-engineer] radio post failed: %s", rd::name(posted.result));
+    }
+}
+
 void prune_old_radio_clips(const std::filesystem::path &radio_dir)
 {
     if (rd::available() && rd::pending() > 0)
         return;
+    {
+        std::lock_guard<std::mutex> lock(g_radio_mu);
+        if (!g_radio_queue.empty() || g_inflight_radio.has_value())
+            return;
+    }
     std::error_code ec;
     std::vector<std::filesystem::directory_entry> wavs;
     for (const auto &entry : std::filesystem::directory_iterator(radio_dir, ec)) {
@@ -637,8 +823,7 @@ void on_game_frame(double, void *)
 
         if (!batch.voice_steps.empty()) {
             int64_t t = now_ms();
-            bool speech_busy = g_speech_active.load(std::memory_order_relaxed) &&
-                               (t - g_speech_started_ms.load(std::memory_order_relaxed) < 5500);
+            bool speech_busy = is_game_radio_speech_busy(t);
             bool cooling_down = (t - g_last_speech_end_ms.load(std::memory_order_relaxed) < 450) ||
                                 (t - g_last_voice_run_ms.load(std::memory_order_relaxed) < 750);
 
@@ -811,16 +996,17 @@ void poll_outbound_radio()
             } else if (auto car_opt = find_player_car(); car_opt && car_opt->index() <= 21) {
                 resolved_vehicle = static_cast<uint8_t>(car_opt->index());
             }
-            rd::Message msg;
-            msg.text = text;
-            msg.vehicle = resolved_vehicle;
-            msg.role = rd::Role::engineer;
-            msg.category = rd::Category::strategy;
-            msg.audio = rel_audio;
-            rd::Posted posted = rd::post(msg);
-            if (!posted.ok()) {
-                swofty::log("[ai-engineer] radio post failed: %s", rd::name(posted.result));
-            }
+            int64_t now = now_ms();
+            PendingRadioMessage item;
+            item.id = id_str;
+            item.text = text;
+            item.rel_audio = rel_audio;
+            item.vehicle = resolved_vehicle;
+            item.enqueued_ms = now;
+            item.ready_at_ms = now;
+            item.retry_count = 0;
+            enqueue_radio_message(std::move(item));
+            pump_pending_radio_queue();
         }
     }
 
@@ -879,7 +1065,16 @@ void send_heartbeat()
         hb.push_back('"');
     }
     hb += "]}";
-    localhost_http(L"POST", L"/api/v1/radio/heartbeat", hb, 1000);
+    HttpResponse resp = localhost_http(L"POST", L"/api/v1/radio/heartbeat", hb, 1000);
+    if (resp.status == 200 && !resp.body.empty()) {
+        swofty::json::Error err;
+        auto val = swofty::json::parse(resp.body, &err);
+        if (err.ok() && val.is_object()) {
+            g_ui_mute_stock_engineer.store(val["mute_stock_engineer_radio"].as_bool(false),
+                                           std::memory_order_release);
+        }
+    }
+    sync_stock_engineer_mute();
 }
 
 // Dedicated task worker so long-running STT (up to 15s) never stalls heartbeats or outbound radio polling.
@@ -912,6 +1107,7 @@ void poll_worker_loop()
 {
     auto last_hb = std::chrono::steady_clock::now() - std::chrono::seconds(10);
     auto last_poll = std::chrono::steady_clock::now();
+    auto last_radio_pump = std::chrono::steady_clock::now();
 
     while (g_running.load(std::memory_order_acquire)) {
         auto now = std::chrono::steady_clock::now();
@@ -922,6 +1118,10 @@ void poll_worker_loop()
         if (now - last_poll >= std::chrono::milliseconds(300)) {
             last_poll = now;
             poll_outbound_radio();
+        }
+        if (now - last_radio_pump >= std::chrono::milliseconds(100)) {
+            last_radio_pump = now;
+            pump_pending_radio_queue();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
@@ -935,6 +1135,10 @@ BOOL APIENTRY DllMain(HMODULE, DWORD ul_reason_for_call, LPVOID lpReserved)
         g_running.store(false, std::memory_order_release);
         if (lpReserved == nullptr) {
             g_cv.notify_all();
+            if (g_stock_engineer_muted.exchange(false, std::memory_order_acq_rel) &&
+                sp::control_available()) {
+                sp::unmute("engineer", sp::CATEGORY_RADIO);
+            }
             if (g_frame_token != 0 && ev::available()) {
                 ev::unsubscribe(g_frame_token);
                 g_frame_token = 0;
@@ -951,6 +1155,8 @@ SWOFTY_ON_LOAD
 
     swofty::log("[ai-engineer] native radio & live MFD bridge v%s loading (port=%u)", DLL_VERSION,
                 static_cast<unsigned>(g_api_port.load()));
+
+    sync_stock_engineer_mute();
 
     if (enable_voice_takeover.get() && vc::available()) {
         vc::Result r = vc::recognise(&on_voice_listen, nullptr);
@@ -1002,13 +1208,41 @@ SWOFTY_ON_LOAD
     }
 
     if (sp::live()) {
-        ev::on<sp::events::Line>().after([](const sp::events::Line &, const ev::Context &) {
-            g_speech_active.store(true, std::memory_order_relaxed);
-            g_speech_started_ms.store(now_ms(), std::memory_order_relaxed);
+        ev::on<sp::events::Line>().after([](const sp::events::Line &e, const ev::Context &) {
+            if (!sp::radio(e) && !sp::engineer(e))
+                return;
+            int64_t t = now_ms();
+            g_speech_line_id.store(e.id, std::memory_order_relaxed);
+            g_speech_started_ms.store(t, std::memory_order_relaxed);
+            g_speech_expected_end_ms.store(t + 12000, std::memory_order_relaxed);
+            g_speech_active.store(true, std::memory_order_release);
         });
-        ev::on<sp::events::Ended>().after([](const sp::events::Ended &, const ev::Context &) {
-            g_speech_active.store(false, std::memory_order_relaxed);
+        ev::on<sp::events::Timed>().after([](const sp::events::Timed &e, const ev::Context &) {
+            uint32_t cur_id = g_speech_line_id.load(std::memory_order_relaxed);
+            if (cur_id != 0 && e.id != cur_id)
+                return;
+            if (cur_id == 0 && !sp::radio(e) && !sp::engineer(e))
+                return;
+            if (e.duration_ms > 0) {
+                int64_t started = g_speech_started_ms.load(std::memory_order_relaxed);
+                int64_t dur = std::clamp<int64_t>(static_cast<int64_t>(e.duration_ms), 500, 20000);
+                g_speech_expected_end_ms.store(started + dur + 250, std::memory_order_relaxed);
+            }
+        });
+        ev::on<sp::events::Ended>().after([](const sp::events::Ended &e, const ev::Context &) {
+            uint32_t cur_id = g_speech_line_id.load(std::memory_order_relaxed);
+            if (cur_id != 0 && e.id != cur_id)
+                return;
+            if (cur_id == 0 && !sp::radio(e) && !sp::engineer(e))
+                return;
+            g_speech_active.store(false, std::memory_order_release);
             g_last_speech_end_ms.store(now_ms(), std::memory_order_relaxed);
+        });
+    }
+
+    if (rd::live()) {
+        ev::on<rd::events::Ended>().after([](const rd::events::Ended &e, const ev::Context &) {
+            on_radio_line_ended(e);
         });
     }
 

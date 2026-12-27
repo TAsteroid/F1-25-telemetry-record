@@ -5588,3 +5588,115 @@ fn setup_diffs_dedup_session_wing_filter_and_grouped_commands_ui() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_mute_stock_engineer_radio_config_ui_and_heartbeat_sync() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use f1_ai_engineer::http_server::HttpMcpServer;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "f1_25_mute_stock_radio_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let free_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    // 1. Default is false; UI exposes the toggle and persists it to config.json
+    let cfg = AddonConfig {
+        mcp_http_enabled: true,
+        mcp_http_port: free_port,
+        ..AddonConfig::default()
+    };
+    assert!(!cfg.mute_stock_engineer_radio);
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.clone(),
+        cfg,
+    )));
+    let mut ui = UiController {
+        active_tab: "settings".to_string(),
+        last_rendered_version: 0,
+    };
+    let view = ui.build_view(&state).unwrap();
+    let view_str = serde_json::to_string(&view).unwrap();
+    assert!(view_str.contains("mute_stock_engineer_radio"));
+    assert!(view_str.contains("Mute Stock Race Engineer Radio (F1 25)"));
+
+    // Toggle ON via form event
+    ui.handle_event(
+        &state,
+        &serde_json::json!({
+            "submit": {
+                "form": "voice_io_settings_form",
+                "values": {
+                    "mute_stock_engineer_radio": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+
+    let reloaded = AddonConfig::load(&tmp_dir);
+    assert!(reloaded.mute_stock_engineer_radio);
+
+    // 2. Heartbeat endpoint returns live mute_stock_engineer_radio flag for native DLL sync
+    let server = HttpMcpServer::start(Arc::clone(&state));
+    let url = format!("http://127.0.0.1:{free_port}/api/v1/radio/heartbeat");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let resp_on: serde_json::Value = loop {
+        match ureq::post(&url).send_json(serde_json::json!({
+            "dll_version": "0.5.1",
+            "voice_armed": true,
+            "radio_available": true,
+            "mfd_available": true,
+            "cars_live_available": true,
+            "fuel_mix_available": true,
+            "setup_queue_available": true,
+            "available_voice_commands": []
+        })) {
+            Ok(r) => break r.into_json().unwrap(),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => panic!("heartbeat request failed: {e}"),
+        }
+    };
+    assert_eq!(resp_on["ok"], true);
+    assert_eq!(resp_on["mute_stock_engineer_radio"], true);
+
+    // Toggle OFF via form event and verify heartbeat flips back to false
+    ui.handle_event(
+        &state,
+        &serde_json::json!({
+            "submit": {
+                "form": "voice_io_settings_form",
+                "values": {
+                    "mute_stock_engineer_radio": false
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let resp_off: serde_json::Value = ureq::post(&url)
+        .send_json(serde_json::json!({ "dll_version": "0.5.1" }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(resp_off["mute_stock_engineer_radio"], false);
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

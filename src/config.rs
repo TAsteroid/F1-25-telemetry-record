@@ -394,6 +394,8 @@ pub struct AddonConfig {
     /// Optional TTS model & voice (`tts-1`, `alloy`, etc.).
     pub tts_model: String,
     pub tts_voice: String,
+    /// Mute F1 25's stock race engineer team radio via Swofty `speech::mute("engineer", CATEGORY_RADIO)`.
+    pub mute_stock_engineer_radio: bool,
 
     // --- v0.3.0+ CLI Agent Auto-Wake Headless Settings ---
     /// Selected CLI agent backend (default: `antigravity`).
@@ -467,6 +469,7 @@ impl Default for AddonConfig {
             tts_api_key: String::new(),
             tts_model: "tts-1".to_string(),
             tts_voice: "alloy".to_string(),
+            mute_stock_engineer_radio: false,
 
             cli_provider: CliProvider::Antigravity,
             agy_cli_path: "agy".to_string(),

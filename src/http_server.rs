@@ -523,8 +523,16 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                 body["setup_queue_available"].as_bool().unwrap_or(false),
                 available_voice_commands,
             );
+            let mute_stock = guard.config.mute_stock_engineer_radio;
             guard.bump_ui_version();
-            send_json(&mut stream, "200 OK", &json!({ "ok": true }));
+            send_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "ok": true,
+                    "mute_stock_engineer_radio": mute_stock
+                }),
+            );
         }
         ("POST", "/api/v1/radio/action_result") => {
             let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);

@@ -1811,6 +1811,15 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         TtsProvider::TextOnly => {}
     }
 
+    voice_fields.push(json!({
+        "toggle": {
+            "id": "mute_stock_engineer_radio",
+            "label": "Mute Stock Race Engineer Radio (F1 25)",
+            "value": cfg.mute_stock_engineer_radio,
+            "help": "Silences F1 25's built-in race engineer team radio via Swofty speech::mute so AI replies never overlap stock chatter (syncs live in ~4s; even when off, AI radio auto-waits and retries if preempted)."
+        }
+    }));
+
     voice_blocks.push(json!({
         "form": {
             "id": "voice_io_settings_form",
@@ -2300,6 +2309,9 @@ fn apply_ai_voice_settings_submit(
     }
     if let Some(s) = values["tts_voice"].as_str() {
         cfg.tts_voice = s.to_string();
+    }
+    if let Some(b) = values["mute_stock_engineer_radio"].as_bool() {
+        cfg.mute_stock_engineer_radio = b;
     }
 
     if cfg.cli_provider != prev_cli_provider {
