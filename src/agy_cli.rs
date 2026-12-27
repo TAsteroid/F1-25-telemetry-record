@@ -1098,7 +1098,12 @@ pub fn build_agy_radio_prompt(
     };
 
     let action_rule = if allow_mfd_actions {
-        "2. If the driver asks for any in-race MFD / pit-stop action (e.g. Full Wets / Inter / Soft / Medium / Hard tyres, Box this lap, front wing up/down/balance, next pit tyre pressures, brake bias, differential, fuel mix), execute it immediately using `execute_mfd_command` or `reply_to_radio`."
+        concat!(
+            "2. Action boundaries (BE ACCURATE when speaking to the driver):\n",
+            "   - AUTO-APPLIED ON TRACK via `reply_to_radio` (`pit_strategy_patch`) or `execute_mfd_command`: brake bias, on/off-throttle differential, fuel mix (note: returning to the garage in Practice/Qualifying shows the saved garage preset, not on-track MFD edits).\n",
+            "   - AUTO-APPLIED AT RACE PIT STOP: next pit tyre compound, Box This Lap, next pit tyre pressures (`next_tyre_pressure_psi`), and front wing `up`/`down`/`balance` (Race sessions ONLY — Practice/Qualifying has no pit-stop wing voice command).\n",
+            "   - MANUAL IN GARAGE ONLY (NEVER claim these were auto-applied in-game!): `front_wing`, `rear_wing`, anti-roll bars, ride height, camber, toe, suspension, brake pressure, engine braking. Pass them via `car_setup_patch` inside `reply_to_radio` so they appear in Swofty's AI Commands tab, and explicitly tell the driver to apply them manually in the Garage Car Setup screen."
+        )
     } else {
         "2. ADVISORY ONLY: Do NOT call `execute_mfd_command` and do NOT include MFD/pit-execution patches or `run_game_commands` in `reply_to_radio` — state recommendations verbally only."
     };

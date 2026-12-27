@@ -452,6 +452,11 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
             let dll_connected = guard.radio_hub.is_dll_connected();
             let allow_live = !cmd_req.apply_mode.eq_ignore_ascii_case("manual");
             let player_idx = guard.tracker.player_car_index;
+            let is_race = guard
+                .tracker
+                .session
+                .as_ref()
+                .map(|s| crate::protocol::types::is_race_session(s.session_type_id));
             match guard.command_bridge.submit_with_bridge_hint(
                 cmd_req,
                 current_setup.as_ref(),
@@ -460,7 +465,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
             ) {
                 Ok(record) => {
                     if record.validation_errors.is_empty() && allow_live {
-                        let live_actions = LiveGameActions::from_patches(
+                        let mut live_actions = LiveGameActions::from_patches(
                             Some(&record.command_id),
                             record.car_setup_patch.as_ref(),
                             record.pit_strategy_patch.as_ref(),
@@ -468,6 +473,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                             &[],
                             true,
                         );
+                        let _ = live_actions.filter_for_session(is_race);
                         if !live_actions.is_empty() {
                             guard
                                 .radio_hub

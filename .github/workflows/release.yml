@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.0)"
+        description: "Release tag (e.g. v0.5.1)"
         required: true
-        default: "v0.5.0"
+        default: "v0.5.1"
 
 permissions:
   contents: write
@@ -131,24 +131,19 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Multi-CLI Agents + Auto MCP Setup + Native Multimodal Audio)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Setup Execution Clarity & AI Commands Grouping)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
-          3. 在侧边栏打开 **AI Engineer → Settings**：
-             - 选择自定义遥测导出目录（默认采样率 \`5Hz\`）；
-             - 在 **AI Race Engineer — Mode, Language & Reply Style** 卡片选择接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**）并保存；
-             - **CLI 模式**：支持 **Antigravity CLI (\`agy\`)**、**Claude Code (\`claude\`)**、**OpenAI Codex CLI (\`codex\`)**、**Gemini CLI (\`gemini\`)**，点 **Detect CLI & Fetch Models** 探测路径与模型，再点 **Auto-Register MCP & Permissions** 一键注册本机 MCP 并安全合并最小作用域权限；
-             - **API 模式**：点 **Verify API & Fetch Models** 验证 Key 并从下拉框选择模型；若使用支持原生音频输入的多模态模型（如 Gemini 2.5 Flash、GPT-4o Audio、Qwen-Omni），可在 **Voice-to-Text (STT) Backend** 选择 **Native Multimodal Audio Passthrough** 直接传 WAV 跳过 STT；
-             - 也可随时在 **Radio & AI** 页点击 **Test Mic & STT (3s)** 免开游戏测试麦克风与识别效果。
+          3. 在侧边栏打开 **AI Engineer → Settings** 配置导出目录与接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**），详见 v0.5.0 说明。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 本次更新（v0.5.0）
-          - **多 CLI Agent 全面接入**：扩展 \`CliProvider\` 支持 **Antigravity (\`agy\`)**、**Claude Code (\`claude\`)**、**OpenAI Codex (\`codex\`)**、**Gemini CLI (\`gemini\`)**，统一自动路径探测、模型选择、跨轮次赛中会话续接（\`--resume\` / \`codex exec resume\`）与赛后恢复命令提示，共享全部 9 个 MCP Tools 与电台/MFD/自动策略链路。
-          - **CLI 卡片一键自动注册 MCP + 放行权限**：新增 **Auto-Register MCP & Permissions** 按钮与实时状态徽章（\`MCP Ready\` / \`MCP Partial\` / \`MCP Not Registered\`），自动执行对应 CLI 的 \`mcp add\` 并以非破坏性方式合并最小作用域权限到各自配置文件（绝不覆盖用户其他配置）。
-          - **API 模式原生多模态音频直传（跳过 STT）**：新增 \`NativeMultimodalAudio\` 语音输入模式，在本地执行时长/RMS/峰值静音能量过滤后，将 \`16kHz 16-bit mono WAV\` 以 OpenAI 兼容 \`input_audio\` 块随遥测直传 \`/chat/completions\`，自动回填模型返回的 \`heard_transcript\` 到电台历史记录，并通过 C++ DLL 内部 \`AI Radio Audio\` 应答静默原版工程师且不重复触发提问。
+          ## 本次更新（v0.5.1）
+          - **明确区分自动 MFD / 进站与车库手动调校边界**：更新 CLI/API 赛道工程师系统提示词与 MCP 工具（\`propose_setup_change\` / \`execute_mfd_command\` / \`reply_to_radio\`）说明及返回字段（新增 \`manual_garage_setup_fields\`、\`skipped_live_actions\`、\`execution_note\`），防止 AI 在电台回复中误称车库车辆设置滑块已自动写入游戏。
+          - **非正赛自动过滤进站前翼语音指令**：在练习赛 / 排位赛 / 计时赛（\`is_race_session == false\`）自动过滤 \`wing:up\` / \`wing:down\` / \`wing:balance\` 进站语音指令，消除 \`AI Commands\` 中 \`voice:'wing:up' -> not active\` 的无效报错噪音。
+          - **AI Commands 面板去重与分组展示**：合并重复的实时 MFD diff 项，详情清晰拆分为 **LIVE MFD / PIT STOP (AUTO-EXECUTED IN-GAME)**、**GARAGE SETUP (MANUAL IN CAR SETUP SCREEN)** 与 **DRIVER WHEEL / ADVISORY** 三组，含车库手动项时在 \`Mark as Applied\` 上方展示明确提示，并在执行日志含失败/未激活项时自动切换为告警高亮。
 
-          ### 近期延续特性（v0.4.0 – v0.4.5）
-          - **v0.4.5**：彻底重写 Windows 麦克风录音为常驻线程 + WinMM \`waveIn*\` API（解决跨线程 MCI 失败），新增 \`Test Mic & STT (3s)\` 一键测麦与 UI 诊断提示、Whisper 噪声标记过滤。
-          - **v0.4.4**：本地 \`whisper-cli.exe\` 补齐 Windows \`CREATE_NO_WINDOW\` 静默启动无黑框。
-          - **v0.4.0 – v0.4.3**：按模式条件渲染 Settings UI、Windows 本地 SAPI/OneCore 音色选择、车损 5 秒双基线防抖、工程师风格自定义、顶层 \`live_tyres\` 热胎压与备胎集、自动正赛策略播报与游戏内实时 MFD 控制。"
+          ### 近期延续特性（v0.4.0 – v0.5.0）
+          - **v0.5.0**：支持 4 家 CLI Agent（Antigravity / Claude Code / Codex / Gemini CLI）、CLI 卡片一键 **Auto-Register MCP & Permissions**、API 模式原生多模态音频直传（跳过 STT）。
+          - **v0.4.5**：Windows 麦克风常驻线程 + WinMM \`waveIn*\` 重写、\`Test Mic & STT (3s)\` 一键测麦与诊断。
+          - **v0.4.0 – v0.4.4**：Whisper 无黑框静默启动、条件渲染 Settings UI、Windows 本地音色选择、车损 5 秒防抖、工程师风格自定义、顶层 \`live_tyres\` 热胎压与备胎集、自动正赛策略播报与游戏内实时 MFD 控制。"

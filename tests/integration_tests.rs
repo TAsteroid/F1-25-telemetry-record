@@ -5298,3 +5298,293 @@ fn test_multi_cli_parsers_and_headless_bridge_session_resume() {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
+
+#[test]
+fn setup_diffs_dedup_session_wing_filter_and_grouped_commands_ui() {
+    use std::sync::{Arc, Mutex};
+
+    use f1_ai_engineer::command_bridge::{
+        AiCommandRequest, CarSetupPatch, DiffCategory, PitStrategyPatch, classify_diff_field,
+        compute_diffs,
+    };
+    use f1_ai_engineer::mcp::handle_mcp_request;
+    use f1_ai_engineer::protocol::types::{CarSetupSnapshot, WheelValues};
+    use f1_ai_engineer::radio_hub::LiveGameActions;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+
+    let baseline = CarSetupSnapshot {
+        front_wing: 22,
+        rear_wing: 18,
+        on_throttle_diff_pct: 30,
+        off_throttle_diff_pct: 55,
+        front_camber: -3.5,
+        rear_camber: -2.0,
+        front_toe: 0.0,
+        rear_toe: 0.1,
+        front_suspension: 41,
+        rear_suspension: 1,
+        front_anti_roll_bar: 15,
+        rear_anti_roll_bar: 9,
+        front_ride_height: 25,
+        rear_ride_height: 55,
+        brake_pressure_pct: 100,
+        brake_bias_pct: 58,
+        engine_braking_pct: 50,
+        tyre_pressure_psi: WheelValues {
+            rl: 22.0,
+            rr: 22.0,
+            fl: 24.5,
+            fr: 24.5,
+        },
+        ballast: 0,
+        fuel_load_kg: 12.0,
+        next_front_wing_value: 22.0,
+    };
+
+    // 1. compute_diffs deduplicates live MFD fields when present in both patches
+    let req_both = AiCommandRequest {
+        schema_version: 1,
+        command_id: None,
+        source: "mcp".to_string(),
+        created_at_utc: None,
+        apply_mode: "next_garage_or_pit".to_string(),
+        reason: "Fix understeer".to_string(),
+        car_setup_patch: Some(CarSetupPatch {
+            front_wing: Some(25),
+            front_anti_roll_bar: Some(13),
+            rear_anti_roll_bar: Some(11),
+            front_ride_height: Some(27),
+            rear_toe: Some(0.15),
+            brake_bias_pct: Some(56),
+            on_throttle_diff_pct: Some(45),
+            off_throttle_diff_pct: Some(50),
+            ..Default::default()
+        }),
+        pit_strategy_patch: Some(PitStrategyPatch {
+            brake_bias_pct: Some(56),
+            diff_on_throttle_pct: Some(45),
+            diff_off_throttle_pct: Some(50),
+            next_front_wing_action: Some("up".to_string()),
+            target_ers_deploy_mode: Some("Hotlap".to_string()),
+            ..Default::default()
+        }),
+    };
+    let diffs_both = compute_diffs(&req_both, Some(&baseline));
+    let fields: Vec<&str> = diffs_both.iter().map(|d| d.field.as_str()).collect();
+    assert!(fields.contains(&"mfd.brake_bias_pct"));
+    assert!(fields.contains(&"mfd.diff_on_throttle_pct"));
+    assert!(fields.contains(&"mfd.diff_off_throttle_pct"));
+    assert!(!fields.contains(&"brake_bias_pct"));
+    assert!(!fields.contains(&"on_throttle_diff_pct"));
+    assert!(!fields.contains(&"off_throttle_diff_pct"));
+    assert!(fields.contains(&"front_wing"));
+    assert!(fields.contains(&"front_anti_roll_bar"));
+    assert!(fields.contains(&"pit.target_ers_deploy_mode"));
+
+    // Still emitted when only present in car_setup_patch
+    let req_setup_only = AiCommandRequest {
+        schema_version: 1,
+        command_id: None,
+        source: "mcp".to_string(),
+        created_at_utc: None,
+        apply_mode: "next_garage_or_pit".to_string(),
+        reason: "Brake bias only".to_string(),
+        car_setup_patch: Some(CarSetupPatch {
+            brake_bias_pct: Some(55),
+            ..Default::default()
+        }),
+        pit_strategy_patch: None,
+    };
+    let diffs_setup_only = compute_diffs(&req_setup_only, Some(&baseline));
+    assert_eq!(diffs_setup_only.len(), 1);
+    assert_eq!(diffs_setup_only[0].field, "brake_bias_pct");
+
+    // 2. garage_only_field_names and classify_diff_field
+    let garage_fields = req_both
+        .car_setup_patch
+        .as_ref()
+        .unwrap()
+        .garage_only_field_names();
+    assert!(garage_fields.contains(&"front_wing"));
+    assert!(garage_fields.contains(&"front_anti_roll_bar"));
+    assert!(garage_fields.contains(&"rear_anti_roll_bar"));
+    assert!(garage_fields.contains(&"front_ride_height"));
+    assert!(garage_fields.contains(&"rear_toe"));
+    assert!(!garage_fields.contains(&"brake_bias_pct"));
+
+    assert_eq!(
+        classify_diff_field("mfd.brake_bias_pct", "next_garage_or_pit"),
+        DiffCategory::LiveMfdOrPit
+    );
+    assert_eq!(
+        classify_diff_field("brake_bias_pct", "next_garage_or_pit"),
+        DiffCategory::LiveMfdOrPit
+    );
+    assert_eq!(
+        classify_diff_field("brake_bias_pct", "manual"),
+        DiffCategory::GarageManual
+    );
+    assert_eq!(
+        classify_diff_field("front_anti_roll_bar", "next_garage_or_pit"),
+        DiffCategory::GarageManual
+    );
+    assert_eq!(
+        classify_diff_field("pit.target_ers_deploy_mode", "next_garage_or_pit"),
+        DiffCategory::Advisory
+    );
+
+    // 3. LiveGameActions::filter_for_session strips wing:* outside Race sessions
+    let mut actions_practice = LiveGameActions::from_patches(
+        Some("cmd-1"),
+        req_both.car_setup_patch.as_ref(),
+        req_both.pit_strategy_patch.as_ref(),
+        Some(&baseline),
+        &["Box".to_string()],
+        true,
+    );
+    assert!(
+        actions_practice
+            .voice_commands
+            .iter()
+            .any(|c| c == "wing:up")
+    );
+    let skipped = actions_practice.filter_for_session(Some(false));
+    assert_eq!(skipped.len(), 1);
+    assert!(skipped[0].contains("wing:up"));
+    assert!(
+        !actions_practice
+            .voice_commands
+            .iter()
+            .any(|c| c == "wing:up")
+    );
+    assert!(actions_practice.voice_commands.iter().any(|c| c == "Box"));
+    assert!((actions_practice.brake_bias_ratio - 0.56).abs() < 1e-4);
+
+    let mut actions_race = LiveGameActions::from_patches(
+        Some("cmd-2"),
+        req_both.car_setup_patch.as_ref(),
+        req_both.pit_strategy_patch.as_ref(),
+        Some(&baseline),
+        &[],
+        true,
+    );
+    let skipped_race = actions_race.filter_for_session(Some(true));
+    assert!(skipped_race.is_empty());
+    assert!(actions_race.voice_commands.iter().any(|c| c == "wing:up"));
+
+    // 4. MCP propose_setup_change in Practice (session_type_id = 1) filters wing:up and returns execution_note
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "f1_25_setup_boundary_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.clone(),
+        AddonConfig::default(),
+    )));
+    {
+        let mut g = state.lock().unwrap();
+        let uid = 0x55AA_1234_5678_9ABCu64;
+        // session_type = 1 (Practice 1)
+        let pkt = decode_packet(&build_session_packet_ext(
+            2025, uid, 10.0, 1, 1, 0, 0, false, 0, 0, 0,
+        ))
+        .unwrap();
+        let cfg = g.config.clone();
+        g.tracker.ingest(pkt, &cfg);
+        g.tracker.car_setup = Some(baseline.clone());
+    }
+
+    let mcp_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/call",
+        "params": {
+            "name": "propose_setup_change",
+            "arguments": {
+                "reason": "Melbourne P1 understeer fix",
+                "apply_mode": "next_garage_or_pit",
+                "car_setup_patch": {
+                    "front_wing": 25,
+                    "front_anti_roll_bar": 13,
+                    "brake_bias_pct": 56
+                },
+                "pit_strategy_patch": {
+                    "brake_bias_pct": 56,
+                    "next_front_wing_action": "up",
+                    "target_ers_deploy_mode": "Hotlap"
+                }
+            }
+        }
+    });
+    let mcp_resp = handle_mcp_request(&mcp_req, &state).unwrap();
+    let content_text = mcp_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let payload: serde_json::Value = serde_json::from_str(content_text).unwrap();
+    assert_eq!(payload["queued_for_in_game_execution"], true);
+    let live_voice = payload["live_actions"]["voice_commands"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !live_voice.iter().any(|v| v.as_str() == Some("wing:up")),
+        "wing:up should be stripped in Practice"
+    );
+    let skipped_arr = payload["skipped_live_actions"].as_array().unwrap();
+    assert_eq!(skipped_arr.len(), 1);
+    let manual_fields = payload["manual_garage_setup_fields"].as_array().unwrap();
+    assert!(
+        manual_fields
+            .iter()
+            .any(|v| v.as_str() == Some("front_wing"))
+    );
+    assert!(
+        manual_fields
+            .iter()
+            .any(|v| v.as_str() == Some("front_anti_roll_bar"))
+    );
+    assert!(
+        payload["execution_note"]
+            .as_str()
+            .unwrap()
+            .contains("CANNOT be auto-written")
+    );
+
+    // 5. AI Commands tab renders grouped diff sections, manual hint, and smart execution log tone
+    let cmd_id = payload["command"]["command_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let mut g = state.lock().unwrap();
+        let commands_dir = g.config.commands_dir(&g.data_dir);
+        g.command_bridge
+            .record_execution_result(
+                &cmd_id,
+                vec![
+                    "mfd.brake_bias=56% -> ok".to_string(),
+                    "voice:'wing:up' -> not active".to_string(),
+                ],
+                false,
+                &commands_dir,
+            )
+            .unwrap();
+    }
+
+    let mut ui = UiController {
+        active_tab: "commands".to_string(),
+        last_rendered_version: 0,
+    };
+    let view = ui.build_view(&state).unwrap();
+    let view_str = serde_json::to_string(&view).unwrap();
+    assert!(view_str.contains("LIVE MFD / PIT STOP (AUTO-EXECUTED IN-GAME)"));
+    assert!(view_str.contains("GARAGE SETUP (MANUAL IN CAR SETUP SCREEN)"));
+    assert!(view_str.contains("DRIVER WHEEL / ADVISORY"));
+    assert!(view_str.contains("Garage Car Setup sliders cannot be auto-written"));
+    assert!(view_str.contains("\"tone\":\"warn\""));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

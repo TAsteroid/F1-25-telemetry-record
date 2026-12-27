@@ -53,10 +53,10 @@ pub fn build_engineer_chat_body(
 
     let action_instruction = if allow_mfd_actions {
         concat!(
-            "You CAN directly execute in-game MFD & pit-stop actions via pit_strategy_patch and run_game_commands:\n",
-            "- Instant on-track MFD: brake_bias_pct (50-70), diff_on_throttle_pct (10-100), diff_off_throttle_pct (10-100), target_fuel_mix (Lean|Standard|Rich|Max).\n",
-            "- Next pit stop: target_tyre_compound (Soft|Medium|Hard|Inter|Wet), box_this_lap (true), next_front_wing_action (up|down|balance) or next_front_wing_value (0-50), next_tyre_pressure_psi ({{rl,rr,fl,fr}} 18-32, applied automatically when crew fits tyres), strategy_prompt_response (confirm|keep).\n",
-            "- Advisory only (driver presses wheel button / edits in garage): target_ers_deploy_mode and garage-only car_setup_patch fields."
+            "Action boundaries (BE ACCURATE in radio_reply — NEVER claim garage-only fields were auto-applied in-game):\n",
+            "- AUTO-APPLIED ON TRACK via pit_strategy_patch: brake_bias_pct (50-70), diff_on_throttle_pct (10-100), diff_off_throttle_pct (10-100), target_fuel_mix (Lean|Standard|Rich|Max). Note: returning to the garage in Practice/Qualifying shows the saved garage preset.\n",
+            "- AUTO-APPLIED AT RACE PIT STOP: target_tyre_compound (Soft|Medium|Hard|Inter|Wet), box_this_lap (true), next_tyre_pressure_psi ({rl,rr,fl,fr} 18-32), strategy_prompt_response (confirm|keep), and (Race sessions ONLY, NOT Practice/Qualifying) next_front_wing_action (up|down|balance) / next_front_wing_value (0-50).\n",
+            "- MANUAL IN GARAGE ONLY: car_setup_patch garage fields (front_wing, rear_wing, anti-roll bars, ride height, camber, toe, suspension, brake pressure, engine braking) CANNOT be written into F1 25's Garage Car Setup screen automatically; they are listed in Swofty's AI Commands tab for the driver to set manually in the garage. target_ers_deploy_mode is also advisory for the driver's wheel button."
         )
     } else {
         "ADVISORY ONLY MODE: Do NOT trigger Box, MFD, or pit-stop execution. Set car_setup_patch: null, pit_strategy_patch: null, and run_game_commands: []. Convey recommendations verbally in radio_reply and detailed_notes only."

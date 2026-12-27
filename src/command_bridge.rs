@@ -43,26 +43,97 @@ pub struct CarSetupPatch {
 }
 
 impl CarSetupPatch {
+    /// List garage-only fields that CANNOT be written into F1 25's Garage Car Setup screen automatically.
+    pub fn garage_only_field_names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.front_wing.is_some() {
+            out.push("front_wing");
+        }
+        if self.rear_wing.is_some() {
+            out.push("rear_wing");
+        }
+        if self.front_camber.is_some() {
+            out.push("front_camber");
+        }
+        if self.rear_camber.is_some() {
+            out.push("rear_camber");
+        }
+        if self.front_toe.is_some() {
+            out.push("front_toe");
+        }
+        if self.rear_toe.is_some() {
+            out.push("rear_toe");
+        }
+        if self.front_suspension.is_some() {
+            out.push("front_suspension");
+        }
+        if self.rear_suspension.is_some() {
+            out.push("rear_suspension");
+        }
+        if self.front_anti_roll_bar.is_some() {
+            out.push("front_anti_roll_bar");
+        }
+        if self.rear_anti_roll_bar.is_some() {
+            out.push("rear_anti_roll_bar");
+        }
+        if self.front_ride_height.is_some() {
+            out.push("front_ride_height");
+        }
+        if self.rear_ride_height.is_some() {
+            out.push("rear_ride_height");
+        }
+        if self.brake_pressure_pct.is_some() {
+            out.push("brake_pressure_pct");
+        }
+        if self.engine_braking_pct.is_some() {
+            out.push("engine_braking_pct");
+        }
+        if self.tyre_pressure_psi.is_some() {
+            out.push("tyre_pressure_psi");
+        }
+        if self.ballast.is_some() {
+            out.push("ballast");
+        }
+        if self.fuel_load_kg.is_some() {
+            out.push("fuel_load_kg");
+        }
+        out
+    }
+
     /// Returns true if any garage-only fields (not live-executable via MFD/pit APIs) are specified.
     pub fn has_garage_only_fields(&self) -> bool {
-        self.front_wing.is_some()
-            || self.rear_wing.is_some()
-            || self.front_camber.is_some()
-            || self.rear_camber.is_some()
-            || self.front_toe.is_some()
-            || self.rear_toe.is_some()
-            || self.front_suspension.is_some()
-            || self.rear_suspension.is_some()
-            || self.front_anti_roll_bar.is_some()
-            || self.rear_anti_roll_bar.is_some()
-            || self.front_ride_height.is_some()
-            || self.rear_ride_height.is_some()
-            || self.brake_pressure_pct.is_some()
-            || self.engine_braking_pct.is_some()
-            || self.tyre_pressure_psi.is_some()
-            || self.ballast.is_some()
-            || self.fuel_load_kg.is_some()
+        !self.garage_only_field_names().is_empty()
     }
+}
+
+/// Execution category for a `SetupDiffItem` displayed in the Swofty AI Commands tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffCategory {
+    /// Executed automatically in-game by `ai_engineer_radio.dll` (on-track MFD or pit-stop queue).
+    LiveMfdOrPit,
+    /// Must be adjusted manually by the player in F1 25's Garage Car Setup screen.
+    GarageManual,
+    /// Driver steering-wheel / advisory recommendation (e.g. ERS deploy mode).
+    Advisory,
+}
+
+/// Classify a diff item into Live MFD/Pit (auto), Garage Setup (manual), or Advisory.
+pub fn classify_diff_field(field: &str, apply_mode: &str) -> DiffCategory {
+    if field == "pit.target_ers_deploy_mode" {
+        return DiffCategory::Advisory;
+    }
+    if field.starts_with("mfd.") || field.starts_with("pit.") {
+        return DiffCategory::LiveMfdOrPit;
+    }
+    if !apply_mode.eq_ignore_ascii_case("manual")
+        && matches!(
+            field,
+            "brake_bias_pct" | "on_throttle_diff_pct" | "off_throttle_diff_pct"
+        )
+    {
+        return DiffCategory::LiveMfdOrPit;
+    }
+    DiffCategory::GarageManual
 }
 
 /// Partial pit-stop and MFD strategy patch intended for in-race adjustments.
@@ -443,6 +514,11 @@ pub fn poll_pending_command_file(state: &mut AppState) -> Result<bool, String> {
     let dll_connected = state.radio_hub.is_dll_connected();
     let current_setup = state.tracker.car_setup.clone();
     let player_idx = state.tracker.player_car_index;
+    let is_race = state
+        .tracker
+        .session
+        .as_ref()
+        .map(|s| crate::protocol::types::is_race_session(s.session_type_id));
     let allow_live = !req.apply_mode.eq_ignore_ascii_case("manual");
     let record = state.command_bridge.submit_with_bridge_hint(
         req,
@@ -451,7 +527,7 @@ pub fn poll_pending_command_file(state: &mut AppState) -> Result<bool, String> {
         dll_connected,
     )?;
     if record.validation_errors.is_empty() && allow_live {
-        let live_actions = crate::radio_hub::LiveGameActions::from_patches(
+        let mut live_actions = crate::radio_hub::LiveGameActions::from_patches(
             Some(&record.command_id),
             record.car_setup_patch.as_ref(),
             record.pit_strategy_patch.as_ref(),
@@ -459,6 +535,7 @@ pub fn poll_pending_command_file(state: &mut AppState) -> Result<bool, String> {
             &[],
             true,
         );
+        let _ = live_actions.filter_for_session(is_race);
         if !live_actions.is_empty() {
             state
                 .radio_hub
@@ -638,6 +715,18 @@ pub fn compute_diffs(
     current: Option<&CarSetupSnapshot>,
 ) -> Vec<SetupDiffItem> {
     let mut diffs = Vec::new();
+    let pit_has_bb = req
+        .pit_strategy_patch
+        .as_ref()
+        .is_some_and(|p| p.brake_bias_pct.is_some());
+    let pit_has_diff_on = req
+        .pit_strategy_patch
+        .as_ref()
+        .is_some_and(|p| p.diff_on_throttle_pct.is_some());
+    let pit_has_diff_off = req
+        .pit_strategy_patch
+        .as_ref()
+        .is_some_and(|p| p.diff_off_throttle_pct.is_some());
 
     if let Some(s) = &req.car_setup_patch {
         push_u8_diff(
@@ -652,18 +741,22 @@ pub fn compute_diffs(
             current.map(|c| c.rear_wing),
             s.rear_wing,
         );
-        push_u8_diff(
-            &mut diffs,
-            "on_throttle_diff_pct",
-            current.map(|c| c.on_throttle_diff_pct),
-            s.on_throttle_diff_pct,
-        );
-        push_u8_diff(
-            &mut diffs,
-            "off_throttle_diff_pct",
-            current.map(|c| c.off_throttle_diff_pct),
-            s.off_throttle_diff_pct,
-        );
+        if !pit_has_diff_on {
+            push_u8_diff(
+                &mut diffs,
+                "on_throttle_diff_pct",
+                current.map(|c| c.on_throttle_diff_pct),
+                s.on_throttle_diff_pct,
+            );
+        }
+        if !pit_has_diff_off {
+            push_u8_diff(
+                &mut diffs,
+                "off_throttle_diff_pct",
+                current.map(|c| c.off_throttle_diff_pct),
+                s.off_throttle_diff_pct,
+            );
+        }
         push_f32_diff(
             &mut diffs,
             "front_camber",
@@ -734,12 +827,14 @@ pub fn compute_diffs(
             current.map(|c| c.brake_pressure_pct),
             s.brake_pressure_pct,
         );
-        push_u8_diff(
-            &mut diffs,
-            "brake_bias_pct",
-            current.map(|c| c.brake_bias_pct),
-            s.brake_bias_pct,
-        );
+        if !pit_has_bb {
+            push_u8_diff(
+                &mut diffs,
+                "brake_bias_pct",
+                current.map(|c| c.brake_bias_pct),
+                s.brake_bias_pct,
+            );
+        }
         push_u8_diff(
             &mut diffs,
             "engine_braking_pct",

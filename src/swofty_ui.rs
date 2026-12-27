@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 use crate::agy_cli::{
     check_cli_mcp_status, probe_cli_and_models, register_cli_mcp_and_permissions,
 };
-use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
+use crate::command_bridge::{
+    CommandBridge, CommandStatus, DiffCategory, classify_diff_field, poll_pending_command_file,
+};
 use crate::config::{
     CliProvider, EngineerMode, EngineerStyle, HotlapSelectionMode, SamplingMode, SttProvider,
     TtsProvider,
@@ -955,16 +957,20 @@ fn build_commands_tab(guard: &AppState, engine_connected: bool) -> Vec<Value> {
                     .join(" · ")
             };
 
-            let diff_facts: Vec<Value> = cmd
-                .diffs
-                .iter()
-                .map(|d| {
-                    json!({
-                        "label": d.field,
-                        "value": format!("{} -> {} ({})", d.current_value, d.proposed_value, d.delta)
-                    })
-                })
-                .collect();
+            let mut live_diff_facts: Vec<Value> = Vec::new();
+            let mut garage_diff_facts: Vec<Value> = Vec::new();
+            let mut advisory_diff_facts: Vec<Value> = Vec::new();
+            for d in &cmd.diffs {
+                let fact = json!({
+                    "label": d.field,
+                    "value": format!("{} -> {} ({})", d.current_value, d.proposed_value, d.delta)
+                });
+                match classify_diff_field(&d.field, &cmd.apply_mode) {
+                    DiffCategory::LiveMfdOrPit => live_diff_facts.push(fact),
+                    DiffCategory::GarageManual => garage_diff_facts.push(fact),
+                    DiffCategory::Advisory => advisory_diff_facts.push(fact),
+                }
+            }
 
             let mut detail_blocks = vec![
                 json!({
@@ -981,19 +987,42 @@ fn build_commands_tab(guard: &AppState, engine_connected: bool) -> Vec<Value> {
                 }));
             }
             if !cmd.execution_results.is_empty() {
+                let has_warning = cmd.execution_results.iter().any(|line| {
+                    let low = line.to_ascii_lowercase();
+                    low.contains("not active")
+                        || low.contains("unavailable")
+                        || low.contains("failed")
+                });
+                let log_tone = if has_warning { "warn" } else { "good" };
                 detail_blocks.push(json!({ "label": "IN-GAME EXECUTION LOG" }));
                 detail_blocks.push(json!({
-                    "text": { "text": cmd.execution_results.join("\n"), "tone": "good" }
+                    "text": { "text": cmd.execution_results.join("\n"), "tone": log_tone }
                 }));
             }
-            if !diff_facts.is_empty() {
-                detail_blocks.push(json!({ "label": "PARAMETER DIFFS" }));
-                detail_blocks.push(json!({ "facts": diff_facts }));
+            if !live_diff_facts.is_empty() {
+                detail_blocks.push(json!({ "label": "LIVE MFD / PIT STOP (AUTO-EXECUTED IN-GAME)" }));
+                detail_blocks.push(json!({ "facts": live_diff_facts }));
+            }
+            if !garage_diff_facts.is_empty() {
+                detail_blocks.push(json!({ "label": "GARAGE SETUP (MANUAL IN CAR SETUP SCREEN)" }));
+                detail_blocks.push(json!({ "facts": garage_diff_facts }));
+            }
+            if !advisory_diff_facts.is_empty() {
+                detail_blocks.push(json!({ "label": "DRIVER WHEEL / ADVISORY" }));
+                detail_blocks.push(json!({ "facts": advisory_diff_facts }));
             }
             if matches!(
                 cmd.status,
                 CommandStatus::StagedManualOrDll | CommandStatus::QueuedForEngineBridge
             ) {
+                if !garage_diff_facts.is_empty() {
+                    detail_blocks.push(json!({
+                        "text": {
+                            "text": "Garage Car Setup sliders cannot be auto-written into F1 25's Car Setup menu — apply the Garage Setup values manually in the garage, then click Mark as Applied.",
+                            "tone": "warn"
+                        }
+                    }));
+                }
                 detail_blocks.push(json!({
                     "buttons": [{
                         "id": format!("apply_cmd:{}", cmd.command_id),

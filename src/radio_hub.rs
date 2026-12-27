@@ -184,6 +184,27 @@ impl LiveGameActions {
 
         out
     }
+
+    /// Filter out pit-stop voice commands that F1 25 does not activate outside Race/Sprint sessions
+    /// (for example `wing:up`/`wing:down`/`wing:balance` in Practice, Qualifying, or Time Trial).
+    /// Returns human-readable notes for any skipped actions.
+    pub fn filter_for_session(&mut self, is_race_session: Option<bool>) -> Vec<String> {
+        let mut skipped = Vec::new();
+        if is_race_session == Some(false) {
+            self.voice_commands.retain(|cmd| {
+                let low = cmd.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "wing:up" | "wing:down" | "wing:balance") {
+                    skipped.push(format!(
+                        "Skipped '{cmd}': F1 25 only activates pit-stop front-wing voice commands in Race sessions (adjust front wing manually in the garage)."
+                    ));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        skipped
+    }
 }
 
 pub(crate) fn normalize_tyre_compound_token(raw: &str) -> Option<&'static str> {

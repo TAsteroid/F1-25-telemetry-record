@@ -4,6 +4,7 @@ use std::thread;
 use crate::agy_cli::build_agy_radio_prompt;
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, PitStrategyPatch, QueuedAiCommand};
 use crate::llm_client::{query_engineer_llm, query_engineer_llm_with_audio};
+use crate::protocol::types::is_race_session;
 use crate::radio_hub::{
     LiveGameActions, OutboundRadioItem, RadioRequestRecord, RadioRequestStatus,
 };
@@ -289,15 +290,22 @@ pub fn submit_radio_question(
                             None
                         };
 
+                        let is_race = guard
+                            .tracker
+                            .session
+                            .as_ref()
+                            .map(|s| is_race_session(s.session_type_id));
                         let live_actions = if allow_mfd {
-                            LiveGameActions::from_patches(
+                            let mut actions = LiveGameActions::from_patches(
                                 linked_cmd_id.as_deref(),
                                 reply.car_setup_patch.as_ref(),
                                 reply.pit_strategy_patch.as_ref(),
                                 current_setup.as_ref(),
                                 &extra_cmds,
                                 true,
-                            )
+                            );
+                            let _ = actions.filter_for_session(is_race);
+                            actions
                         } else {
                             LiveGameActions::default()
                         };
@@ -454,15 +462,22 @@ pub fn submit_radio_audio_question(
                             None
                         };
 
+                    let is_race = guard
+                        .tracker
+                        .session
+                        .as_ref()
+                        .map(|s| is_race_session(s.session_type_id));
                     let live_actions = if allow_mfd {
-                        LiveGameActions::from_patches(
+                        let mut actions = LiveGameActions::from_patches(
                             linked_cmd_id.as_deref(),
                             reply.car_setup_patch.as_ref(),
                             reply.pit_strategy_patch.as_ref(),
                             current_setup.as_ref(),
                             &extra_cmds,
                             true,
-                        )
+                        );
+                        let _ = actions.filter_for_session(is_race);
+                        actions
                     } else {
                         LiveGameActions::default()
                     };
@@ -568,17 +583,24 @@ pub fn submit_external_radio_reply(
         None
     };
 
+    let is_race = guard
+        .tracker
+        .session
+        .as_ref()
+        .map(|s| is_race_session(s.session_type_id));
     let live_actions = if mfd_blocked {
         LiveGameActions::default()
     } else {
-        LiveGameActions::from_patches(
+        let mut actions = LiveGameActions::from_patches(
             linked_cmd_id.as_deref(),
             car_setup_patch.as_ref(),
             pit_strategy_patch.as_ref(),
             current_setup.as_ref(),
             &run_game_commands,
             true,
-        )
+        );
+        let _ = actions.filter_for_session(is_race);
+        actions
     };
 
     let outbound = guard.radio_hub.mark_replied(
@@ -677,7 +699,12 @@ pub fn execute_mfd_strategy_command(
         None
     };
 
-    let live_actions = LiveGameActions::from_patches(
+    let is_race = guard
+        .tracker
+        .session
+        .as_ref()
+        .map(|s| is_race_session(s.session_type_id));
+    let mut live_actions = LiveGameActions::from_patches(
         cmd_record.as_ref().map(|c| c.command_id.as_str()),
         None,
         pit_strategy_patch.as_ref(),
@@ -685,7 +712,11 @@ pub fn execute_mfd_strategy_command(
         &run_game_commands,
         true,
     );
+    let skipped = live_actions.filter_for_session(is_race);
     if live_actions.is_empty() && spoken_text.is_none() {
+        if !skipped.is_empty() {
+            return Err(skipped.join(" "));
+        }
         return Err("No executable MFD/pit actions or voice commands were specified.".to_string());
     }
 
