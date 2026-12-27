@@ -40,10 +40,10 @@
   - **工程师语音播回游戏电台（`swofty::radio`）与风格/音色/语速自定义**：AI 回复自动经 Windows 本地离线语音（支持经典 **SAPI** 与 Windows 10/11 原生 **OneCore** 音色自动探测与下拉选择，如 `Microsoft Kangkang` 男声、`Huihui`、`Yaoyao` 等，并支持**可调语速 `tts_rate`**）或云端 TTS 合成 16-bit PCM WAV 播回游戏电台；支持 **干练（`terse`）/ 技术（`technical`）/ 亲和（`friendly`）/ 自定义人设（`custom`）** 风格及补充提示词（TTS 播报完整内容，游戏内字幕自动安全截断至 240 UTF-8 字节）。
 - **按模式分栏设置 + 一键验证与模型下拉选择（v0.3.0 / v0.4.3）**：
   - 在 Swofty 侧边栏 **Settings → AI Race Engineer — Mode, Language & Reply Style** 选择接入模式（`Antigravity CLI (agy)` / `DeepSeek API` / `MCP Only` / `Both`）保存后，下方仅展示该模式及所选 STT/TTS 后端对应的专属卡片，不再混排；
-  - **CLI 模式（预留多 CLI 扩展模板，当前支持 Antigravity CLI `agy`）**：提供 **Detect CLI & Fetch Models** 一键验证按钮，自动探测本机 `agy` 安装路径（`PATH` 与常见默认目录）并回填，运行 `agy --version` 与 `agy models` 直接将全部可用模型填充为**下拉选择框**（含 `CLI Default`）。后台常驻 `agy --input-format stream-json --output-format stream-json`（静默无黑框，带 75s 回合超时保护与自动策略/车手提问优先级合并），赛后可通过页面显示的 `agy --conversation <id>` 接管对话复盘；
-  - **DeepSeek / OpenAI 兼容 API 模式**：填入 Base URL 与 API Key 后点击 **Verify API & Fetch Models**，自动调用 `GET /models` 验证连通性与鉴权并将返回模型渲染为**下拉选择框**；
+  - **多 CLI Agent 模式（支持 `Antigravity CLI` / `Claude Code` / `OpenAI Codex CLI` / `Gemini CLI`）**：提供 **Detect CLI & Fetch Models** 一键探测本机路径与模型，以及 **Auto-Register MCP & Permissions** 一键注册本机 MCP 并安全合并最小作用域权限；支持赛中跨轮会话续接与赛后恢复命令复盘。需要接入其他自定义 CLI？可直接将 **[CLI Agent 适配指南（docs/cli-adapter-guide.md）](docs/cli-adapter-guide.md)** 交给 AI 助手按规范自动完成适配；
+  - **DeepSeek / OpenAI 兼容 API 模式**：填入 Base URL 与 API Key 后点击 **Verify API & Fetch Models**，自动调用 `GET /models` 验证连通性与鉴权并将返回模型渲染为**下拉选择框**；支持原生多模态音频直传（跳过 STT）；
   - **Antigravity / MCP**：提供 **9 个 MCP Tools**（含 `execute_mfd_command`、`get_radio_requests`、`reply_to_radio`、`propose_setup_change`）、4 个 Resources 与 `GET /api/v1/events` SSE 实时事件流（含 `auto_strategy_trigger`），详见 [docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)。
-  - **多后端 STT**：默认 Windows 原生离线语音识别（免配置），也可切换为 OpenAI 兼容 STT API（如 SiliconFlow `FunAudioLLM/SenseVoiceSmall`、Groq Whisper）或本地 `whisper-cli.exe` 提升中文 F1 术语识别精度。
+  - **多后端 STT**：默认 Windows 原生离线语音识别（免配置），也可切换为 OpenAI 兼容 STT API（如 SiliconFlow `FunAudioLLM/SenseVoiceSmall`、Groq Whisper）、本地 `whisper-cli.exe` 或 API 模式原生多模态音频直传。
 
 ---
 
@@ -57,19 +57,24 @@
 ### 2. 在 F1 25 开启原生 UDP 遥测与语音识别
 进入 F1 25：
 - `Settings` → `Telemetry Settings`：开启 `UDP Telemetry = On`、`UDP Broadcast Mode = Off`、`UDP IP Address = 127.0.0.1`、`UDP Port = 20777`、`UDP Send Rate = 60Hz`、`UDP Format = 2025`（或 `2026`）。
-- 如需按方向盘电台键直接说话，确保游戏内语音识别（Speech Recognition）处于开启状态；在游戏主菜单 `ADDON SETTINGS` 中也可随时开关语音接管或电台播报。
+- 如需按方向盘电台键直接说话，确保游戏内语音识别（Speech Recognition）处于开启状态；在游戏主菜单 `ADDON SETTINGS` 中也可随时开关语音接管、电台播报或静音原版工程师。
 
 ### 3. 自定义导出目录、采样率、DeepSeek API 与语音后端
 在 Swofty 侧边栏 **AI Engineer → Settings**：
 - 点击 **Choose Folder…** 弹出 Windows 目录选择框即可更改存储根目录；
 - **Hotlap Sampling Rate** 默认 `5 Hz`，可随时切换为 `10 Hz`、`Every 12 m` 或 `Every 15 m`；
-- 在 **AI Race Engineer & Voice Radio** 卡片中配置模式（`Both` / `DeepSeek API` / `MCP Only`）、DeepSeek API Key 以及 STT/TTS 后端。
+- 在 **AI Race Engineer — Mode, Language & Reply Style** 卡片中选择模式（`CLI Agent` / `DeepSeek & OpenAI API` / `MCP Only` / `Both`），并在下方配置对应后端与 STT/TTS。
 
-### 4. 在车内测试或连接 Antigravity
-- **Swofty 面板快捷测试**：进入 **Radio & AI** 标签页，直接在文本框发一句测试呼叫，无需进游戏即可验证 DeepSeek 回复或 Antigravity MCP 拉取。
-- **Antigravity MCP 直连**：打开导出目录自动生成的 `mcp_config.example.json`，将 `streamable_http_example`（`http://127.0.0.1:20779/mcp`）或 `stdio_example` 复制进 MCP 配置即可。
+### 4. 在车内测试或连接 Antigravity / 其他 CLI
+- **Swofty 面板快捷测试**：进入 **Radio & AI** 标签页，可点击 **Test Mic & STT (3s)** 免开游戏测麦，或直接在文本框发一句测试呼叫验证回复链路。
+- **MCP 配置**：CLI 模式可直接点 **Auto-Register MCP & Permissions** 一键配置；也可以打开导出目录自动生成的 `mcp_config.example.json`，将 `streamable_http_example`（`http://127.0.0.1:20779/mcp`）或 `stdio_example` 复制进 MCP 配置。
 
 ---
+
+## 文档与二次开发
+
+- **AI 桥接与 MCP 协议文档**：[docs/ai-bridge-protocol.md](docs/ai-bridge-protocol.md)
+- **自定义 CLI Agent 适配指南（可直接交给 AI 按指南新增 CLI 支持）**：[docs/cli-adapter-guide.md](docs/cli-adapter-guide.md)
 
 ## 自行编译与打包
 
