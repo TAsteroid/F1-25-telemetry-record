@@ -130,6 +130,43 @@ fn format_auto_strategy_prompt(trigger: &AutoStrategyTrigger, is_en: bool) -> St
                 )
             }
         }
+        AutoStrategyTrigger::WeatherChange {
+            lap,
+            total_laps,
+            is_forecast: true,
+            from_weather,
+            to_weather,
+            lead_time_min,
+            rain_percentage,
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | WEATHER FORECAST ALERT on Lap {lap}/{total_laps}: currently {from_weather}, forecast {to_weather} ({rain_percentage}% rain) in ~{lead_time_min} min] Advise whether to extend or bring forward our pit stop to avoid a double stop, target compound (Dry/Inter/Wet), and rival tyre status."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 天气预报预警：当前{from_weather}，预计约{lead_time_min}分钟后转{to_weather}（降雨概率{rain_percentage}%）] 请评估是否延后或提前原定进站避免二次进站，给出干/半雨/全雨胎切换窗口与对手胎龄分析。"
+                )
+            }
+        }
+        AutoStrategyTrigger::WeatherChange {
+            lap,
+            total_laps,
+            is_forecast: false,
+            from_weather,
+            to_weather,
+            ..
+        } => {
+            if is_en {
+                format!(
+                    "[AUTO STRATEGY | LIVE WEATHER CHANGE on Lap {lap}/{total_laps}: {from_weather} -> {to_weather}] Track conditions are changing NOW. Immediately advise crossover timing for Dry/Inter/Wet tyres, pit stop call, and balance/brake-bias precautions."
+                )
+            } else {
+                format!(
+                    "[自动策略播报 | 第{lap}/{total_laps}圈 实时天气变化：{from_weather} → {to_weather}] 赛道天气已实时切换！请立刻评估干/半雨/全雨胎切换时机、是否需要进站换胎以及刹车平衡与驾驶注意事项。"
+                )
+            }
+        }
     }
 }
 

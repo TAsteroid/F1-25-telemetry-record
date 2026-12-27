@@ -1931,6 +1931,26 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                         },
                         {
                             "toggle": {
+                                "id": "auto_strategy_on_weather",
+                                "label": "Trigger on Weather / Rain Forecast Change",
+                                "value": cfg.auto_strategy_on_weather,
+                                "help": "Briefs on live Dry/Inter/Wet weather shifts and upcoming rain/drying forecasts (ignores dry cloud-cover changes)."
+                            }
+                        },
+                        {
+                            "number": {
+                                "id": "auto_strategy_weather_lead_min",
+                                "label": "Weather Forecast Lead Window (0 = live only)",
+                                "value": cfg.auto_strategy_weather_lead_min,
+                                "min": 0,
+                                "max": 30,
+                                "step": 5,
+                                "unit": "min",
+                                "help": "Alert when current-session forecast predicts rain or drying within <= N minutes (0 = live weather changes only)."
+                            }
+                        },
+                        {
+                            "toggle": {
                                 "id": "auto_strategy_allow_mfd_actions",
                                 "label": "Allow MFD / Pit Actions in Auto Strategy",
                                 "value": cfg.auto_strategy_allow_mfd_actions,
@@ -1979,8 +1999,15 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
     };
 
     let auto_strat_summary = if cfg.auto_strategy_enabled {
+        let wx_part = if !cfg.auto_strategy_on_weather {
+            "OFF".to_string()
+        } else if cfg.auto_strategy_weather_lead_min == 0 {
+            "LIVE".to_string()
+        } else {
+            format!("ON (≤{}m)", cfg.auto_strategy_weather_lead_min)
+        };
         format!(
-            "ON · Every {}L · SC:{} · RF:{} · Dmg:{} (≥{}%) · Final:{} ({}L) · MFD:{}",
+            "ON · Every {}L · SC:{} · RF:{} · Wx:{} · Dmg:{} (≥{}%) · Final:{} ({}L) · MFD:{}",
             cfg.auto_strategy_lap_interval,
             if cfg.auto_strategy_on_safety_car {
                 "ON"
@@ -1992,6 +2019,7 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
             } else {
                 "OFF"
             },
+            wx_part,
             if cfg.auto_strategy_on_damage {
                 "ON"
             } else {
@@ -2389,6 +2417,12 @@ fn apply_auto_strategy_settings_submit(
     }
     if let Some(n) = json_as_u64(&values["auto_strategy_final_laps_count"]) {
         cfg.auto_strategy_final_laps_count = n.clamp(1, 20) as u8;
+    }
+    if let Some(b) = values["auto_strategy_on_weather"].as_bool() {
+        cfg.auto_strategy_on_weather = b;
+    }
+    if let Some(n) = json_as_u64(&values["auto_strategy_weather_lead_min"]) {
+        cfg.auto_strategy_weather_lead_min = n.clamp(0, 30) as u8;
     }
     if let Some(b) = values["auto_strategy_allow_mfd_actions"].as_bool() {
         cfg.auto_strategy_allow_mfd_actions = b;

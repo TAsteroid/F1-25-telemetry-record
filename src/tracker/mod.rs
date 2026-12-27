@@ -22,6 +22,8 @@ use crate::tracker::stats::{
 
 const SC_RED_FLAG_COOLDOWN_S: f32 = 20.0;
 const DAMAGE_COOLDOWN_S: f32 = 15.0;
+const WEATHER_LIVE_COOLDOWN_S: f32 = 45.0;
+const WEATHER_FORECAST_COOLDOWN_S: f32 = 120.0;
 const EMERGENCY_SUPPRESS_INTERVAL_S: f32 = 30.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -308,6 +310,15 @@ pub enum AutoStrategyTrigger {
         remaining_laps: u8,
         total_laps: u8,
     },
+    WeatherChange {
+        lap: u8,
+        total_laps: u8,
+        is_forecast: bool,
+        from_weather: String,
+        to_weather: String,
+        lead_time_min: u8,
+        rain_percentage: u8,
+    },
 }
 
 impl AutoStrategyTrigger {
@@ -319,6 +330,7 @@ impl AutoStrategyTrigger {
             Self::RedFlag { .. } => "auto_strategy:red_flag",
             Self::CarDamage { .. } => "auto_strategy:car_damage",
             Self::FinalLaps { .. } => "auto_strategy:final_laps",
+            Self::WeatherChange { .. } => "auto_strategy:weather",
         }
     }
 
@@ -331,10 +343,25 @@ pub fn auto_strategy_source_priority(source: &str) -> u8 {
     match source {
         "auto_strategy:red_flag" => 5,
         "auto_strategy:safety_car" => 4,
-        "auto_strategy:vsc" | "auto_strategy:car_damage" => 3,
+        "auto_strategy:vsc" | "auto_strategy:car_damage" | "auto_strategy:weather" => 3,
         "auto_strategy:final_laps" => 2,
         "auto_strategy:lap_interval" => 1,
         _ => 0,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeatherTier {
+    Dry,
+    LightRain,
+    HeavyRain,
+}
+
+fn weather_tier(weather_id: u8) -> WeatherTier {
+    match weather_id {
+        0..=2 => WeatherTier::Dry,
+        3 => WeatherTier::LightRain,
+        _ => WeatherTier::HeavyRain,
     }
 }
 
@@ -457,6 +484,10 @@ pub struct TelemetryTracker {
     last_emergency_trigger_time_s: Option<f32>,
     last_auto_lap_interval_fired: Option<u8>,
     final_laps_fired: bool,
+    prev_weather_id: Option<u8>,
+    last_weather_live_trigger_time_s: Option<f32>,
+    last_weather_forecast_trigger_time_s: Option<f32>,
+    last_forecast_weather_tier: Option<WeatherTier>,
 }
 
 impl Default for TelemetryTracker {
@@ -517,6 +548,10 @@ impl TelemetryTracker {
             last_emergency_trigger_time_s: None,
             last_auto_lap_interval_fired: None,
             final_laps_fired: false,
+            prev_weather_id: None,
+            last_weather_live_trigger_time_s: None,
+            last_weather_forecast_trigger_time_s: None,
+            last_forecast_weather_tier: None,
         }
     }
 
@@ -647,11 +682,15 @@ impl TelemetryTracker {
                     self.cancel_pending_damage_for_flashback();
                     self.last_damage_trigger_time_s = None;
                     self.last_emergency_trigger_time_s = None;
+                    self.last_weather_live_trigger_time_s = None;
+                    self.last_weather_forecast_trigger_time_s = None;
+                    self.last_forecast_weather_tier = None;
                 }
                 EventSnapshot::Other(_) => {}
             },
             DecodedPacket::Session(_, s) => {
                 let first_session = self.session.is_none();
+                let prev_weather_id = self.prev_weather_id;
                 let weather_changed = self
                     .session
                     .as_ref()
@@ -682,6 +721,7 @@ impl TelemetryTracker {
                 self.prev_num_sc_periods = Some(num_sc);
                 self.prev_num_vsc_periods = Some(num_vsc);
                 self.prev_num_red_flag_periods = Some(num_rf);
+                self.prev_weather_id = Some(s.weather_id);
                 self.session = Some(s);
 
                 if first_session && self.car_setup.is_some() && !self.initial_setup_exported {
@@ -692,7 +732,7 @@ impl TelemetryTracker {
                     trigger.export_summary = true;
                 }
 
-                // Cold-start seeding: do not fire SC/VSC/RedFlag on the very first Session packet.
+                // Cold-start seeding: do not fire SC/VSC/RedFlag/Weather on the very first Session packet.
                 if !first_session {
                     let rf_inc = prev_rf_cnt.is_some_and(|p| num_rf > p);
                     let full_sc_now = prev_sc_status.is_some_and(|p| p != 1) && sc_status_id == 1
@@ -714,6 +754,13 @@ impl TelemetryTracker {
                     } else if vsc_now {
                         self.maybe_fire_safety_car(config, &mut trigger, hdr.session_time, true);
                     }
+
+                    self.evaluate_weather_trigger(
+                        prev_weather_id,
+                        config,
+                        hdr.session_time,
+                        &mut trigger,
+                    );
                 }
             }
             DecodedPacket::CarSetup(_, setup) => {
@@ -1061,6 +1108,150 @@ impl TelemetryTracker {
                 lap,
                 total_laps,
                 is_vsc,
+            },
+        );
+    }
+
+    fn evaluate_weather_trigger(
+        &mut self,
+        prev_weather_id: Option<u8>,
+        config: &AddonConfig,
+        session_time_s: f32,
+        trigger: &mut TrackerTrigger,
+    ) {
+        if !config.auto_strategy_on_weather || !self.can_auto_strategize_common(config, false) {
+            return;
+        }
+        // Do not consume weather dedupe/cooldown if a higher-priority trigger (Red Flag / Full SC) already owns this packet.
+        if trigger.auto_strategy.as_ref().is_some_and(|cur| {
+            cur.priority() > auto_strategy_source_priority("auto_strategy:weather")
+        }) {
+            return;
+        }
+
+        let Some(sess) = self.session.as_ref() else {
+            return;
+        };
+        let cur_weather_id = sess.weather_id;
+        let cur_tier = weather_tier(cur_weather_id);
+        let session_type_id = sess.session_type_id;
+
+        // 1. Live track weather crossed a strategy-relevant tier (Dry <-> Light Rain <-> Heavy Rain/Storm).
+        if let Some(prev_id) = prev_weather_id
+            && weather_tier(prev_id) != cur_tier
+        {
+            self.last_forecast_weather_tier = None;
+            if cooldown_elapsed(
+                self.last_weather_live_trigger_time_s,
+                session_time_s,
+                WEATHER_LIVE_COOLDOWN_S,
+            ) {
+                let cur_rain_pct = sess
+                    .weather_forecast
+                    .iter()
+                    .find(|f| f.session_type_id == session_type_id && f.time_offset_min == 0)
+                    .map(|f| f.rain_percentage)
+                    .unwrap_or(0);
+                self.last_weather_live_trigger_time_s = Some(session_time_s);
+                self.last_emergency_trigger_time_s = Some(session_time_s);
+                let (lap, total_laps) = self.current_lap_and_total();
+                Self::set_auto_strategy(
+                    trigger,
+                    AutoStrategyTrigger::WeatherChange {
+                        lap,
+                        total_laps,
+                        is_forecast: false,
+                        from_weather: weather_name(prev_id).to_string(),
+                        to_weather: weather_name(cur_weather_id).to_string(),
+                        lead_time_min: 0,
+                        rain_percentage: cur_rain_pct,
+                    },
+                );
+            }
+            return;
+        }
+
+        // 2. Upcoming weather forecast early warning within configured lead window.
+        let lead_max = config.auto_strategy_weather_lead_min;
+        if lead_max == 0 {
+            return;
+        }
+
+        let earliest_shift = sess
+            .weather_forecast
+            .iter()
+            .filter(|f| {
+                f.session_type_id == session_type_id
+                    && f.time_offset_min > 0
+                    && f.time_offset_min <= lead_max
+            })
+            .filter_map(|f| {
+                let f_tier = weather_tier(f.weather_id);
+                if cur_tier == WeatherTier::Dry {
+                    if f_tier != WeatherTier::Dry {
+                        Some((
+                            f.time_offset_min,
+                            f_tier,
+                            weather_name(f.weather_id),
+                            f.rain_percentage,
+                        ))
+                    } else if f.rain_percentage >= 50 {
+                        Some((
+                            f.time_offset_min,
+                            WeatherTier::LightRain,
+                            "Light Rain",
+                            f.rain_percentage,
+                        ))
+                    } else {
+                        None
+                    }
+                } else if f_tier != cur_tier
+                    && (f_tier != WeatherTier::Dry || f.rain_percentage <= 35)
+                {
+                    Some((
+                        f.time_offset_min,
+                        f_tier,
+                        weather_name(f.weather_id),
+                        f.rain_percentage,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|(offset, _, _, _)| *offset);
+
+        let Some((lead_time_min, target_tier, target_label, rain_percentage)) = earliest_shift
+        else {
+            // Forecast cleared — reset dedupe so a future rain front can alert cleanly.
+            self.last_forecast_weather_tier = None;
+            return;
+        };
+
+        if self.last_forecast_weather_tier == Some(target_tier) {
+            return;
+        }
+        if !cooldown_elapsed(
+            self.last_weather_forecast_trigger_time_s,
+            session_time_s,
+            WEATHER_FORECAST_COOLDOWN_S,
+        ) {
+            return;
+        }
+
+        self.last_forecast_weather_tier = Some(target_tier);
+        self.last_weather_forecast_trigger_time_s = Some(session_time_s);
+        self.last_emergency_trigger_time_s = Some(session_time_s);
+        let (lap, total_laps) = self.current_lap_and_total();
+        Self::set_auto_strategy(
+            trigger,
+            AutoStrategyTrigger::WeatherChange {
+                lap,
+                total_laps,
+                is_forecast: true,
+                from_weather: weather_name(cur_weather_id).to_string(),
+                to_weather: target_label.to_string(),
+                lead_time_min,
+                rain_percentage,
             },
         );
     }

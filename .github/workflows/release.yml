@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.2)"
+        description: "Release tag (e.g. v0.5.3)"
         required: true
-        default: "v0.5.2"
+        default: "v0.5.3"
 
 permissions:
   contents: write
@@ -131,19 +131,22 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Radio Anti-Collision Queue & Stock Engineer Mute)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Weather Change & Rain Forecast Auto Strategy)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
-          3. 在侧边栏打开 **AI Engineer → Settings** 配置导出目录与接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**）；如需彻底屏蔽游戏原版工程师电台，可在 **Voice Input (STT) & Radio Playback (TTS)** 卡片开启 **Mute Stock Race Engineer Radio (F1 25)**（游戏内约 4 秒即时生效，无需重启）。
+          3. 在侧边栏打开 **AI Engineer → Settings** 配置导出目录、接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**）以及 **Auto Race Strategy** 自动策略触发器（新增天气变化与降雨预报预警开关与提前分钟数）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 本次更新（v0.5.2）
-          - **AI 工程师电台防撞车排队 + 被抢占自动重播（默认生效）**：原生 DLL 新增出站电台排队机制并订阅 \`speech.line\` / \`speech.line.timed\` / \`speech.line.end\`（按真实音频时长追踪原版电台，避免解说或旧句回收误清状态），等待游戏原版工程师说完并冷却 450ms 后再投递 AI 语音；同时监听 \`radio.line.end\`，若播报途中被原版突发语音 \`preempted\` / \`expired\` / \`dropped\` 打断且尚未播完，自动等通道空闲后重播（最多 2 次），并保护待重播 WAV 不被提前清理。
-          - **可选一键静音原版工程师电台**：基于 Swofty 原生 \`speech::mute(\"engineer\", CATEGORY_RADIO)\`，在 \`swofty.json\` 原生选项与 **AI Engineer → Settings** 页同时新增 **Mute Stock Race Engineer Radio (F1 25)** 开关（默认关闭），通过心跳实时热同步到游戏内 DLL，卸载时自动恢复原版语音。
+          ## 本次更新（v0.5.3）
+          - **天气变化 + 降雨/转干预报提前预警自动策略**：新增 \`AutoStrategyTrigger::WeatherChange\`（\`auto_strategy:weather\`，优先级 3）与三档天气状态机（\`Dry\` 晴/少云/阴 · \`LightRain\` 小雨 · \`HeavyRain\` 大雨/暴雨）：
+            - **实时天气切档触发**：仅在干地 ↔ 小雨 ↔ 大雨/暴雨跨越换胎分水岭时触发（跳过 \`晴↔少云↔阴\` 纯云量变化与 \`大雨↔暴雨\` 冗余切换，带 45s 冷却与闪回自动重置）；
+            - **预报提前预警**：扫描当前赛段未来 \`<= auto_strategy_weather_lead_min\`（默认 10 分钟，可在 Settings 调为 \`0..=30\`，\`0\` 表示仅实时切档）预报样本，干地即将降雨或雨天即将停雨转干时提前播报提醒避免二次进站，按目标档位去重 + 120s 冷却防刷屏；
+            - 完整复用正赛护栏（仅正赛/冲刺赛、跳过暖胎圈/暂停/观战、默认仅口播不擅自进站）、SSE 推送及中/英文策略提示词，并在 **Radio & AI** 摘要栏展示 \`Wx\` 状态。
+          - **新增 AI 可直接使用的 CLI 适配指南**：仓库内新增 \`docs/cli-adapter-guide.md\`（已加入 README 跳转入口），方便用户直接交给 AI 为自定义 CLI 完成适配。
 
-          ### 近期延续特性（v0.4.0 – v0.5.1）
-          - **v0.5.1**：明确区分赛道实时 MFD 与车库手动调校边界、非正赛自动过滤 \`wing:*\` 语音指令、AI Commands 详情去重并按自动/手动/建议三组展示。
+          ### 近期延续特性（v0.4.0 – v0.5.2）
+          - **v0.5.2**：AI 电台避让原版语音排队 + 被抢占自动重播，以及可选一键静音原版工程师电台开关。
+          - **v0.5.1**：明确区分赛道实时 MFD 与车库手动调校边界、非正赛自动过滤 \`wing:*\` 语音指令、AI Commands 详情去重并分组展示。
           - **v0.5.0**：支持 4 家 CLI Agent（Antigravity / Claude Code / Codex / Gemini CLI）、CLI 卡片一键 **Auto-Register MCP & Permissions**、API 模式原生多模态音频直传（跳过 STT）。
-          - **v0.4.5**：Windows 麦克风常驻线程 + WinMM \`waveIn*\` 重写、\`Test Mic & STT (3s)\` 一键测麦与诊断。
-          - **v0.4.0 – v0.4.4**：Whisper 无黑框静默启动、条件渲染 Settings UI、Windows 本地音色选择、车损 5 秒防抖、工程师风格自定义、顶层 \`live_tyres\` 热胎压与备胎集、自动正赛策略播报与游戏内实时 MFD 控制。"
+          - **v0.4.0 – v0.4.5**：Windows WinMM \`waveIn*\` 测麦重写、Whisper 静默启动、条件渲染 Settings UI、车损 5 秒防抖、工程师风格自定义、顶层 \`live_tyres\` 热胎压与备胎集、自动正赛策略播报与游戏内实时 MFD 控制。"

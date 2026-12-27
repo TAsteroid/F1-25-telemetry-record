@@ -430,6 +430,10 @@ pub struct AddonConfig {
     pub auto_strategy_on_final_laps: bool,
     /// Remaining laps threshold for final-laps briefing (`1..=20`).
     pub auto_strategy_final_laps_count: u8,
+    /// Trigger when track weather crosses dry/inter/wet tiers or upcoming forecast predicts rain/drying.
+    pub auto_strategy_on_weather: bool,
+    /// Lookahead window in minutes for weather forecast early-warning alerts (`0` = live transitions only, max `30`, default `10`).
+    pub auto_strategy_weather_lead_min: u8,
     /// Allow auto-strategy briefings to execute live MFD/pit/Box actions (`false` = advisory only).
     pub auto_strategy_allow_mfd_actions: bool,
 }
@@ -487,6 +491,8 @@ impl Default for AddonConfig {
             auto_strategy_damage_debounce_s: 5,
             auto_strategy_on_final_laps: true,
             auto_strategy_final_laps_count: 5,
+            auto_strategy_on_weather: true,
+            auto_strategy_weather_lead_min: 10,
             auto_strategy_allow_mfd_actions: false,
         }
     }
@@ -593,6 +599,7 @@ impl AddonConfig {
             self.auto_strategy_damage_threshold_pct.clamp(1, 50);
         self.auto_strategy_damage_debounce_s = self.auto_strategy_damage_debounce_s.min(15);
         self.auto_strategy_final_laps_count = self.auto_strategy_final_laps_count.clamp(1, 20);
+        self.auto_strategy_weather_lead_min = self.auto_strategy_weather_lead_min.min(30);
     }
 
     /// Build a unified style & length instruction shared by `agy` CLI, DeepSeek/OpenAI API, and MCP clients.

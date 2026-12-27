@@ -5700,3 +5700,263 @@ fn test_mute_stock_engineer_radio_config_ui_and_heartbeat_sync() {
     server.shutdown();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn auto_strategy_weather_live_transitions_forecast_alerts_and_ui() {
+    use std::sync::{Arc, Mutex};
+
+    use f1_ai_engineer::config::EngineerMode;
+    use f1_ai_engineer::radio_service::submit_auto_strategy_briefing;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+    use f1_ai_engineer::tracker::AutoStrategyTrigger;
+
+    let build_wx_session = |uid: u64,
+                            t: f32,
+                            frame: u32,
+                            session_type: u8,
+                            weather_id: u8,
+                            forecasts: &[(u8, u8, u8, u8)]| {
+        let mut buf =
+            build_session_packet_ext(2025, uid, t, frame, session_type, 30, 0, false, 0, 0, 0);
+        let b = HEADER_SIZE;
+        buf[b] = weather_id;
+        buf[b + 126] = forecasts.len() as u8;
+        for (i, &(st_id, offset_min, fw_id, rain_pct)) in forecasts.iter().enumerate() {
+            let s = b + 127 + i * 8;
+            buf[s] = st_id;
+            buf[s + 1] = offset_min;
+            buf[s + 2] = fw_id;
+            buf[s + 3] = 28;
+            buf[s + 4] = 2;
+            buf[s + 5] = 21;
+            buf[s + 6] = 2;
+            buf[s + 7] = rain_pct;
+        }
+        decode_packet(&buf).unwrap()
+    };
+
+    let cfg = AddonConfig {
+        auto_strategy_enabled: true,
+        auto_strategy_on_weather: true,
+        auto_strategy_weather_lead_min: 10,
+        ..AddonConfig::default()
+    };
+    let uid = 0x7777_8888_9999_0001u64;
+    let mut tracker = TelemetryTracker::new();
+
+    // Seed race lap 5 (active on track) and first Session packet (Clear) -> cold start never fires
+    assert!(
+        tracker
+            .ingest(
+                decode_packet(&build_lap_packet_ext(
+                    2025, uid, 100.0, 10, 0, 5, 1200.0, 45_000, 1, 2
+                ))
+                .unwrap(),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+    assert!(
+        tracker
+            .ingest(
+                build_wx_session(uid, 101.0, 11, 15, 0, &[(15, 20, 3, 70)]),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+
+    // 1. Dry cloud-cover changes (0 -> 1 -> 2) and forecast outside lead window (20m > 10m) or other session (1) do NOT fire
+    assert!(
+        tracker
+            .ingest(
+                build_wx_session(uid, 105.0, 12, 15, 1, &[(15, 20, 3, 70), (1, 5, 4, 90)]),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+    assert!(
+        tracker
+            .ingest(
+                build_wx_session(uid, 110.0, 13, 15, 2, &[(15, 15, 3, 60)]),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+
+    // 2. Forecast enters lead window (10m <= 10m, Light Rain 65%) -> fires forecast early warning once
+    let tr_fc = tracker.ingest(
+        build_wx_session(uid, 120.0, 14, 15, 2, &[(15, 10, 3, 65)]),
+        &cfg,
+    );
+    assert_eq!(
+        tr_fc.auto_strategy,
+        Some(AutoStrategyTrigger::WeatherChange {
+            lap: 5,
+            total_laps: 30,
+            is_forecast: true,
+            from_weather: "Overcast".to_string(),
+            to_weather: "Light Rain".to_string(),
+            lead_time_min: 10,
+            rain_percentage: 65,
+        })
+    );
+    assert_eq!(
+        tr_fc.auto_strategy.as_ref().unwrap().source_tag(),
+        "auto_strategy:weather"
+    );
+
+    // Subsequent packet with same Light Rain forecast (now 5m) is deduplicated (no spam)
+    assert!(
+        tracker
+            .ingest(
+                build_wx_session(uid, 122.0, 15, 15, 2, &[(15, 5, 3, 75)]),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+
+    // 3. Rain physically begins (Overcast 2 -> Light Rain 3) -> fires live transition!
+    let tr_live_rain = tracker.ingest(
+        build_wx_session(uid, 160.0, 16, 15, 3, &[(15, 0, 3, 80), (15, 10, 3, 80)]),
+        &cfg,
+    );
+    assert_eq!(
+        tr_live_rain.auto_strategy,
+        Some(AutoStrategyTrigger::WeatherChange {
+            lap: 5,
+            total_laps: 30,
+            is_forecast: false,
+            from_weather: "Overcast".to_string(),
+            to_weather: "Light Rain".to_string(),
+            lead_time_min: 0,
+            rain_percentage: 80,
+        })
+    );
+
+    // 4. Cooldown blocks immediate flickering within 45s
+    assert!(
+        tracker
+            .ingest(build_wx_session(uid, 180.0, 17, 15, 4, &[]), &cfg)
+            .auto_strategy
+            .is_none()
+    );
+
+    // 5. After cooldown, Heavy Rain (4) -> Storm (5) stays in HeavyRain tier (no redundant alert)
+    assert!(
+        tracker
+            .ingest(build_wx_session(uid, 240.0, 18, 15, 5, &[]), &cfg)
+            .auto_strategy
+            .is_none()
+    );
+
+    // 6. Noisy overcast forecast with 70% rain while in Storm does NOT falsely trigger drying alert
+    assert!(
+        tracker
+            .ingest(
+                build_wx_session(uid, 260.0, 19, 15, 5, &[(15, 10, 2, 70)]),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+
+    // 7. Genuine drying forecast (Overcast with 20% rain in 10m, past 120s forecast cooldown) fires drying alert!
+    let tr_drying = tracker.ingest(
+        build_wx_session(uid, 270.0, 20, 15, 5, &[(15, 10, 2, 20)]),
+        &cfg,
+    );
+    assert_eq!(
+        tr_drying.auto_strategy,
+        Some(AutoStrategyTrigger::WeatherChange {
+            lap: 5,
+            total_laps: 30,
+            is_forecast: true,
+            from_weather: "Storm".to_string(),
+            to_weather: "Overcast".to_string(),
+            lead_time_min: 10,
+            rain_percentage: 20,
+        })
+    );
+
+    // 8. Practice session (session_type = 1) never triggers weather auto-strategy
+    let mut practice_tracker = TelemetryTracker::new();
+    practice_tracker.ingest(build_wx_session(uid + 1, 10.0, 1, 1, 0, &[]), &cfg);
+    assert!(
+        practice_tracker
+            .ingest(
+                build_wx_session(uid + 1, 70.0, 2, 1, 3, &[(1, 5, 4, 90)]),
+                &cfg
+            )
+            .auto_strategy
+            .is_none()
+    );
+
+    // 9. Radio prompt formatting (ZH + EN) & Settings UI toggle/persistence
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "f1_25_weather_auto_strategy_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.clone(),
+        AddonConfig {
+            engineer_mode: EngineerMode::McpOnly,
+            engineer_language: "zh".to_string(),
+            ..cfg
+        },
+    )));
+
+    let rec_fc = submit_auto_strategy_briefing(&state, tr_fc.auto_strategy.unwrap());
+    assert_eq!(rec_fc.source, "auto_strategy:weather");
+    assert!(rec_fc.prompt_text.contains("天气预报预警"));
+    assert!(rec_fc.prompt_text.contains("65%"));
+
+    {
+        state.lock().unwrap().config.engineer_language = "en".to_string();
+    }
+    let rec_live = submit_auto_strategy_briefing(&state, tr_live_rain.auto_strategy.unwrap());
+    assert_eq!(rec_live.source, "auto_strategy:weather");
+    assert!(rec_live.prompt_text.contains("LIVE WEATHER CHANGE"));
+    assert!(rec_live.prompt_text.contains("Overcast -> Light Rain"));
+
+    let mut ui = UiController {
+        active_tab: "settings".to_string(),
+        last_rendered_version: 0,
+    };
+    let settings_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(settings_view.contains("auto_strategy_on_weather"));
+    assert!(settings_view.contains("auto_strategy_weather_lead_min"));
+
+    ui.handle_event(
+        &state,
+        &serde_json::json!({
+            "submit": {
+                "form": "auto_strategy_settings_form",
+                "values": {
+                    "auto_strategy_on_weather": true,
+                    "auto_strategy_weather_lead_min": 15
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let reloaded = AddonConfig::load(&tmp_dir);
+    assert!(reloaded.auto_strategy_on_weather);
+    assert_eq!(reloaded.auto_strategy_weather_lead_min, 15);
+
+    ui.active_tab = "radio".to_string();
+    let radio_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(radio_view.contains("Wx:ON (≤15m)"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
