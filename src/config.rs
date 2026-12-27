@@ -385,6 +385,8 @@ pub struct AddonConfig {
     pub tts_provider: TtsProvider,
     /// Speech rate for local Windows SAPI / OneCore TTS (`-5..=6`, default `1`).
     pub tts_rate: i8,
+    /// Radio TTS playback volume / gain percentage (`20..=400`, default `100` = 1.0x; soft-limited up to 4.0x).
+    pub tts_volume_pct: u16,
     /// Optional Windows local voice ID (empty = auto-select by language; SAPI voice name or `onecore:<DisplayName>`).
     pub tts_local_voice: String,
     /// Optional OpenAI-compatible TTS base URL.
@@ -468,6 +470,7 @@ impl Default for AddonConfig {
 
             tts_provider: TtsProvider::WindowsSapi,
             tts_rate: 1,
+            tts_volume_pct: 100,
             tts_local_voice: String::new(),
             tts_base_url: String::new(),
             tts_api_key: String::new(),
@@ -570,6 +573,7 @@ impl AddonConfig {
         self.stt_model = self.stt_model.trim().to_string();
         self.whisper_cli_cmd = self.whisper_cli_cmd.trim().to_string();
         self.tts_rate = self.tts_rate.clamp(-5, 6);
+        self.tts_volume_pct = self.tts_volume_pct.clamp(20, 400);
         self.tts_local_voice = self.tts_local_voice.trim().chars().take(160).collect();
         self.tts_base_url = self.tts_base_url.trim().trim_end_matches('/').to_string();
         self.tts_api_key = self.tts_api_key.trim().to_string();

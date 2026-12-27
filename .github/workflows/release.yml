@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.5.3)"
+        description: "Release tag (e.g. v0.5.4)"
         required: true
-        default: "v0.5.3"
+        default: "v0.5.4"
 
 permissions:
   contents: write
@@ -131,21 +131,20 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Weather Change & Rain Forecast Auto Strategy)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (In-Game Radio Voice Volume / Gain Control)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
-          3. 在侧边栏打开 **AI Engineer → Settings** 配置导出目录、接入模式（**CLI Agent** / **DeepSeek & OpenAI API** / **MCP Only** / **Both**）以及 **Auto Race Strategy** 自动策略触发器（新增天气变化与降雨预报预警开关与提前分钟数）。
+          3. 在侧边栏打开 **AI Engineer → Settings → Voice Input (STT) & Radio Playback (TTS)**，按需调节 **Radio Voice Volume (Gain)**（默认 \`100%\`，支持 \`20%\`–\`400%\` 软限幅防破音，保存后下一句 AI 语音立即生效，无需重启游戏）。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 本次更新（v0.5.3）
-          - **天气变化 + 降雨/转干预报提前预警自动策略**：新增 \`AutoStrategyTrigger::WeatherChange\`（\`auto_strategy:weather\`，优先级 3）与三档天气状态机（\`Dry\` 晴/少云/阴 · \`LightRain\` 小雨 · \`HeavyRain\` 大雨/暴雨）：
-            - **实时天气切档触发**：仅在干地 ↔ 小雨 ↔ 大雨/暴雨跨越换胎分水岭时触发（跳过 \`晴↔少云↔阴\` 纯云量变化与 \`大雨↔暴雨\` 冗余切换，带 45s 冷却与闪回自动重置）；
-            - **预报提前预警**：扫描当前赛段未来 \`<= auto_strategy_weather_lead_min\`（默认 10 分钟，可在 Settings 调为 \`0..=30\`，\`0\` 表示仅实时切档）预报样本，干地即将降雨或雨天即将停雨转干时提前播报提醒避免二次进站，按目标档位去重 + 120s 冷却防刷屏；
-            - 完整复用正赛护栏（仅正赛/冲刺赛、跳过暖胎圈/暂停/观战、默认仅口播不擅自进站）、SSE 推送及中/英文策略提示词，并在 **Radio & AI** 摘要栏展示 \`Wx\` 状态。
-          - **新增 AI 可直接使用的 CLI 适配指南**：仓库内新增 \`docs/cli-adapter-guide.md\`（已加入 README 跳转入口），方便用户直接交给 AI 为自定义 CLI 完成适配。
+          ## 本次更新（v0.5.4）
+          - **游戏内 AI 电台音量 / 增益独立调节（20%–400%）**：
+            - 在 Settings 的 **Voice Input (STT) & Radio Playback (TTS)** 卡片新增 **Radio Voice Volume (Gain)** 配置项（\`tts_volume_pct\`，默认 \`100%\`，步进 \`10%\`，纯文字模式自动隐藏），并在 **Radio & AI** 状态摘要中实时展示 \`vol xxx%\`；
+            - \`GET /api/v1/radio/outbound\` 下发 \`audio_gain\`（\`0.2\`–\`4.0\`）：在 Swofty Core v2 下直接透传原生软限幅 \`rd::Message::gain\`（零重编码、零双重放大），在旧版 Core v1 下自动启用 16-bit PCM WAV \`tanh\` 软限幅增益兜底，同时覆盖 Windows SAPI/OneCore 与云端 TTS。
 
-          ### 近期延续特性（v0.4.0 – v0.5.2）
+          ### 近期延续特性（v0.4.0 – v0.5.3）
+          - **v0.5.3**：天气变化与降雨/转干预报提前预警自动策略（\`AutoStrategyTrigger::WeatherChange\`）+ 新增 \`docs/cli-adapter-guide.md\`。
           - **v0.5.2**：AI 电台避让原版语音排队 + 被抢占自动重播，以及可选一键静音原版工程师电台开关。
           - **v0.5.1**：明确区分赛道实时 MFD 与车库手动调校边界、非正赛自动过滤 \`wing:*\` 语音指令、AI Commands 详情去重并分组展示。
           - **v0.5.0**：支持 4 家 CLI Agent（Antigravity / Claude Code / Codex / Gemini CLI）、CLI 卡片一键 **Auto-Register MCP & Permissions**、API 模式原生多模态音频直传（跳过 STT）。

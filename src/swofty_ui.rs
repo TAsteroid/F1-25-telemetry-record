@@ -1811,6 +1811,21 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         TtsProvider::TextOnly => {}
     }
 
+    if cfg.tts_provider != TtsProvider::TextOnly {
+        voice_fields.push(json!({
+            "number": {
+                "id": "tts_volume_pct",
+                "label": "Radio Voice Volume (Gain)",
+                "value": cfg.tts_volume_pct,
+                "min": 20,
+                "max": 400,
+                "step": 10,
+                "unit": "%",
+                "help": "Adjusts AI engineer voice loudness in F1 25 team radio (100% = normal; up to 400% soft-limited boost so Windows TTS cuts through engine noise without clipping)."
+            }
+        }));
+    }
+
     voice_fields.push(json!({
         "toggle": {
             "id": "mute_stock_engineer_radio",
@@ -2050,7 +2065,7 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         };
     let mut status_facts = vec![
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
-        json!({ "label": "Reply Style / SAPI Rate", "value": format!("{} ({}) · rate {:+}", cfg.engineer_style.as_str(), cfg.engineer_language, cfg.tts_rate) }),
+        json!({ "label": "Reply Style / Voice", "value": format!("{} ({}) · rate {:+} · vol {}%", cfg.engineer_style.as_str(), cfg.engineer_language, cfg.tts_rate, cfg.tts_volume_pct) }),
         json!({ "label": "Auto Race Strategy", "value": format!("{auto_strat_summary} · Dmg Debounce {}s", cfg.auto_strategy_damage_debounce_s) }),
         json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), tts_display) }),
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
@@ -2325,6 +2340,9 @@ fn apply_ai_voice_settings_submit(
         .or_else(|| values["tts_rate"].as_i64().map(|n| n.clamp(-5, 6) as i8))
     {
         cfg.tts_rate = rate.clamp(-5, 6);
+    }
+    if let Some(vol) = json_as_u64(&values["tts_volume_pct"]) {
+        cfg.tts_volume_pct = vol.clamp(20, 400) as u16;
     }
     if let Some(s) = values["tts_base_url"].as_str() {
         cfg.tts_base_url = s.to_string();

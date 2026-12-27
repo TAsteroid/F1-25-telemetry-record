@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.5.3).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.5.4).
 // Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
 // and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
 // next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
@@ -57,7 +57,7 @@ SWOFTY_SETTING(bool, mute_stock_engineer_radio, false);
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.5.3";
+constexpr const char *DLL_VERSION = "0.5.4";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
@@ -90,6 +90,7 @@ struct PendingRadioMessage {
     std::string text;
     std::string rel_audio;
     uint8_t vehicle = 0;
+    float audio_gain = 1.0f;
     int64_t enqueued_ms = 0;
     int64_t ready_at_ms = 0;
     uint8_t retry_count = 0;
@@ -247,7 +248,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.5.3", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.5.4", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;
@@ -448,6 +449,7 @@ void pump_pending_radio_queue()
     msg.role = rd::Role::engineer;
     msg.category = rd::Category::strategy;
     msg.audio = next_item.rel_audio;
+    msg.gain = rd::clips_supported() ? std::clamp(next_item.audio_gain, 0.2f, rd::GAIN_MAX) : 1.0f;
     rd::Posted posted = rd::post(msg);
 
     std::lock_guard<std::mutex> lock(g_radio_mu);
@@ -468,6 +470,61 @@ void pump_pending_radio_queue()
         g_radio_queue.push_front(std::move(next_item));
     } else {
         swofty::log("[ai-engineer] radio post failed: %s", rd::name(posted.result));
+    }
+}
+
+// Fallback soft-limited 16-bit PCM WAV gain used only on older Swofty Core v1 builds without native Message::gain.
+void apply_pcm16_wav_gain_in_place(std::string &wav, float gain)
+{
+    if (wav.size() < 44 || std::memcmp(wav.data(), "RIFF", 4) != 0 ||
+        std::memcmp(wav.data() + 8, "WAVE", 4) != 0) {
+        return;
+    }
+
+    auto read_u16 = [&](size_t off) -> uint16_t {
+        return static_cast<uint16_t>(static_cast<unsigned char>(wav[off])) |
+               (static_cast<uint16_t>(static_cast<unsigned char>(wav[off + 1])) << 8);
+    };
+    auto read_u32 = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(static_cast<unsigned char>(wav[off])) |
+               (static_cast<uint32_t>(static_cast<unsigned char>(wav[off + 1])) << 8) |
+               (static_cast<uint32_t>(static_cast<unsigned char>(wav[off + 2])) << 16) |
+               (static_cast<uint32_t>(static_cast<unsigned char>(wav[off + 3])) << 24);
+    };
+
+    bool is_pcm16 = false;
+    size_t pos = 12;
+    while (pos + 8 <= wav.size()) {
+        uint32_t chunk_sz = read_u32(pos + 4);
+        size_t payload = pos + 8;
+        size_t avail = (payload <= wav.size()) ? std::min<size_t>(chunk_sz, wav.size() - payload) : 0;
+
+        if (std::memcmp(wav.data() + pos, "fmt ", 4) == 0 && avail >= 16) {
+            uint16_t fmt_tag = read_u16(payload);
+            uint16_t bits = read_u16(payload + 14);
+            is_pcm16 = (fmt_tag == 1 && bits == 16);
+        } else if (std::memcmp(wav.data() + pos, "data", 4) == 0 && is_pcm16) {
+            size_t end = payload + (avail & ~size_t{1});
+            for (size_t i = payload; i < end; i += 2) {
+                int16_t raw = static_cast<int16_t>(read_u16(i));
+                float x = (static_cast<float>(raw) / 32768.0f) * gain;
+                float ax = std::abs(x);
+                if (ax > 0.85f) {
+                    float sign = (x >= 0.0f) ? 1.0f : -1.0f;
+                    x = sign * (0.85f + 0.15f * std::tanh((ax - 0.85f) / 0.15f));
+                }
+                long scaled = std::clamp<long>(std::lround(x * 32767.0f), -32768L, 32767L);
+                uint16_t out = static_cast<uint16_t>(static_cast<int16_t>(scaled));
+                wav[i] = static_cast<char>(out & 0xFFu);
+                wav[i + 1] = static_cast<char>((out >> 8) & 0xFFu);
+            }
+            return;
+        }
+
+        size_t step = 8 + static_cast<size_t>(chunk_sz) + (chunk_sz & 1u);
+        if (step == 0 || pos > wav.size() - step)
+            break;
+        pos += step;
     }
 }
 
@@ -964,6 +1021,7 @@ void poll_outbound_radio()
     std::string text = sanitize_radio_text(val["text"].as_string(""));
     int vehicle_idx = static_cast<int>(val["vehicle"].as_int(0));
     bool has_audio = val["has_audio"].as_bool(false);
+    float audio_gain = std::clamp(static_cast<float>(val["audio_gain"].as_double(1.0)), 0.2f, rd::GAIN_MAX);
     std::string legacy_cmd(val["run_game_command"].as_string(""));
 
     if (enable_radio_playback.get() && !text.empty()) {
@@ -974,6 +1032,9 @@ void poll_outbound_radio()
                 L"/api/v1/radio/clip/" + std::wstring(safe_id.begin(), safe_id.end());
             HttpResponse wav = localhost_http(L"GET", clip_path, "", 4000);
             if (wav.status == 200 && wav.body.size() > 44) {
+                if (!rd::clips_supported() && std::abs(audio_gain - 1.0f) > 0.01f) {
+                    apply_pcm16_wav_gain_in_place(wav.body, audio_gain);
+                }
                 std::error_code ec;
                 auto radio_dir = g_addon_dir / "radio";
                 std::filesystem::create_directories(radio_dir, ec);
@@ -1002,6 +1063,7 @@ void poll_outbound_radio()
             item.text = text;
             item.rel_audio = rel_audio;
             item.vehicle = resolved_vehicle;
+            item.audio_gain = audio_gain;
             item.enqueued_ms = now;
             item.ready_at_ms = now;
             item.retry_count = 0;

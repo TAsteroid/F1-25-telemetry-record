@@ -5960,3 +5960,122 @@ fn auto_strategy_weather_live_transitions_forecast_alerts_and_ui() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_tts_volume_pct_ui_persistence_and_outbound_audio_gain() {
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use f1_ai_engineer::config::TtsProvider;
+    use f1_ai_engineer::http_server::HttpMcpServer;
+    use f1_ai_engineer::radio_hub::LiveGameActions;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "f1_25_tts_volume_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let free_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    let mut cfg = AddonConfig {
+        mcp_http_enabled: true,
+        mcp_http_port: free_port,
+        tts_provider: TtsProvider::WindowsSapi,
+        ..AddonConfig::default()
+    };
+    assert_eq!(cfg.tts_volume_pct, 100);
+
+    // Clamp bounds check
+    cfg.tts_volume_pct = 5;
+    cfg.sanitize();
+    assert_eq!(cfg.tts_volume_pct, 20);
+    cfg.tts_volume_pct = 999;
+    cfg.sanitize();
+    assert_eq!(cfg.tts_volume_pct, 400);
+    cfg.tts_volume_pct = 100;
+
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.clone(),
+        cfg,
+    )));
+    let mut ui = UiController {
+        active_tab: "settings".to_string(),
+        last_rendered_version: 0,
+    };
+    let settings_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(settings_view.contains("tts_volume_pct"));
+    assert!(settings_view.contains("Radio Voice Volume (Gain)"));
+
+    // Save 240% via form submit
+    ui.handle_event(
+        &state,
+        &serde_json::json!({
+            "submit": {
+                "form": "voice_io_settings_form",
+                "values": {
+                    "tts_volume_pct": 240
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let reloaded = AddonConfig::load(&tmp_dir);
+    assert_eq!(reloaded.tts_volume_pct, 240);
+
+    // Radio & AI tab displays updated volume
+    ui.active_tab = "radio".to_string();
+    let radio_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(radio_view.contains("vol 240%"));
+
+    // Enqueue an outbound radio reply and verify GET /api/v1/radio/outbound returns audio_gain = 2.4
+    {
+        let mut g = state.lock().unwrap();
+        g.radio_hub.enqueue_standalone_radio(
+            "test",
+            "Box this lap for inters.".to_string(),
+            None,
+            0,
+            Some(vec![0u8; 64]),
+            LiveGameActions::default(),
+        );
+    }
+
+    let server = HttpMcpServer::start(Arc::clone(&state));
+    let url = format!("http://127.0.0.1:{free_port}/api/v1/radio/outbound");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let resp: serde_json::Value = loop {
+        match ureq::get(&url).call() {
+            Ok(r) => break r.into_json().unwrap(),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => panic!("outbound request failed: {e}"),
+        }
+    };
+    assert_eq!(resp["has_item"], true);
+    let gain = resp["audio_gain"].as_f64().unwrap();
+    assert!((gain - 2.4).abs() < 1e-3, "expected ~2.4 gain, got {gain}");
+
+    // Hidden in TextOnly mode
+    {
+        state.lock().unwrap().config.tts_provider = TtsProvider::TextOnly;
+    }
+    ui.active_tab = "settings".to_string();
+    let text_only_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(!text_only_view.contains("tts_volume_pct"));
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

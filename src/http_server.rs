@@ -781,9 +781,10 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
             }
         }
         ("GET", "/api/v1/radio/outbound") => {
-            let item = {
+            let (item, audio_gain) = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.radio_hub.pop_outbound()
+                let gain = f32::from(guard.config.tts_volume_pct.clamp(20, 400)) / 100.0;
+                (guard.radio_hub.pop_outbound(), gain)
             };
             match item {
                 Some(o) => send_json(
@@ -795,6 +796,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                         "text": o.text,
                         "vehicle": o.vehicle,
                         "has_audio": o.has_audio,
+                        "audio_gain": audio_gain,
                         "run_game_command": o.run_game_command,
                         "live_actions": o.live_actions
                     }),
