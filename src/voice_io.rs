@@ -718,7 +718,7 @@ if ($match -eq $null) {{
   $match = $voices | Where-Object {{ $_.VoiceInfo.Culture.Name.StartsWith('{voice_prefix}', [System.StringComparison]::OrdinalIgnoreCase) }} | Select-Object -First 1
 }}
 if ($match -ne $null) {{ $s.SelectVoice($match.VoiceInfo.Name) }}
-$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(22050, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(24000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
 $s.SetOutputToWaveFile('{wav_str}', $fmt)
 $s.Rate = {rate}
 $text = [System.IO.File]::ReadAllText('{txt_str}', [System.Text.Encoding]::UTF8)
