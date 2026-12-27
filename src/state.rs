@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::agy_cli::{AgyCliBridge, CliProbeResult};
+use crate::agy_cli::{AgyCliBridge, CliMcpStatus, CliProbeResult};
 use crate::command_bridge::CommandBridge;
 use crate::config::AddonConfig;
 use crate::llm_client::ApiVerifyResult;
@@ -30,6 +30,9 @@ pub struct AppState {
     /// Cached result from the latest CLI agent detection & `models` probe.
     pub cli_probe: Option<CliProbeResult>,
     pub cli_probe_error: Option<String>,
+    /// Cached result from the latest CLI MCP registration & permissions check/merge.
+    pub cli_mcp_status: Option<CliMcpStatus>,
+    pub cli_mcp_error: Option<String>,
     /// Cached result from the latest LLM API verification (`GET /models`).
     pub api_verify: Option<ApiVerifyResult>,
     pub api_verify_error: Option<String>,
@@ -62,6 +65,8 @@ impl AppState {
             last_export_error: None,
             cli_probe: None,
             cli_probe_error: None,
+            cli_mcp_status: None,
+            cli_mcp_error: None,
             api_verify: None,
             api_verify_error: None,
             local_tts_voices: Vec::new(),

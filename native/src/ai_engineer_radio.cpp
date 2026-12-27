@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.4.5).
+// In-game Swofty Engine Plugin for F1 25 AI Engineer Telemetry (v0.5.0).
 // Bridges F1 25's native voice recogniser, MFD quick actions, team radio channel,
 // and live MFD / pit-stop controls (brake bias, differential, fuel mix, pit tyre pressures,
 // next pit tyre compound, front wing adjust, Box This Lap) with the companion Rust helper.
@@ -56,7 +56,7 @@ SWOFTY_SETTING(bool, enable_live_mfd_control, true);
 namespace {
 
 constexpr const char *ADDON_ID = "tasteroid.ai-engineer-telemetry";
-constexpr const char *DLL_VERSION = "0.4.5";
+constexpr const char *DLL_VERSION = "0.5.0";
 constexpr uint16_t DEFAULT_API_PORT = 20779;
 
 struct WorkerTask {
@@ -107,6 +107,7 @@ std::filesystem::path g_addon_dir;
 uint32_t g_cmd_setup_id = 0;
 uint32_t g_cmd_pit_id = 0;
 uint32_t g_cmd_pace_id = 0;
+uint32_t g_cmd_audio_ack_id = 0;
 uint32_t g_frame_token = 0;
 
 int64_t now_ms()
@@ -224,7 +225,7 @@ HttpResponse localhost_http(const wchar_t *method, const std::wstring &path, std
                             DWORD timeout_ms = 4000)
 {
     HttpResponse res;
-    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.4.5", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSession = WinHttpOpen(L"F1-AI-Engineer-Radio/0.5.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
         return res;
@@ -724,7 +725,15 @@ void process_task(const WorkerTask &task)
             swofty::json::Error err;
             auto val = swofty::json::parse(resp.body, &err);
             if (err.ok() && val.is_object()) {
+                bool handled_directly = val["handled_directly"].as_bool(false);
                 std::string_view heard = val["heard_text"].as_string("");
+                if (handled_directly) {
+                    vc::Result hr = vc::heard("AI Radio Audio", 1.0f);
+                    if (hr != vc::Result::ok) {
+                        swofty::log("[ai-engineer] voice::heard(audio ack) failed (%s)", vc::name(hr));
+                    }
+                    return;
+                }
                 vc::Result hr = vc::heard(heard, heard.empty() ? 0.0f : 1.0f);
                 if (hr != vc::Result::ok) {
                     swofty::log("[ai-engineer] voice::heard failed (%s): %.*s", vc::name(hr),
@@ -950,6 +959,7 @@ SWOFTY_ON_LOAD
             g_cmd_setup_id = vc::add("Ask AI setup").id;
             g_cmd_pit_id = vc::add("Ask AI pit strategy").id;
             g_cmd_pace_id = vc::add("Ask AI pace check").id;
+            g_cmd_audio_ack_id = vc::add("AI Radio Audio").id;
             swofty::log("[ai-engineer] registered as F1 25 voice recogniser");
         } else {
             swofty::log("[ai-engineer] voice::recognise skipped: %s", vc::name(r));
@@ -962,6 +972,10 @@ SWOFTY_ON_LOAD
             if (spoken.empty())
                 return false;
 
+            if (g_cmd_audio_ack_id != 0 && c.id == g_cmd_audio_ack_id) {
+                // Native multimodal audio was already dispatched by /api/v1/radio/listen.
+                return true;
+            }
             if (c.id == g_cmd_setup_id) {
                 enqueue_task({WorkerTask::Kind::AskText, "voice",
                               "Analyze my current setup and latest hotlap telemetry. Diagnose understeer/oversteer, tyre temps, and bottoming out."});

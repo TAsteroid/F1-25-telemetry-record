@@ -101,10 +101,10 @@ impl EngineerMode {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::AntigravityCli => "Antigravity CLI (agy Auto-Wake + MCP, Hands-Free)",
-            Self::Both => "Both (MCP Inbox for Antigravity + DeepSeek API Auto-Reply)",
+            Self::AntigravityCli => "CLI Agent Auto-Wake + MCP (agy / claude / codex / gemini)",
+            Self::Both => "Both (MCP Inbox + DeepSeek / OpenAI-Compatible API)",
             Self::DeepseekApi => "DeepSeek / OpenAI-Compatible API Only",
-            Self::McpOnly => "MCP Inbox & SSE Only (Manual Antigravity / Agent)",
+            Self::McpOnly => "MCP Inbox & SSE Only (Manual Agent)",
         }
     }
 
@@ -181,6 +181,9 @@ pub enum SttProvider {
     OpenaiCompatible,
     /// Local whisper.cpp CLI binary (`whisper-cli.exe`).
     WhisperCli,
+    /// Skip STT and send raw 16 kHz PCM WAV directly via OpenAI-compatible `input_audio`
+    /// to an audio-capable multimodal LLM API (e.g. Gemini OpenAI-compatible, GPT-4o Audio, Qwen-Omni).
+    NativeMultimodalAudio,
 }
 
 impl SttProvider {
@@ -189,6 +192,7 @@ impl SttProvider {
             Self::WindowsNative => "windows_native",
             Self::OpenaiCompatible => "openai_compatible",
             Self::WhisperCli => "whisper_cli",
+            Self::NativeMultimodalAudio => "native_multimodal_audio",
         }
     }
 
@@ -197,6 +201,7 @@ impl SttProvider {
             "windows_native" => Some(Self::WindowsNative),
             "openai_compatible" => Some(Self::OpenaiCompatible),
             "whisper_cli" => Some(Self::WhisperCli),
+            "native_multimodal_audio" => Some(Self::NativeMultimodalAudio),
             _ => None,
         }
     }
@@ -233,37 +238,91 @@ impl TtsProvider {
     }
 }
 
-/// CLI agent backend used in CLI mode (extensible for future CLI agents sharing the same MCP & radio pipeline).
+/// CLI agent backend used in CLI mode (all providers share the same 9 MCP tools, radio, and auto-strategy pipeline).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum CliProvider {
     /// Google Antigravity CLI (`agy`).
     #[default]
     Antigravity,
+    /// Anthropic Claude Code CLI (`claude`).
+    ClaudeCode,
+    /// OpenAI Codex CLI (`codex`).
+    Codex,
+    /// Google Gemini CLI (`gemini`).
+    GeminiCli,
 }
 
 impl CliProvider {
+    pub const ALL: [CliProvider; 4] = [
+        Self::Antigravity,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::GeminiCli,
+    ];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Antigravity => "antigravity",
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini_cli",
         }
     }
 
     pub fn label(&self) -> &'static str {
         match self {
             Self::Antigravity => "Antigravity CLI (agy)",
+            Self::ClaudeCode => "Claude Code CLI (claude)",
+            Self::Codex => "OpenAI Codex CLI (codex)",
+            Self::GeminiCli => "Gemini CLI (gemini)",
+        }
+    }
+
+    pub fn responder_tag(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "agy-cli",
+            Self::ClaudeCode => "claude-cli",
+            Self::Codex => "codex-cli",
+            Self::GeminiCli => "gemini-cli",
         }
     }
 
     pub fn default_executable(&self) -> &'static str {
         match self {
             Self::Antigravity => "agy",
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini",
+        }
+    }
+
+    pub fn resume_command_hint(&self, session_id: &str) -> String {
+        match self {
+            Self::Antigravity => format!("agy --conversation {session_id}"),
+            Self::ClaudeCode => format!("claude --resume {session_id}"),
+            Self::Codex => format!("codex resume {session_id}"),
+            Self::GeminiCli => format!("gemini --resume {session_id}"),
+        }
+    }
+
+    pub fn mcp_config_hint(&self) -> &'static str {
+        match self {
+            Self::Antigravity => {
+                "~/.gemini/config/mcp_config.json + ~/.gemini/antigravity-cli/settings.json"
+            }
+            Self::ClaudeCode => "~/.claude.json + ~/.claude/settings.json",
+            Self::Codex => "~/.codex/config.toml",
+            Self::GeminiCli => "~/.gemini/settings.json",
         }
     }
 
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s {
             "antigravity" => Some(Self::Antigravity),
+            "claude_code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            "gemini_cli" => Some(Self::GeminiCli),
             _ => None,
         }
     }

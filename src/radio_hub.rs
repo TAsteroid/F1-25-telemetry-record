@@ -466,6 +466,13 @@ impl RadioHub {
         )
     }
 
+    /// Update a radio request's prompt text (e.g. backfilling `heard_transcript` from multimodal audio API).
+    pub fn update_request_prompt(&mut self, request_id: &str, new_prompt: String) {
+        if let Some(req) = self.requests.iter_mut().rev().find(|r| r.id == request_id) {
+            req.prompt_text = new_prompt;
+        }
+    }
+
     /// Queue a standalone outbound radio confirmation + optional live actions without touching
     /// any pending/processing `RadioRequestRecord`.
     pub fn enqueue_standalone_radio(

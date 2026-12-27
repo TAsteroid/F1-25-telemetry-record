@@ -3,7 +3,7 @@ use std::thread;
 
 use crate::agy_cli::build_agy_radio_prompt;
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, PitStrategyPatch, QueuedAiCommand};
-use crate::llm_client::query_engineer_llm;
+use crate::llm_client::{query_engineer_llm, query_engineer_llm_with_audio};
 use crate::radio_hub::{
     LiveGameActions, OutboundRadioItem, RadioRequestRecord, RadioRequestStatus,
 };
@@ -328,6 +328,171 @@ pub fn submit_radio_question(
     }
 
     record
+}
+
+/// Submit raw 16 kHz PCM WAV audio directly to an audio-capable OpenAI-compatible LLM API
+/// (`SttProvider::NativeMultimodalAudio`), skipping local/cloud STT and backfilling `heard_transcript`.
+pub fn submit_radio_audio_question(
+    state: &Arc<Mutex<AppState>>,
+    source: &str,
+    wav_bytes: Vec<u8>,
+    capture_summary: String,
+) -> Result<RadioRequestRecord, String> {
+    let (record, cfg, cache_dir, summary, hotlap_csv, player_idx, voice_cmds) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.config.engineer_mode.uses_llm() {
+            return Err(
+                "Native Multimodal Audio Passthrough requires an LLM API Engineer Mode (DeepSeek / OpenAI-Compatible API or Both)."
+                    .to_string(),
+            );
+        }
+        if guard.config.llm_api_key.is_empty() {
+            return Err(
+                "LLM API key is empty — configure your multimodal API key in Settings first."
+                    .to_string(),
+            );
+        }
+        let track = guard.tracker.current_track_display();
+        let lap_num = guard
+            .tracker
+            .latest_lap
+            .map(|l| l.current_lap_num)
+            .unwrap_or(0);
+        let placeholder = format!("[Audio radio call · {capture_summary}]");
+        let rec = guard.radio_hub.create_request(
+            source,
+            placeholder,
+            track,
+            lap_num,
+            RadioRequestStatus::ProcessingLlm,
+        );
+        let cfg = guard.config.clone();
+        let cache_dir = guard.cache_dir.clone();
+        guard.tracker.refresh_race_position_now();
+        let summary = guard.tracker.build_summary(&cfg, None);
+        let hotlap_csv = guard.tracker.render_hotlap_csv(cfg.hotlap_selection);
+        let player_idx = guard.tracker.player_car_index;
+        let voice_cmds = guard.radio_hub.available_voice_commands().to_vec();
+        guard.bump_ui_version();
+        (
+            rec, cfg, cache_dir, summary, hotlap_csv, player_idx, voice_cmds,
+        )
+    };
+
+    let allow_mfd = !source.starts_with("auto_strategy:") || cfg.auto_strategy_allow_mfd_actions;
+    let st = Arc::clone(state);
+    let req_id = record.id.clone();
+
+    let _ = thread::Builder::new()
+        .name("f1-llm-audio-engineer".to_string())
+        .spawn(move || {
+            match query_engineer_llm_with_audio(
+                &cfg,
+                "",
+                &summary,
+                hotlap_csv.as_deref(),
+                &voice_cmds,
+                allow_mfd,
+                Some(&wav_bytes),
+            ) {
+                Ok(reply) => {
+                    let audio_wav = synthesize_radio_wav(&cfg, &cache_dir, &reply.radio_reply)
+                        .ok()
+                        .flatten();
+
+                    let mut extra_cmds = if allow_mfd {
+                        reply.run_game_commands
+                    } else {
+                        Vec::new()
+                    };
+                    if allow_mfd
+                        && let Some(single) = reply.run_game_command
+                        && !single.trim().is_empty()
+                    {
+                        extra_cmds.push(single);
+                    }
+
+                    let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+                    let transcript = reply.heard_transcript.trim();
+                    if !transcript.is_empty() {
+                        guard
+                            .radio_hub
+                            .update_request_prompt(&req_id, transcript.to_string());
+                        guard.radio_hub.last_heard_text = Some(transcript.to_string());
+                    }
+                    let dll_connected = guard.radio_hub.is_dll_connected();
+                    let current_setup = guard.tracker.car_setup.clone();
+                    let apply_mode = if allow_mfd {
+                        "next_garage_or_pit"
+                    } else {
+                        "manual"
+                    };
+                    let linked_cmd_id =
+                        if reply.car_setup_patch.is_some() || reply.pit_strategy_patch.is_some() {
+                            let cmd_req = AiCommandRequest {
+                                schema_version: 1,
+                                command_id: None,
+                                source: format!("llm-audio:{}", cfg.llm_model),
+                                created_at_utc: None,
+                                apply_mode: apply_mode.to_string(),
+                                reason: reply.radio_reply.clone(),
+                                car_setup_patch: reply.car_setup_patch.clone(),
+                                pit_strategy_patch: reply.pit_strategy_patch.clone(),
+                            };
+                            let commands_dir = guard.config.commands_dir(&guard.data_dir);
+                            guard
+                                .command_bridge
+                                .submit_with_bridge_hint(
+                                    cmd_req,
+                                    current_setup.as_ref(),
+                                    &commands_dir,
+                                    dll_connected && allow_mfd,
+                                )
+                                .ok()
+                                .map(|c| c.command_id)
+                        } else {
+                            None
+                        };
+
+                    let live_actions = if allow_mfd {
+                        LiveGameActions::from_patches(
+                            linked_cmd_id.as_deref(),
+                            reply.car_setup_patch.as_ref(),
+                            reply.pit_strategy_patch.as_ref(),
+                            current_setup.as_ref(),
+                            &extra_cmds,
+                            true,
+                        )
+                    } else {
+                        LiveGameActions::default()
+                    };
+
+                    guard.radio_hub.mark_replied(
+                        Some(&req_id),
+                        &format!("llm-audio:{}", cfg.llm_model),
+                        reply.radio_reply,
+                        if reply.detailed_notes.is_empty() {
+                            None
+                        } else {
+                            Some(reply.detailed_notes)
+                        },
+                        linked_cmd_id,
+                        player_idx,
+                        audio_wav,
+                        live_actions,
+                    );
+                    guard.bump_ui_version();
+                }
+                Err(err) => {
+                    let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.radio_hub.last_stt_error = Some(err.clone());
+                    guard.radio_hub.mark_error(&req_id, err);
+                    guard.bump_ui_version();
+                }
+            }
+        });
+
+    Ok(record)
 }
 
 /// Reply back to F1 25 team radio (invoked by Antigravity via MCP `reply_to_radio` or REST)

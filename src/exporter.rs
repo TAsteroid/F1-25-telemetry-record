@@ -201,6 +201,23 @@ pub fn write_mcp_config_example(config: &AddonConfig, data_dir: &Path) -> Result
                     "allow": [format!("mcp({srv_name}/*)")]
                 }
             }
+        },
+        "claude_code_cli_setup": {
+            "step_1_register_mcp_http": format!("claude mcp add --transport http --scope user {srv_name} {http_url}"),
+            "step_2_scoped_permissions_file": "~/.claude/settings.json",
+            "step_2_permissions_json": {
+                "permissions": {
+                    "allow": [format!("mcp__{srv_name}__*")]
+                }
+            }
+        },
+        "codex_cli_setup": {
+            "step_1_register_mcp_http": format!("codex mcp add {srv_name} --url {http_url}"),
+            "config_file": "~/.codex/config.toml"
+        },
+        "gemini_cli_setup": {
+            "step_1_register_mcp_http": format!("gemini mcp add --transport http --scope user {srv_name} {http_url}"),
+            "step_2_trust_in_file": "~/.gemini/settings.json (set mcpServers.<name>.trust = true)"
         }
     });
 

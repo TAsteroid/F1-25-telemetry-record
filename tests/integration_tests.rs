@@ -4713,21 +4713,28 @@ fn conditional_settings_ui_cli_api_verification_and_local_tts_voices() {
         EngineerMode::McpOnly,
         EngineerMode::Both,
     ] {
-        for (stt, tts) in [
-            (SttProvider::WindowsNative, TtsProvider::WindowsSapi),
-            (SttProvider::OpenaiCompatible, TtsProvider::OpenaiCompatible),
-            (SttProvider::WhisperCli, TtsProvider::TextOnly),
-        ] {
-            {
-                let mut g = shared.lock().unwrap();
-                g.config.engineer_mode = mode;
-                g.config.stt_provider = stt;
-                g.config.tts_provider = tts;
-            }
-            for tab in ["live", "laps", "radio", "commands", "settings"] {
-                ui.active_tab = tab.to_string();
-                let view = ui.build_view(&shared).unwrap();
-                check_icons(&view, &format!("{mode:?}/{stt:?}/{tts:?}/{tab}"));
+        for cli_provider in f1_ai_engineer::config::CliProvider::ALL {
+            for (stt, tts) in [
+                (SttProvider::WindowsNative, TtsProvider::WindowsSapi),
+                (SttProvider::OpenaiCompatible, TtsProvider::OpenaiCompatible),
+                (SttProvider::WhisperCli, TtsProvider::TextOnly),
+                (SttProvider::NativeMultimodalAudio, TtsProvider::WindowsSapi),
+            ] {
+                {
+                    let mut g = shared.lock().unwrap();
+                    g.config.engineer_mode = mode;
+                    g.config.cli_provider = cli_provider;
+                    g.config.stt_provider = stt;
+                    g.config.tts_provider = tts;
+                }
+                for tab in ["live", "laps", "radio", "commands", "settings"] {
+                    ui.active_tab = tab.to_string();
+                    let view = ui.build_view(&shared).unwrap();
+                    check_icons(
+                        &view,
+                        &format!("{mode:?}/{cli_provider:?}/{stt:?}/{tts:?}/{tab}"),
+                    );
+                }
             }
         }
     }
@@ -4809,4 +4816,485 @@ fn test_voice_capture_wav_and_stt_diagnostics() {
     assert!(view_str.contains("test_mic_stt"));
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_cli_auto_register_mcp_and_permissions_all_providers() {
+    use f1_ai_engineer::agy_cli::{
+        check_cli_mcp_status_in_home, register_cli_mcp_and_permissions_in_home,
+    };
+    use f1_ai_engineer::config::CliProvider;
+
+    let fake_home = std::env::temp_dir().join(format!(
+        "f1_25_mcp_autoreg_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(fake_home.join(".gemini").join("antigravity-cli")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+    // Pre-populate unrelated user settings to guarantee non-destructive merges.
+    std::fs::write(
+        fake_home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json"),
+        r#"{ "statusLine": { "enabled": true }, "permissions": { "allow": ["Bash(git status)"] } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join(".claude").join("settings.json"),
+        r#"{ "theme": "dark", "permissions": { "allow": ["Read"] } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join(".codex").join("config.toml"),
+        "model = \"gpt-5.3-codex\"\n\n[mcp_servers.other]\nurl = \"https://example.com/mcp\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join(".gemini").join("settings.json"),
+        r#"{ "theme": "Default", "mcpServers": { "other": { "httpUrl": "https://other.test/mcp" } } }"#,
+    )
+    .unwrap();
+
+    for provider in CliProvider::ALL {
+        let before = check_cli_mcp_status_in_home(provider, "f1-25-ai-engineer", 20779, &fake_home);
+        assert!(
+            !before.mcp_registered,
+            "{provider:?} should not be registered initially"
+        );
+
+        let after = register_cli_mcp_and_permissions_in_home(
+            provider,
+            None,
+            "f1-25-ai-engineer",
+            20779,
+            &fake_home,
+        )
+        .unwrap();
+        assert!(after.mcp_registered, "{provider:?} should be registered");
+        assert!(after.url_matches, "{provider:?} URL should match 20779");
+        assert!(
+            after.permissions_allowed,
+            "{provider:?} scoped permissions should be allowed"
+        );
+
+        // Idempotency: running a second time should not duplicate entries.
+        let again = register_cli_mcp_and_permissions_in_home(
+            provider,
+            None,
+            "f1-25-ai-engineer",
+            20779,
+            &fake_home,
+        )
+        .unwrap();
+        assert!(again.mcp_registered && again.url_matches && again.permissions_allowed);
+
+        // Updating port should detect mismatch and update cleanly.
+        let mismatch =
+            check_cli_mcp_status_in_home(provider, "f1-25-ai-engineer", 20888, &fake_home);
+        assert!(mismatch.mcp_registered && !mismatch.url_matches);
+        let updated = register_cli_mcp_and_permissions_in_home(
+            provider,
+            None,
+            "f1-25-ai-engineer",
+            20888,
+            &fake_home,
+        )
+        .unwrap();
+        assert!(updated.mcp_registered && updated.url_matches);
+    }
+
+    // Verify unrelated user keys were preserved and rules were not duplicated.
+    let agy_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            fake_home
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(agy_settings["statusLine"]["enabled"], true);
+    assert_eq!(
+        agy_settings["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let claude_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".claude").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(claude_settings["theme"], "dark");
+    assert_eq!(
+        claude_settings["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let codex_toml = std::fs::read_to_string(fake_home.join(".codex").join("config.toml")).unwrap();
+    assert!(codex_toml.contains("model = \"gpt-5.3-codex\""));
+    assert!(codex_toml.contains("[mcp_servers.other]"));
+    assert!(codex_toml.contains("http://127.0.0.1:20888/mcp"));
+
+    let gemini_settings: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fake_home.join(".gemini").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gemini_settings["theme"], "Default");
+    assert_eq!(
+        gemini_settings["mcpServers"]["other"]["httpUrl"],
+        "https://other.test/mcp"
+    );
+    assert_eq!(
+        gemini_settings["mcpServers"]["f1-25-ai-engineer"]["trust"],
+        true
+    );
+
+    let _ = std::fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn test_native_multimodal_audio_passthrough_and_silence_filter() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use f1_ai_engineer::config::{EngineerMode, SttProvider, TtsProvider};
+    use f1_ai_engineer::http_server::HttpMcpServer;
+    use f1_ai_engineer::llm_client::{build_engineer_chat_body, parse_llm_reply_json};
+    use f1_ai_engineer::radio_hub::RadioRequestStatus;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::tracker::TelemetryTracker;
+    use f1_ai_engineer::voice_io::{
+        base64_encode, build_pcm16_mono_wav, compute_pcm16_energy, is_audio_clip_speech_like,
+    };
+
+    // 1. Base64 RFC 4648 test vectors
+    assert_eq!(base64_encode(b""), "");
+    assert_eq!(base64_encode(b"f"), "Zg==");
+    assert_eq!(base64_encode(b"fo"), "Zm8=");
+    assert_eq!(base64_encode(b"foo"), "Zm9v");
+    assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+
+    // 2. Energy & silence filter
+    let silent_pcm = vec![0u8; 32_000]; // 1.0s silence
+    let (s_peak, s_rms) = compute_pcm16_energy(&silent_pcm);
+    assert_eq!((s_peak, s_rms), (0, 0));
+    assert!(!is_audio_clip_speech_like(1000, s_peak, s_rms));
+
+    let mut speech_pcm = Vec::with_capacity(32_000);
+    for i in 0..16_000 {
+        let val: i16 = if i % 2 == 0 { 4000 } else { -4000 };
+        speech_pcm.extend_from_slice(&val.to_le_bytes());
+    }
+    let (v_peak, v_rms) = compute_pcm16_energy(&speech_pcm);
+    assert_eq!(v_peak, 4000);
+    assert_eq!(v_rms, 4000);
+    assert!(is_audio_clip_speech_like(1000, v_peak, v_rms));
+    assert!(!is_audio_clip_speech_like(100, v_peak, v_rms)); // too short
+
+    // 3. Request payload contains input_audio + heard_transcript schema
+    let mut cfg = AddonConfig {
+        engineer_mode: EngineerMode::DeepseekApi,
+        stt_provider: SttProvider::NativeMultimodalAudio,
+        tts_provider: TtsProvider::TextOnly,
+        llm_model: "gemini-2.5-flash".to_string(),
+        llm_api_key: "test-key".to_string(),
+        ..AddonConfig::default()
+    };
+    let wav = build_pcm16_mono_wav(16_000, &speech_pcm);
+    let summary = TelemetryTracker::new().build_summary(&cfg, None);
+    let body = build_engineer_chat_body(&cfg, "", &summary, None, &[], true, Some(&wav));
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("heard_transcript")
+    );
+    let user_parts = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(user_parts[1]["type"], "input_audio");
+    assert_eq!(user_parts[1]["input_audio"]["format"], "wav");
+    assert_eq!(user_parts[1]["input_audio"]["data"], base64_encode(&wav));
+
+    let parsed = parse_llm_reply_json(
+        r#"{"heard_transcript":"轮胎温度怎么样","radio_reply":"前胎偏热，注意缓进弯","detailed_notes":"FL 105C"}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.heard_transcript, "轮胎温度怎么样");
+    assert_eq!(parsed.radio_reply, "前胎偏热，注意缓进弯");
+
+    // 4. End-to-end POST /api/v1/radio/listen with mock OpenAI-compatible audio endpoint
+    let mock_llm = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_port = mock_llm.local_addr().unwrap().port();
+    let received_audio = Arc::new(Mutex::new(false));
+    let received_clone = Arc::clone(&received_audio);
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = mock_llm.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut content_len: usize = 0;
+            let mut header_end: Option<usize> = None;
+            while let Ok(n) = stream.read(&mut tmp) {
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                if let Some(he) = header_end
+                    && req_buf.len() >= he + content_len
+                {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            if req_text.contains("\"input_audio\"") && req_text.contains("\"format\":\"wav\"") {
+                *received_clone.lock().unwrap() = true;
+            }
+            let reply_json = serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"heard_transcript":"这圈进站换半雨胎吗","radio_reply":"确认，这圈进站换半雨胎","detailed_notes":"雨势增强"}"#
+                    }
+                }]
+            })
+            .to_string();
+            let http_resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                reply_json.len(),
+                reply_json
+            );
+            let _ = stream.write_all(http_resp.as_bytes());
+        }
+    });
+
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "f1_25_audio_passthrough_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("voice_capture.wav"), &wav).unwrap();
+
+    cfg.mcp_http_port = api_port;
+    cfg.llm_base_url = format!("http://127.0.0.1:{mock_port}/v1");
+
+    let shared = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.clone(),
+        cfg,
+    )));
+    let server = HttpMcpServer::start(Arc::clone(&shared));
+    std::thread::sleep(Duration::from_millis(120));
+
+    let resp: serde_json::Value =
+        ureq::post(&format!("http://127.0.0.1:{api_port}/api/v1/radio/listen"))
+            .send_json(serde_json::json!({ "listening": false }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+    assert_eq!(resp["handled_directly"], true);
+    assert_eq!(resp["heard_text"], "AI Radio Audio");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = {
+            let g = shared.lock().unwrap();
+            g.radio_hub
+                .requests
+                .last()
+                .is_some_and(|r| r.status == RadioRequestStatus::Replied)
+        };
+        if done || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    assert!(*received_audio.lock().unwrap());
+    {
+        let g = shared.lock().unwrap();
+        let req = g.radio_hub.requests.last().unwrap();
+        assert_eq!(req.status, RadioRequestStatus::Replied);
+        assert_eq!(req.prompt_text, "这圈进站换半雨胎吗");
+        assert_eq!(req.radio_reply.as_deref(), Some("确认，这圈进站换半雨胎"));
+        assert_eq!(
+            g.radio_hub.last_heard_text.as_deref(),
+            Some("这圈进站换半雨胎吗")
+        );
+    }
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_multi_cli_parsers_and_headless_bridge_session_resume() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use f1_ai_engineer::agy_cli::{
+        AgyCliBridge, parse_claude_json_output, parse_codex_jsonl_output, parse_gemini_json_output,
+    };
+    use f1_ai_engineer::config::{CliProvider, EngineerMode, TtsProvider};
+    use f1_ai_engineer::radio_hub::RadioRequestStatus;
+    use f1_ai_engineer::state::AppState;
+
+    // 1. Unit-test output parsers for Claude Code, Codex, and Gemini CLI
+    let claude_ok = parse_claude_json_output(
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"Box this lap for inters.","session_id":"claude-sess-42"}"#,
+    )
+    .unwrap();
+    assert_eq!(claude_ok.conversation_id.as_deref(), Some("claude-sess-42"));
+    assert_eq!(claude_ok.response_text, "Box this lap for inters.");
+    assert!(parse_claude_json_output(r#"{"is_error":true,"result":"auth expired"}"#).is_err());
+
+    let codex_ok = parse_codex_jsonl_output(
+        "{\"type\":\"thread.started\",\"thread_id\":\"codex-th-7\"}\n\
+         {\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Stay out two more laps.\"}}\n\
+         {\"type\":\"turn.completed\"}\n",
+    )
+    .unwrap();
+    assert_eq!(codex_ok.conversation_id.as_deref(), Some("codex-th-7"));
+    assert_eq!(codex_ok.response_text, "Stay out two more laps.");
+    assert!(
+        parse_codex_jsonl_output(r#"{"type":"turn.failed","error":{"message":"rate limit"}}"#)
+            .is_err()
+    );
+
+    let gemini_ok = parse_gemini_json_output(
+        "Loaded cached credentials.\n{\"session_id\":\"gem-99\",\"response\":\"Tyres look good, push now.\"}\n",
+    )
+    .unwrap();
+    assert_eq!(gemini_ok.conversation_id.as_deref(), Some("gem-99"));
+    assert_eq!(gemini_ok.response_text, "Tyres look good, push now.");
+    assert!(parse_gemini_json_output(r#"{"error":{"message":"quota exceeded"}}"#).is_err());
+
+    // 2. End-to-end mock headless Claude Code CLI run verifying session resume across 2 turns
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "f1_25_multi_cli_mock_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mock_claude = tmp_dir.join("mock_claude.sh");
+        let args_log = tmp_dir.join("claude_args.log");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> \"{}\"\ncat >/dev/null\necho '{{\"type\":\"result\",\"is_error\":false,\"session_id\":\"claude-race-1\",\"result\":\"Copy, pace is strong.\"}}'\n",
+            args_log.display()
+        );
+        std::fs::write(&mock_claude, script).unwrap();
+        let mut perms = std::fs::metadata(&mock_claude).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_claude, perms).unwrap();
+
+        let cfg = AddonConfig {
+            engineer_mode: EngineerMode::AntigravityCli,
+            cli_provider: CliProvider::ClaudeCode,
+            agy_cli_path: mock_claude.display().to_string(),
+            agy_model: "haiku".to_string(),
+            tts_provider: TtsProvider::TextOnly,
+            ..AddonConfig::default()
+        };
+        let state = Arc::new(Mutex::new(AppState::new(
+            tmp_dir.clone(),
+            tmp_dir.clone(),
+            cfg.clone(),
+        )));
+        let bridge = AgyCliBridge::with_timeout(Duration::from_secs(10));
+
+        for turn in 1..=2 {
+            let req = {
+                let mut g = state.lock().unwrap();
+                g.radio_hub.create_request(
+                    "voice",
+                    format!("Turn {turn} pace check"),
+                    "Spa".to_string(),
+                    turn as u8,
+                    RadioRequestStatus::ProcessingLlm,
+                )
+            };
+            bridge
+                .send_turn(
+                    req.id.clone(),
+                    "voice".to_string(),
+                    format!("Turn {turn} prompt"),
+                    cfg.clone(),
+                    Arc::clone(&state),
+                )
+                .unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let done = {
+                    let g = state.lock().unwrap();
+                    g.radio_hub
+                        .requests
+                        .iter()
+                        .any(|r| r.id == req.id && r.status == RadioRequestStatus::Replied)
+                };
+                if done || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        }
+
+        let g = state.lock().unwrap();
+        assert_eq!(g.radio_hub.agy_status.turns_completed, 2);
+        assert_eq!(
+            g.radio_hub.agy_status.conversation_id.as_deref(),
+            Some("claude-race-1")
+        );
+        assert_eq!(
+            g.radio_hub.requests.last().unwrap().responder.as_deref(),
+            Some("claude-cli")
+        );
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("--allowedTools mcp__f1-25-ai-engineer__*"));
+        assert!(!lines[0].contains("--resume"));
+        assert!(lines[1].contains("--resume claude-race-1"));
+
+        drop(g);
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

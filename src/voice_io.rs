@@ -133,6 +133,75 @@ pub struct MicTranscribeResult {
     pub capture_summary: String,
 }
 
+/// Raw captured 16 kHz / 16-bit mono WAV clip plus local energy metrics for native multimodal audio mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicAudioClip {
+    pub wav_bytes: Vec<u8>,
+    pub duration_ms: u64,
+    pub peak_abs: u16,
+    pub rms: u16,
+    pub is_speech_like: bool,
+    pub capture_summary: String,
+}
+
+/// Standard RFC 4648 Base64 encoder (zero extra dependencies).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &c in chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = u32::from(rem[0]) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Compute `(peak_abs, rms)` amplitude (0..=32767) over little-endian 16-bit signed PCM samples.
+pub fn compute_pcm16_energy(pcm_bytes: &[u8]) -> (u16, u16) {
+    let (chunks, _) = pcm_bytes.as_chunks::<2>();
+    if chunks.is_empty() {
+        return (0, 0);
+    }
+    let mut peak_abs: u16 = 0;
+    let mut sum_sq: u128 = 0;
+    for &c in chunks {
+        let sample = i16::from_le_bytes(c);
+        let mag = sample.unsigned_abs().min(32767);
+        if mag > peak_abs {
+            peak_abs = mag;
+        }
+        sum_sq += u128::from(mag) * u128::from(mag);
+    }
+    let mean_sq = (sum_sq / (chunks.len() as u128)) as f64;
+    let rms = mean_sq.sqrt().round().clamp(0.0, 32767.0) as u16;
+    (peak_abs, rms)
+}
+
+/// Local silence/accidental-tap filter before sending raw WAV audio to a multimodal LLM API.
+pub fn is_audio_clip_speech_like(duration_ms: u64, peak_abs: u16, rms: u16) -> bool {
+    duration_ms >= 200 && (peak_abs >= 350 || rms >= 120)
+}
+
 /// Build a standard 44-byte RIFF/WAVE header + 16-bit mono PCM payload.
 pub fn build_pcm16_mono_wav(sample_rate: u32, pcm_bytes: &[u8]) -> Vec<u8> {
     let data_len = u32::try_from(pcm_bytes.len()).unwrap_or(u32::MAX - 36);
@@ -223,6 +292,45 @@ pub fn start_mic_recording(cache_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Stop capturing microphone audio and return the raw 16 kHz PCM WAV + energy metrics
+/// (used by `SttProvider::NativeMultimodalAudio` to skip STT and send audio directly to the LLM).
+pub fn stop_mic_capture_wav(cache_dir: &Path) -> Result<MicAudioClip, String> {
+    let wav_path = cache_dir.join("voice_capture.wav");
+    #[cfg(windows)]
+    let _info = win_audio::wavein_stop_and_save(&wav_path)?;
+
+    if !wav_path.exists() {
+        return Err("No captured microphone WAV file found.".to_string());
+    }
+    let wav_bytes = std::fs::read(&wav_path)
+        .map_err(|e| format!("failed to read {}: {e}", wav_path.display()))?;
+    if wav_bytes.len() <= 44 {
+        return Err("Captured WAV clip is empty (<= 44 bytes).".to_string());
+    }
+    let pcm = &wav_bytes[44..];
+    let (peak_abs, rms) = compute_pcm16_energy(pcm);
+    let duration_ms = ((pcm.len() as u64) * 1000) / 32_000;
+    let is_speech_like = is_audio_clip_speech_like(duration_ms, peak_abs, rms);
+    let secs = duration_ms as f64 / 1000.0;
+    let peak_pct = ((u32::from(peak_abs) * 100) / 32767).min(100);
+    let rms_pct = ((u32::from(rms) * 100) / 32767).min(100);
+    let capture_summary = if !is_speech_like {
+        format!(
+            "{secs:.1}s · too quiet/short (peak {peak_pct}% · rms {rms_pct}%) · native_multimodal_audio"
+        )
+    } else {
+        format!("{secs:.1}s · peak {peak_pct}% · rms {rms_pct}% · native_multimodal_audio")
+    };
+    Ok(MicAudioClip {
+        wav_bytes,
+        duration_ms,
+        peak_abs,
+        rms,
+        is_speech_like,
+        capture_summary,
+    })
+}
+
 /// Stop capturing microphone audio and transcribe it according to `config.stt_provider`.
 pub fn stop_mic_and_transcribe(config: &AddonConfig, cache_dir: &Path) -> Result<String, String> {
     stop_mic_and_transcribe_detailed(config, cache_dir).map(|res| res.heard_text)
@@ -233,6 +341,18 @@ pub fn stop_mic_and_transcribe_detailed(
     config: &AddonConfig,
     cache_dir: &Path,
 ) -> Result<MicTranscribeResult, String> {
+    if config.stt_provider == SttProvider::NativeMultimodalAudio {
+        let clip = stop_mic_capture_wav(cache_dir)?;
+        return Ok(MicTranscribeResult {
+            heard_text: if clip.is_speech_like {
+                "[Audio captured for native multimodal API]".to_string()
+            } else {
+                String::new()
+            },
+            capture_summary: clip.capture_summary,
+        });
+    }
+
     let wav_path = cache_dir.join("voice_capture.wav");
     #[cfg(windows)]
     let capture_summary = {
@@ -273,6 +393,7 @@ pub fn stop_mic_and_transcribe_detailed(
         SttProvider::OpenaiCompatible => transcribe_openai_compatible(config, &wav_path),
         SttProvider::WhisperCli => transcribe_whisper_cli(config, &wav_path),
         SttProvider::WindowsNative => transcribe_windows_native(config, &wav_path),
+        SttProvider::NativeMultimodalAudio => unreachable!(),
     }
     .map_err(|err| format!("{err} [mic: {capture_summary}]"))?;
     let heard_text = sanitize_stt_transcript(&raw);

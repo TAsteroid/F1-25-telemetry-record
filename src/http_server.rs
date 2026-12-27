@@ -10,11 +10,16 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, CommandBridge, PitStrategyPatch};
+use crate::config::SttProvider;
 use crate::mcp::handle_mcp_request;
 use crate::radio_hub::LiveGameActions;
-use crate::radio_service::{submit_external_radio_reply, submit_radio_question};
+use crate::radio_service::{
+    submit_external_radio_reply, submit_radio_audio_question, submit_radio_question,
+};
 use crate::state::AppState;
-use crate::voice_io::{start_mic_recording, stop_mic_and_transcribe_detailed};
+use crate::voice_io::{
+    start_mic_recording, stop_mic_and_transcribe_detailed, stop_mic_capture_wav,
+};
 
 const MAX_HTTP_CONNS: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -583,6 +588,78 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<AppState>>, stop: A
                             &mut stream,
                             "200 OK",
                             &json!({ "listening": false, "error": err }),
+                        );
+                    }
+                }
+            } else if cfg.stt_provider == SttProvider::NativeMultimodalAudio {
+                match stop_mic_capture_wav(&cache_dir) {
+                    Ok(clip) => {
+                        if !clip.is_speech_like {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.radio_hub.last_mic_status = Some(clip.capture_summary);
+                            guard.radio_hub.last_heard_text = Some(String::new());
+                            guard.radio_hub.last_stt_error = Some(
+                                "Audio clip too quiet/short — skipped sending to multimodal API."
+                                    .to_string(),
+                            );
+                            guard.bump_ui_version();
+                            drop(guard);
+                            send_json(
+                                &mut stream,
+                                "200 OK",
+                                &json!({ "heard_text": "", "handled_directly": false }),
+                            );
+                        } else {
+                            let summary = clip.capture_summary.clone();
+                            match submit_radio_audio_question(
+                                &state,
+                                "voice",
+                                clip.wav_bytes,
+                                summary.clone(),
+                            ) {
+                                Ok(_) => {
+                                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.radio_hub.last_mic_status = Some(summary);
+                                    guard.radio_hub.last_stt_error = None;
+                                    guard.bump_ui_version();
+                                    drop(guard);
+                                    send_json(
+                                        &mut stream,
+                                        "200 OK",
+                                        &json!({
+                                            "heard_text": "AI Radio Audio",
+                                            "handled_directly": true
+                                        }),
+                                    );
+                                }
+                                Err(err) => {
+                                    eprintln!("Native audio LLM error: {err}");
+                                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.radio_hub.last_mic_status = Some(summary);
+                                    guard.radio_hub.last_heard_text = Some(String::new());
+                                    guard.radio_hub.last_stt_error = Some(err);
+                                    guard.bump_ui_version();
+                                    drop(guard);
+                                    send_json(
+                                        &mut stream,
+                                        "200 OK",
+                                        &json!({ "heard_text": "", "handled_directly": false }),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Mic capture error: {err}");
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.radio_hub.last_heard_text = Some(String::new());
+                        guard.radio_hub.last_stt_error = Some(err);
+                        guard.bump_ui_version();
+                        drop(guard);
+                        send_json(
+                            &mut stream,
+                            "200 OK",
+                            &json!({ "heard_text": "", "handled_directly": false }),
                         );
                     }
                 }

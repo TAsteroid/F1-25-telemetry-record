@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use chrono::Utc;
 use serde_json::{Value, json};
 
-use crate::agy_cli::probe_cli_and_models;
+use crate::agy_cli::{
+    check_cli_mcp_status, probe_cli_and_models, register_cli_mcp_and_permissions,
+};
 use crate::command_bridge::{CommandBridge, CommandStatus, poll_pending_command_file};
 use crate::config::{
     CliProvider, EngineerMode, EngineerStyle, HotlapSelectionMode, SamplingMode, SttProvider,
@@ -1257,7 +1259,7 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
 
     let mut cards = vec![folder_card, form, ai_mode_card];
 
-    // Conditional Card A: CLI Agent Settings (extensible template for Antigravity CLI and future CLIs).
+    // Conditional Card A: CLI Agent Settings (Antigravity / Claude Code / OpenAI Codex / Gemini CLI).
     if cfg.engineer_mode.uses_agy_cli() {
         let cli_pill = if let Some(probe) = &guard.cli_probe {
             json!({
@@ -1271,12 +1273,33 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
             json!({ "text": "Click Detect CLI & Fetch Models", "tone": "accent" })
         };
 
+        let mcp_pill = if let Some(mcp_st) = &guard.cli_mcp_status {
+            if mcp_st.mcp_registered && mcp_st.url_matches && mcp_st.permissions_allowed {
+                json!({ "text": "MCP Ready", "tone": "good", "dot": true })
+            } else if mcp_st.mcp_registered {
+                json!({ "text": "MCP Partial", "tone": "warn", "dot": true })
+            } else {
+                json!({ "text": "MCP Not Registered", "tone": "warn" })
+            }
+        } else {
+            json!({ "text": "MCP Unchecked", "tone": "accent" })
+        };
+
         let mut cli_blocks: Vec<Value> = Vec::new();
         let mut cli_facts: Vec<Value> = Vec::new();
         if let Some(probe) = &guard.cli_probe {
             cli_facts
                 .push(json!({ "label": "Detected Executable", "value": probe.executable_path }));
             cli_facts.push(json!({ "label": "CLI Version", "value": probe.version }));
+        }
+        if let Some(mcp_st) = &guard.cli_mcp_status {
+            cli_facts.push(json!({
+                "label": "MCP Registration & Permissions",
+                "value": mcp_st.summary
+            }));
+        }
+        if let Some(err) = &guard.cli_mcp_error {
+            cli_facts.push(json!({ "label": "Last MCP Setup Error", "value": err }));
         }
         if let Some(err) = &guard.cli_probe_error {
             cli_facts.push(json!({ "label": "Last Verification Error", "value": err }));
@@ -1292,6 +1315,11 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                     "label": "Detect CLI & Fetch Models",
                     "icon": "search",
                     "style": "primary"
+                },
+                {
+                    "id": "register_cli_mcp",
+                    "label": "Auto-Register MCP & Permissions",
+                    "icon": "shield-check"
                 },
                 {
                     "id": "reset_agy_session",
@@ -1333,6 +1361,11 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
             }));
         }
 
+        let provider_options: Vec<Value> = CliProvider::ALL
+            .iter()
+            .map(|p| json!({ "value": p.as_str(), "label": p.label() }))
+            .collect();
+
         cli_blocks.push(json!({
             "form": {
                 "id": "cli_settings_form",
@@ -1344,10 +1377,8 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                             "id": "cli_provider",
                             "label": "CLI Agent Provider",
                             "value": cfg.cli_provider.as_str(),
-                            "options": [
-                                { "value": "antigravity", "label": CliProvider::Antigravity.label() }
-                            ],
-                            "help": "Extensible CLI adapter slot (Antigravity CLI currently supported)."
+                            "options": provider_options,
+                            "help": "Choose your installed CLI agent (Antigravity, Claude Code, Codex, or Gemini CLI). Save after switching, then click Detect CLI & Auto-Register MCP."
                         }
                     },
                     {
@@ -1355,8 +1386,8 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                             "id": "agy_cli_path",
                             "label": "CLI Executable Path",
                             "value": cfg.agy_cli_path,
-                            "placeholder": "agy (auto-filled when you click Detect CLI)",
-                            "help": "Auto-detects PATH and default Windows/Unix install folders when verified."
+                            "placeholder": format!("{} (auto-filled when you click Detect CLI)", cfg.cli_provider.default_executable()),
+                            "help": "Auto-detects PATH and standard Windows/Unix install folders when verified."
                         }
                     },
                     {
@@ -1365,7 +1396,7 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                             "label": "CLI Model",
                             "value": cfg.agy_model,
                             "options": cli_model_options,
-                            "help": "Click 'Detect CLI & Fetch Models' above to populate all available models. Fast low-effort models minimize radio latency."
+                            "help": "Click 'Detect CLI & Fetch Models' above to populate available models. Fast low-effort models minimize radio latency."
                         }
                     },
                     {
@@ -1387,15 +1418,15 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                             "label": "MCP Server ID",
                             "value": cfg.agy_mcp_server_name,
                             "placeholder": "f1-25-ai-engineer",
-                            "help": "Must match the server name in ~/.gemini/config/mcp_config.json."
+                            "help": format!("Config target: {}. Use 'Auto-Register MCP & Permissions' above to set up automatically.", cfg.cli_provider.mcp_config_hint())
                         }
                     },
                     {
                         "toggle": {
                             "id": "agy_skip_permissions",
-                            "label": "CLI --dangerously-skip-permissions",
+                            "label": "CLI Skip Permissions / YOLO Mode",
                             "value": cfg.agy_skip_permissions,
-                            "help": "Off by default (recommended: allow mcp(f1-25-ai-engineer/*) in ~/.gemini/antigravity-cli/settings.json instead)."
+                            "help": "Off by default (recommended: use 'Auto-Register MCP & Permissions' above for scoped MCP-only allow rules)."
                         }
                     }
                 ]
@@ -1405,7 +1436,7 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         cards.push(json!({
             "card": {
                 "title": format!("CLI Agent Settings ({})", cfg.cli_provider.label()),
-                "pills": [cli_pill],
+                "pills": [cli_pill, mcp_pill],
                 "blocks": cli_blocks
             }
         }));
@@ -1585,7 +1616,8 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
             "options": [
                 { "value": "windows_native", "label": "Windows Built-in Speech (Free, Offline)" },
                 { "value": "openai_compatible", "label": "OpenAI-Compatible STT API (SiliconFlow / Groq / Whisper)" },
-                { "value": "whisper_cli", "label": "Local whisper-cli.exe" }
+                { "value": "whisper_cli", "label": "Local whisper-cli.exe" },
+                { "value": "native_multimodal_audio", "label": "Native Multimodal Audio Passthrough (API Only · Skip STT)" }
             ],
             "help": "Used when you press F1 25's Talk button. Save after switching to show matching backend options."
         }
@@ -1593,6 +1625,21 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
 
     match cfg.stt_provider {
         SttProvider::WindowsNative => {}
+        SttProvider::NativeMultimodalAudio => {
+            let mode_note = if !cfg.engineer_mode.uses_llm() {
+                "Warning: Current Engineer Mode is not an LLM API mode. Switch Engineer Mode to DeepSeek / OpenAI-Compatible API (or Both) to use Native Multimodal Audio."
+            } else if cfg.llm_model.to_ascii_lowercase().contains("deepseek") {
+                "Note: DeepSeek text models do not accept input_audio. Point LLM API Base URL + Model to an audio-capable OpenAI-compatible model (e.g. Gemini 2.5 Flash, GPT-4o Audio, Qwen-Omni)."
+            } else {
+                "Skips STT: sends 16 kHz WAV directly via OpenAI-compatible input_audio after local silence/energy filtering, and asks the model to return heard_transcript."
+            };
+            voice_blocks.push(json!({
+                "facts": [{
+                    "label": "Native Multimodal Audio Mode",
+                    "value": mode_note
+                }]
+            }));
+        }
         SttProvider::OpenaiCompatible => {
             voice_fields.push(json!({
                 "text": {
@@ -1944,17 +1991,27 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
     ];
     if cfg.engineer_mode.uses_agy_cli() || agy.conversation_id.is_some() {
+        status_facts.push(json!({
+            "label": "Active CLI Provider",
+            "value": cfg.cli_provider.label()
+        }));
         if let Some(cid) = &agy.conversation_id {
             status_facts.push(json!({
-                "label": "Antigravity CLI Session (Post-Race Resume)",
-                "value": format!("agy --conversation {cid}")
+                "label": "CLI Session (Post-Race Resume)",
+                "value": cfg.cli_provider.resume_command_hint(cid)
             }));
         }
         if let Some(ver) = &agy.last_cli_version {
-            status_facts.push(json!({ "label": "Detected `agy` CLI", "value": ver }));
+            status_facts.push(json!({
+                "label": format!("Detected `{}` CLI", cfg.cli_provider.default_executable()),
+                "value": ver
+            }));
         }
         if let Some(err) = &agy.last_error {
-            status_facts.push(json!({ "label": "Antigravity CLI Last Error", "value": err }));
+            status_facts.push(json!({
+                "label": format!("{} Last Error", cfg.cli_provider.label()),
+                "value": err
+            }));
         }
     }
     if let Some(hb) = &guard.radio_hub.dll_heartbeat {
@@ -1988,18 +2045,19 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         status_facts.push(json!({ "label": "Last Mic / STT Error", "value": stt_err }));
     }
 
+    let cli_exe = cfg.cli_provider.default_executable();
     let status_card = json!({
         "card": {
-            "title": "In-Game Voice Radio & AI Engineer (Antigravity CLI / DeepSeek / MCP)",
+            "title": "In-Game Voice Radio & AI Engineer (CLI Agents / DeepSeek / MCP)",
             "pills": [dll_pill, llm_pill],
             "blocks": [
                 { "facts": status_facts },
                 {
                     "buttons": [
                         { "id": "test_mic_stt", "label": "Test Mic & STT (3s)", "icon": "activity" },
-                        { "id": "test_agy_cli", "label": "Test `agy` CLI", "icon": "play" },
-                        { "id": "reset_agy_session", "label": "Reset `agy` Race Session", "icon": "refresh" },
-                        { "id": "write_mcp_config", "label": "Generate MCP & `agy` Setup Guide", "icon": "save" }
+                        { "id": "test_agy_cli", "label": format!("Test `{cli_exe}` CLI"), "icon": "play" },
+                        { "id": "reset_agy_session", "label": format!("Reset `{cli_exe}` Race Session"), "icon": "refresh" },
+                        { "id": "write_mcp_config", "label": "Generate MCP & CLI Setup Guide", "icon": "save" }
                     ]
                 },
                 {
@@ -2215,6 +2273,12 @@ fn apply_ai_voice_settings_submit(
         cfg.tts_voice = s.to_string();
     }
 
+    if cfg.cli_provider != prev_cli_provider {
+        if cfg.agy_cli_path.trim() == prev_cli_path.trim() {
+            cfg.agy_cli_path = cfg.cli_provider.default_executable().to_string();
+        }
+        cfg.agy_model.clear();
+    }
     cfg.sanitize();
     let cli_changed = cfg.cli_provider != prev_cli_provider || cfg.agy_cli_path != prev_cli_path;
     let api_base_changed = cfg.llm_base_url != prev_llm_base;
@@ -2223,6 +2287,14 @@ fn apply_ai_voice_settings_submit(
     if cli_changed {
         guard.cli_probe = None;
         guard.cli_probe_error = None;
+        guard.cli_mcp_error = None;
+    }
+    if cfg_clone.engineer_mode.uses_agy_cli() {
+        guard.cli_mcp_status = Some(check_cli_mcp_status(
+            cfg_clone.cli_provider,
+            &cfg_clone.agy_mcp_server_name,
+            cfg_clone.mcp_http_port,
+        ));
     }
     if api_base_changed {
         guard.api_verify = None;
@@ -2467,10 +2539,16 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
             }))
         }
         "verify_cli_models" | "test_agy_cli" => {
-            let (provider, cli_path) = {
+            let (provider, cli_path, mcp_server_name, mcp_port) = {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                (guard.config.cli_provider, guard.config.agy_cli_path.clone())
+                (
+                    guard.config.cli_provider,
+                    guard.config.agy_cli_path.clone(),
+                    guard.config.agy_mcp_server_name.clone(),
+                    guard.config.mcp_http_port,
+                )
             };
+            let mcp_status = check_cli_mcp_status(provider, &mcp_server_name, mcp_port);
             match probe_cli_and_models(provider, &cli_path) {
                 Ok(res) => {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2487,12 +2565,15 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
                     let model_count = res.models.len();
                     let exe = res.executable_path.clone();
                     let ver = res.version.clone();
+                    let mcp_summary = mcp_status.summary.clone();
                     guard.cli_probe = Some(res);
                     guard.cli_probe_error = None;
+                    guard.cli_mcp_status = Some(mcp_status);
+                    guard.cli_mcp_error = None;
                     guard.bump_ui_version();
                     Ok(json!({
                         "notice": format!(
-                            "{} verified ({ver}) at {exe} — loaded {model_count} model(s).",
+                            "{} verified ({ver}) at {exe} — loaded {model_count} model(s). MCP: {mcp_summary}",
                             provider.label()
                         )
                     }))
@@ -2501,7 +2582,41 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     guard.cli_probe = None;
                     guard.cli_probe_error = Some(err.clone());
+                    guard.cli_mcp_status = Some(mcp_status);
                     guard.radio_hub.agy_status.last_error = Some(err.clone());
+                    guard.bump_ui_version();
+                    Err(err)
+                }
+            }
+        }
+        "register_cli_mcp" => {
+            let (provider, cli_path, mcp_server_name, mcp_port) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.cli_provider,
+                    guard.config.agy_cli_path.clone(),
+                    guard.config.agy_mcp_server_name.clone(),
+                    guard.config.mcp_http_port,
+                )
+            };
+            match register_cli_mcp_and_permissions(provider, &cli_path, &mcp_server_name, mcp_port)
+            {
+                Ok(status) => {
+                    let notice = format!(
+                        "{} MCP configured: {} ({})",
+                        provider.label(),
+                        status.summary,
+                        status.config_files.join(", ")
+                    );
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cli_mcp_status = Some(status);
+                    guard.cli_mcp_error = None;
+                    guard.bump_ui_version();
+                    Ok(json!({ "notice": notice }))
+                }
+                Err(err) => {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cli_mcp_error = Some(err.clone());
                     guard.bump_ui_version();
                     Err(err)
                 }

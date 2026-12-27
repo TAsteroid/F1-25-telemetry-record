@@ -4,10 +4,14 @@ use serde_json::json;
 use crate::command_bridge::{CarSetupPatch, PitStrategyPatch};
 use crate::config::AddonConfig;
 use crate::tracker::SummaryExport;
+use crate::voice_io::base64_encode;
 
 /// Structured engineering response parsed from DeepSeek / OpenAI-compatible chat completion.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineerLlmReply {
+    /// Optional brief verbatim transcript of driver audio when using native multimodal `input_audio`.
+    #[serde(default)]
+    pub heard_transcript: String,
     /// Concise pit-wall radio message (<= 240 UTF-8 bytes, spoken back to driver over team radio).
     pub radio_reply: String,
     /// Optional detailed corner/strategy analysis shown in Swofty Launcher UI.
@@ -27,24 +31,16 @@ pub struct EngineerLlmReply {
     pub run_game_commands: Vec<String>,
 }
 
-/// Query DeepSeek (or any OpenAI-compatible Chat Completions endpoint) with the driver's question,
-/// active telemetry summary, compact hotlap trace excerpt, and live F1 25 voice commands.
-pub fn query_engineer_llm(
+/// Build the OpenAI-compatible `/chat/completions` JSON request body (text-only OR multimodal `input_audio`).
+pub fn build_engineer_chat_body(
     config: &AddonConfig,
     driver_question: &str,
     summary: &SummaryExport,
     hotlap_csv: Option<&str>,
     available_voice_commands: &[String],
     allow_mfd_actions: bool,
-) -> Result<EngineerLlmReply, String> {
-    if config.llm_api_key.is_empty() {
-        return Err("LLM API key is not configured in Settings.".to_string());
-    }
-
-    let endpoint = format!(
-        "{}/chat/completions",
-        config.llm_base_url.trim_end_matches('/')
-    );
+    audio_wav: Option<&[u8]>,
+) -> serde_json::Value {
     let summary_json = serde_json::to_string(summary).unwrap_or_else(|_| "{}".to_string());
     let trace_excerpt = compact_hotlap_for_prompt(hotlap_csv);
     let voice_cmds_str = if available_voice_commands.is_empty() {
@@ -66,6 +62,12 @@ pub fn query_engineer_llm(
         "ADVISORY ONLY MODE: Do NOT trigger Box, MFD, or pit-stop execution. Set car_setup_patch: null, pit_strategy_patch: null, and run_game_commands: []. Convey recommendations verbally in radio_reply and detailed_notes only."
     };
 
+    let audio_schema_field = if audio_wav.is_some() {
+        "  \"heard_transcript\": \"brief verbatim transcript of what the driver spoke in the attached WAV audio\",\n"
+    } else {
+        ""
+    };
+
     let system_prompt = format!(
         concat!(
             "You are an expert F1 25 / F1 26 Formula 1 Race Engineer on the pit wall. ",
@@ -79,6 +81,7 @@ pub fn query_engineer_llm(
             "{style_instruction}\n",
             "Return ONLY a single valid JSON object (no markdown fences) with this schema:\n",
             "{{\n",
+            "{audio_schema_field}",
             "  \"radio_reply\": \"spoken team radio reply following the requested style & length above (no newlines; in-game subtitle auto-truncates to 240 UTF-8 bytes)\",\n",
             "  \"detailed_notes\": \"concise multi-point technical breakdown\",\n",
             "  \"car_setup_patch\": null or partial object with any of: front_wing(0-50), rear_wing(0-50), on_throttle_diff_pct(10-100), off_throttle_diff_pct(10-100), front_camber(-4.5..0), rear_camber(-3..0), front_toe(-0.5..0.5), rear_toe(-0.5..0.5), front_suspension(1-41), rear_suspension(1-41), front_anti_roll_bar(1-41), rear_anti_roll_bar(1-41), front_ride_height(1-60), rear_ride_height(1-60), brake_pressure_pct(80-100), brake_bias_pct(50-70), engine_braking_pct(50-100), tyre_pressure_psi({{rl,rr,fl,fr}} 18-32),\n",
@@ -87,27 +90,92 @@ pub fn query_engineer_llm(
             "}}"
         ),
         action_instruction = action_instruction,
-        style_instruction = style_instruction
+        style_instruction = style_instruction,
+        audio_schema_field = audio_schema_field,
     );
 
-    let user_prompt = format!(
-        "Driver radio message: {driver_question}\n\n=== Active F1 25 voice commands ===\n{voice_cmds_str}\n\n=== summary.json ===\n{summary_json}\n\n=== hotlap.csv (sampled) ===\n{trace_excerpt}"
-    );
+    let user_content = if let Some(wav) = audio_wav {
+        let b64 = base64_encode(wav);
+        let text_context = format!(
+            "Listen carefully to the attached driver team-radio WAV audio clip, transcribe what the driver asked into `heard_transcript`, and answer as their race engineer.\n\n=== Active F1 25 voice commands ===\n{voice_cmds_str}\n\n=== summary.json ===\n{summary_json}\n\n=== hotlap.csv (sampled) ===\n{trace_excerpt}"
+        );
+        json!([
+            { "type": "text", "text": text_context },
+            { "type": "input_audio", "input_audio": { "data": b64, "format": "wav" } }
+        ])
+    } else {
+        let user_prompt = format!(
+            "Driver radio message: {driver_question}\n\n=== Active F1 25 voice commands ===\n{voice_cmds_str}\n\n=== summary.json ===\n{summary_json}\n\n=== hotlap.csv (sampled) ===\n{trace_excerpt}"
+        );
+        json!(user_prompt)
+    };
 
     let mut body = json!({
         "model": config.llm_model,
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": user_prompt }
+            { "role": "user", "content": user_content }
         ],
         "temperature": 0.2
     });
-    // DeepSeek chat models support JSON object mode; deepseek-reasoner does not allow temperature/json_object in some versions.
-    if !config.llm_model.contains("reasoner") {
-        body["response_format"] = json!({ "type": "json_object" });
-    } else {
+    // DeepSeek chat & Gemini support JSON object mode; deepseek-reasoner and some audio-preview models reject it.
+    let lower_model = config.llm_model.to_ascii_lowercase();
+    if lower_model.contains("reasoner") {
         body.as_object_mut().unwrap().remove("temperature");
+    } else if audio_wav.is_none() || !lower_model.contains("audio") {
+        body["response_format"] = json!({ "type": "json_object" });
     }
+    body
+}
+
+/// Query DeepSeek (or any OpenAI-compatible Chat Completions endpoint) with the driver's question,
+/// active telemetry summary, compact hotlap trace excerpt, and live F1 25 voice commands.
+pub fn query_engineer_llm(
+    config: &AddonConfig,
+    driver_question: &str,
+    summary: &SummaryExport,
+    hotlap_csv: Option<&str>,
+    available_voice_commands: &[String],
+    allow_mfd_actions: bool,
+) -> Result<EngineerLlmReply, String> {
+    query_engineer_llm_with_audio(
+        config,
+        driver_question,
+        summary,
+        hotlap_csv,
+        available_voice_commands,
+        allow_mfd_actions,
+        None,
+    )
+}
+
+/// Query an OpenAI-compatible Chat Completions endpoint with either text or raw native multimodal WAV audio.
+pub fn query_engineer_llm_with_audio(
+    config: &AddonConfig,
+    driver_question: &str,
+    summary: &SummaryExport,
+    hotlap_csv: Option<&str>,
+    available_voice_commands: &[String],
+    allow_mfd_actions: bool,
+    audio_wav: Option<&[u8]>,
+) -> Result<EngineerLlmReply, String> {
+    if config.llm_api_key.is_empty() {
+        return Err("LLM API key is not configured in Settings.".to_string());
+    }
+
+    let endpoint = format!(
+        "{}/chat/completions",
+        config.llm_base_url.trim_end_matches('/')
+    );
+    let body = build_engineer_chat_body(
+        config,
+        driver_question,
+        summary,
+        hotlap_csv,
+        available_voice_commands,
+        allow_mfd_actions,
+        audio_wav,
+    );
 
     let resp = ureq::post(&endpoint)
         .timeout(std::time::Duration::from_secs(45))
@@ -150,6 +218,7 @@ pub fn parse_llm_reply_json(raw: &str) -> Result<EngineerLlmReply, String> {
 
     // Final graceful fallback: treat raw text as spoken radio reply.
     Ok(EngineerLlmReply {
+        heard_transcript: String::new(),
         radio_reply: trimmed.chars().take(120).collect(),
         detailed_notes: trimmed.to_string(),
         car_setup_patch: None,
