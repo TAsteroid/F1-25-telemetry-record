@@ -438,6 +438,14 @@ pub struct AddonConfig {
     pub auto_strategy_weather_lead_min: u8,
     /// Allow auto-strategy briefings to execute live MFD/pit/Box actions (`false` = advisory only).
     pub auto_strategy_allow_mfd_actions: bool,
+
+    // --- v0.6.0 Engineer Persona Manager & Persona-Scoped Race Memory ---
+    /// Active engineer persona directory slug under `<export_dir>/personas/<id>/` (default: `"default"`).
+    pub active_persona_id: String,
+    /// Enable persona-scoped local Markdown race memory and on-demand `race_memory` retrieval.
+    pub race_memory_enabled: bool,
+    /// Automatically record session summaries, pit/MFD actions, and radio exchanges to Markdown.
+    pub race_memory_auto_capture: bool,
 }
 
 impl Default for AddonConfig {
@@ -497,6 +505,10 @@ impl Default for AddonConfig {
             auto_strategy_on_weather: true,
             auto_strategy_weather_lead_min: 10,
             auto_strategy_allow_mfd_actions: false,
+
+            active_persona_id: crate::memory::DEFAULT_PERSONA_ID.to_string(),
+            race_memory_enabled: true,
+            race_memory_auto_capture: true,
         }
     }
 }
@@ -566,7 +578,7 @@ impl AddonConfig {
             .engineer_custom_style_prompt
             .trim()
             .chars()
-            .take(600)
+            .take(crate::memory::MAX_CUSTOM_PERSONA_CHARS)
             .collect();
         self.stt_base_url = self.stt_base_url.trim().trim_end_matches('/').to_string();
         self.stt_api_key = self.stt_api_key.trim().to_string();
@@ -604,11 +616,41 @@ impl AddonConfig {
         self.auto_strategy_damage_debounce_s = self.auto_strategy_damage_debounce_s.min(15);
         self.auto_strategy_final_laps_count = self.auto_strategy_final_laps_count.clamp(1, 20);
         self.auto_strategy_weather_lead_min = self.auto_strategy_weather_lead_min.min(30);
+
+        let trimmed_persona = self.active_persona_id.trim();
+        if !crate::memory::is_valid_persona_id(trimmed_persona) {
+            self.active_persona_id = crate::memory::DEFAULT_PERSONA_ID.to_string();
+        } else {
+            self.active_persona_id = trimmed_persona.to_string();
+        }
     }
 
     /// Build a unified style & length instruction shared by `agy` CLI, DeepSeek/OpenAI API, and MCP clients.
     pub fn engineer_style_instruction(&self) -> String {
-        let custom = self.engineer_custom_style_prompt.trim();
+        self.engineer_style_instruction_with_persona(None)
+    }
+
+    /// Build a unified style & persona instruction, preferring imported `persona.md` text when present
+    /// and optionally appending any short inline custom note from Settings (capped at 8,000 chars).
+    pub fn engineer_style_instruction_with_persona(&self, persona_md_text: Option<&str>) -> String {
+        let md = persona_md_text.map(str::trim).unwrap_or_default();
+        let inline = self.engineer_custom_style_prompt.trim();
+        let combined_custom: String = match (md.is_empty(), inline.is_empty()) {
+            (false, false) if md != inline => format!("{md}\n\n{inline}")
+                .chars()
+                .take(crate::memory::MAX_CUSTOM_PERSONA_CHARS)
+                .collect(),
+            (false, _) => md
+                .chars()
+                .take(crate::memory::MAX_CUSTOM_PERSONA_CHARS)
+                .collect(),
+            (true, false) => inline
+                .chars()
+                .take(crate::memory::MAX_CUSTOM_PERSONA_CHARS)
+                .collect(),
+            (true, true) => String::new(),
+        };
+        let custom = combined_custom.trim();
         let is_en = self.engineer_language == "en";
         let effective_style = match self.engineer_style {
             EngineerStyle::Custom if custom.is_empty() => EngineerStyle::Technical,
@@ -620,25 +662,41 @@ impl AddonConfig {
                 EngineerStyle::Terse => "Respond in ultra-concise English F1 pit-wall radio style (~10-25 words, <= 120 chars, no newlines): essential status and immediate action only.".to_string(),
                 EngineerStyle::Technical => "Respond in technical English F1 race-engineer radio style (~25-45 words, <= 240 chars, no newlines): give the required action plus brief telemetry reasoning (tyre temps/hot PSI/wear, ERS net energy, spare sets, or rival pace).".to_string(),
                 EngineerStyle::Friendly => "Respond in a warm, encouraging, conversational English F1 race-engineer style (~35-60 words, <= 320 chars, no newlines, under 25s spoken): include supportive coaching, context, and clear pacing guidance.".to_string(),
-                EngineerStyle::Custom => format!("Respond in English F1 team radio style (no newlines, under 25s spoken) following this custom persona: {custom}"),
+                EngineerStyle::Custom => format!("Respond in English F1 team radio style (no newlines, under 25s spoken) following this custom persona:\n{custom}"),
             }
         } else {
             match effective_style {
                 EngineerStyle::Terse => "请用最干练简短的中文 F1 比赛工程师电台口吻回复（约 20-45 汉字，禁止换行）：只报最关键的现况与车手现在需要执行的动作，不废话。".to_string(),
                 EngineerStyle::Technical => "请用偏技术型的中文 F1 比赛工程师电台口吻回复（约 60-110 汉字，禁止换行）：给出明确操作，并简要附上遥测依据（如胎温/热胎压/磨耗、ERS 净能耗、备胎寿命或对手圈速差）。".to_string(),
                 EngineerStyle::Friendly => "请用亲和、鼓励且自然健谈的中文 F1 比赛工程师口吻回复（约 80-150 汉字，禁止换行，控制在 25 秒口播内）：多一些局势解读、情绪鼓励和节奏提醒，像真实车队搭档一样沟通。".to_string(),
-                EngineerStyle::Custom => format!("请用中文 F1 车队电台口吻回复（禁止换行，控制在 25 秒口播内），严格遵循以下自定义风格/人设：{custom}"),
+                EngineerStyle::Custom => format!("请用中文 F1 车队电台口吻回复（禁止换行，控制在 25 秒口播内），严格遵循以下自定义风格/人设：\n{custom}"),
             }
         };
 
         if effective_style != EngineerStyle::Custom && !custom.is_empty() {
             if is_en {
-                base.push_str(&format!(" Additional style/persona notes: {custom}"));
+                base.push_str(&format!("\nAdditional style/persona notes:\n{custom}"));
             } else {
-                base.push_str(&format!(" 额外风格/人设要求：{custom}"));
+                base.push_str(&format!("\n额外风格/人设要求：\n{custom}"));
             }
         }
         base
+    }
+
+    /// Short 1-line style continuation reminder used on subsequent turns of a warm CLI session
+    /// so long persona cards (up to 8,000 chars) are not re-sent on every radio call.
+    pub fn short_style_continuation_reminder(&self, persona_display_name: &str) -> String {
+        if self.engineer_language == "en" {
+            format!(
+                "Continue speaking in English F1 team radio style (no newlines, under 25s spoken) strictly maintaining your active persona ({persona_display_name}, style={}) from earlier in this session.",
+                self.engineer_style.as_str()
+            )
+        } else {
+            format!(
+                "请继续保持本会话开头设定的中文 F1 赛道工程师角色卡（{persona_display_name}，风格={}，禁止换行，控制在 25 秒口播内）回复电台。",
+                self.engineer_style.as_str()
+            )
+        }
     }
 
     /// Resolve the active export root directory (custom path if set, else `<data_dir>/exports`).
@@ -653,5 +711,10 @@ impl AddonConfig {
     /// Directory containing `pending_setup.json`, `command_queue.json`, and `command_status.json`.
     pub fn commands_dir(&self, data_dir: &Path) -> PathBuf {
         self.effective_export_dir(data_dir).join("commands")
+    }
+
+    /// Directory containing engineer personas and per-persona isolated memory spaces (`<export_dir>/personas/`).
+    pub fn personas_dir(&self, data_dir: &Path) -> PathBuf {
+        crate::memory::personas_root(&self.effective_export_dir(data_dir))
     }
 }

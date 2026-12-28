@@ -303,7 +303,8 @@ pub fn tools_list_payload() -> Value {
                     "required": ["radio_reply"],
                     "additionalProperties": false
                 }
-            }
+            },
+            crate::memory::race_memory_tool_schema()
         ]
     })
 }
@@ -333,6 +334,12 @@ pub fn resources_list_payload() -> Value {
                 "uri": "f1://radio/requests",
                 "name": "In-Game Driver Radio Requests",
                 "description": "Spoken voice radio and MFD requests sent by the driver from inside F1 25.",
+                "mimeType": "application/json"
+            },
+            {
+                "uri": "f1://memory/index",
+                "name": "Active Persona Race Memory Index",
+                "description": "Directory index and entry counts for the active engineer persona's isolated local Markdown memory space.",
                 "mimeType": "application/json"
             }
         ]
@@ -643,13 +650,25 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 .iter()
                 .filter(|r| !only_pending || r.status == RadioRequestStatus::PendingMcp)
                 .collect();
+            let export_root = guard.config.effective_export_dir(&guard.data_dir);
+            let loaded_persona = crate::memory::load_active_persona_text(
+                &export_root,
+                &guard.config.active_persona_id,
+                &guard.config.engineer_custom_style_prompt,
+            );
+            let style_instruction = guard
+                .config
+                .engineer_style_instruction_with_persona(loaded_persona.from_file.then_some(loaded_persona.text.as_str()));
             let text = serde_json::to_string_pretty(&json!({
                 "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                 "engineer_mode": guard.config.engineer_mode.as_str(),
                 "engineer_language": guard.config.engineer_language,
                 "engineer_style": guard.config.engineer_style.as_str(),
+                "active_persona_id": guard.config.active_persona_id,
+                "active_persona_name": loaded_persona.display_name,
                 "engineer_custom_style_prompt": guard.config.engineer_custom_style_prompt,
-                "style_instruction": guard.config.engineer_style_instruction(),
+                "style_instruction": style_instruction,
+                "race_memory_enabled": guard.config.race_memory_enabled,
                 "pending_count": guard.radio_hub.pending_count(),
                 "available_voice_commands": guard.radio_hub.available_voice_commands(),
                 "requests": items
@@ -733,6 +752,52 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 "content": [{ "type": "text", "text": text }],
                 "isError": false
             }))
+        }
+        "race_memory" => {
+            let (enabled, export_root, persona_id, current_track, is_en) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let track = guard
+                    .tracker
+                    .session
+                    .as_ref()
+                    .map(|_| guard.tracker.current_track_display());
+                (
+                    guard.config.race_memory_enabled,
+                    guard.config.effective_export_dir(&guard.data_dir),
+                    guard.config.active_persona_id.clone(),
+                    track,
+                    guard.config.engineer_language == "en",
+                )
+            };
+            if !enabled {
+                return Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": "Race memory is currently disabled in Settings (race_memory_enabled=false)."
+                    }],
+                    "isError": true
+                }));
+            }
+            match crate::memory::execute_race_memory_tool(
+                &export_root,
+                &persona_id,
+                current_track.as_deref(),
+                &args,
+                is_en,
+            ) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).map_err(|e| (-32603, e.to_string()))?;
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }))
+                }
+                Err(err) => Ok(json!({
+                    "content": [{ "type": "text", "text": err }],
+                    "isError": true
+                })),
+            }
         }
         other => Err((-32602, format!("Unknown tool: {other}"))),
     }
@@ -845,6 +910,33 @@ fn handle_resource_read(
                 "requests": guard.radio_hub.requests
             }))
             .map_err(|e| (-32603, e.to_string()))?;
+            Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": text
+                }]
+            }))
+        }
+        "f1://memory/index" => {
+            let export_root = guard.config.effective_export_dir(&guard.data_dir);
+            let persona_id = guard.config.active_persona_id.clone();
+            let track = guard
+                .tracker
+                .session
+                .as_ref()
+                .map(|_| guard.tracker.current_track_display());
+            let is_en = guard.config.engineer_language == "en";
+            drop(guard);
+            let idx = crate::memory::execute_race_memory_tool(
+                &export_root,
+                &persona_id,
+                track.as_deref(),
+                &json!({ "action": "index" }),
+                is_en,
+            )
+            .map_err(|e| (-32603, e))?;
+            let text = serde_json::to_string_pretty(&idx).map_err(|e| (-32603, e.to_string()))?;
             Ok(json!({
                 "contents": [{
                     "uri": uri,
@@ -1035,6 +1127,24 @@ fn handle_offline_tool_call(
                 })),
             }
         }
+        "race_memory" => {
+            match crate::memory::execute_race_memory_tool(
+                dir,
+                crate::memory::DEFAULT_PERSONA_ID,
+                None,
+                &args,
+                false,
+            ) {
+                Ok(val) => {
+                    let text =
+                        serde_json::to_string_pretty(&val).map_err(|e| (-32603, e.to_string()))?;
+                    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": false }))
+                }
+                Err(err) => {
+                    Ok(json!({ "content": [{ "type": "text", "text": err }], "isError": true }))
+                }
+            }
+        }
         _ => Ok(json!({
             "content": [{
                 "type": "text",
@@ -1057,6 +1167,21 @@ fn handle_offline_resource_read(
         -32002,
         "Plugin offline and no --export-dir provided".to_string(),
     ))?;
+
+    if uri == "f1://memory/index" {
+        let idx = crate::memory::execute_race_memory_tool(
+            dir,
+            crate::memory::DEFAULT_PERSONA_ID,
+            None,
+            &json!({ "action": "index" }),
+            false,
+        )
+        .map_err(|e| (-32002, e))?;
+        let text = serde_json::to_string_pretty(&idx).map_err(|e| (-32603, e.to_string()))?;
+        return Ok(json!({
+            "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+        }));
+    }
 
     let (path, mime) = match uri {
         "f1://telemetry/summary" => (dir.join("latest").join("summary.json"), "application/json"),

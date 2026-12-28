@@ -260,6 +260,49 @@ impl UiController {
                         "notice": format!("Telemetry export folder updated to: {}", cfg.effective_export_dir(&data_dir).display())
                     }));
                 }
+            } else if id == "pick_persona_md" {
+                let paths: Vec<String> =
+                    serde_json::from_value(picked["paths"].clone()).unwrap_or_default();
+                if let Some(chosen) = paths.into_iter().next() {
+                    let (export_root, is_en) = {
+                        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            guard.config.effective_export_dir(&guard.data_dir),
+                            guard.config.engineer_language == "en",
+                        )
+                    };
+                    let imported = crate::memory::import_persona_markdown(
+                        &export_root,
+                        std::path::Path::new(chosen.trim()),
+                        is_en,
+                    )?;
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.config.active_persona_id = imported.id.clone();
+                    guard.config.engineer_style = EngineerStyle::Custom;
+                    guard.config.sanitize();
+                    let cfg = guard.config.clone();
+                    let data_dir = guard.data_dir.clone();
+                    cfg.save(&data_dir)?;
+                    guard.agy_bridge.reset_session(Arc::clone(state));
+                    guard.bump_ui_version();
+                    let trunc_note = if imported.truncated {
+                        format!(
+                            " (capped at {} / {} chars)",
+                            crate::memory::MAX_CUSTOM_PERSONA_CHARS,
+                            imported.raw_char_count
+                        )
+                    } else {
+                        format!(" ({} chars)", imported.raw_char_count)
+                    };
+                    return Ok(json!({
+                        "notice": format!(
+                            "Imported persona '{}' [{}]{trunc_note}, switched Reply Style to Custom, and initialized isolated memory space at {}.",
+                            imported.display_name,
+                            imported.id,
+                            imported.memory_dir.display()
+                        )
+                    }));
+                }
             }
             return Ok(json!("none"));
         }
@@ -267,6 +310,9 @@ impl UiController {
         if let Some(submit) = event.get("submit") {
             match submit["form"].as_str() {
                 Some("settings_form") => return apply_settings_submit(state, &submit["values"]),
+                Some("persona_memory_settings_form") => {
+                    return apply_persona_memory_settings_submit(state, &submit["values"]);
+                }
                 Some(
                     "ai_mode_settings_form"
                     | "cli_settings_form"
@@ -1274,10 +1320,10 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                         {
                             "text": {
                                 "id": "engineer_custom_style_prompt",
-                                "label": "Custom Style / Persona Prompt (Optional)",
+                                "label": "Custom Style / Persona Note (Optional)",
                                 "value": cfg.engineer_custom_style_prompt,
                                 "placeholder": "e.g. Call me Boss; always report gap to car ahead & tyre core temps.",
-                                "help": "Appended to presets, or used as the full style instruction in Custom mode (max 600 chars)."
+                                "help": "Appended to presets or persona.md, or used as the full style in Custom mode (max 8000 chars). For multi-line character cards, use Import Persona (.md) below."
                             }
                         }
                     ]
@@ -1286,7 +1332,183 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         }
     });
 
-    let mut cards = vec![folder_card, form, ai_mode_card];
+    let personas = crate::memory::list_personas(&effective_dir);
+    let active_persona = personas
+        .iter()
+        .find(|p| p.id == cfg.active_persona_id)
+        .or_else(|| personas.first());
+    let persona_options: Vec<Value> = personas
+        .iter()
+        .map(|p| {
+            let label = if p.id == crate::memory::DEFAULT_PERSONA_ID {
+                format!("{} (default)", p.display_name)
+            } else {
+                format!(
+                    "{} [{}] · {} mem",
+                    p.display_name, p.id, p.memory_stats.total_entries
+                )
+            };
+            json!({ "value": p.id, "label": label })
+        })
+        .collect();
+
+    let (persona_pill, persona_file_fact, memory_fact) = if let Some(ap) = active_persona {
+        let pill = if ap.truncated {
+            json!({
+                "text": format!("Truncated · {}/{} chars", ap.effective_char_count, crate::memory::MAX_CUSTOM_PERSONA_CHARS),
+                "tone": "warn",
+                "dot": true
+            })
+        } else if ap.has_persona_file {
+            json!({
+                "text": format!("{} · {} chars", ap.display_name, ap.effective_char_count),
+                "tone": "good",
+                "dot": true
+            })
+        } else {
+            json!({
+                "text": format!("{} (Built-in)", ap.display_name),
+                "tone": "accent"
+            })
+        };
+        let file_summary = if ap.has_persona_file {
+            format!(
+                "{} ({} / {} chars{})",
+                ap.persona_path.display(),
+                ap.effective_char_count,
+                crate::memory::MAX_CUSTOM_PERSONA_CHARS,
+                if ap.truncated {
+                    format!(", raw {} truncated", ap.raw_char_count)
+                } else {
+                    String::new()
+                }
+            )
+        } else {
+            format!(
+                "No persona.md yet — click Edit Persona (.md) to create template at {}",
+                ap.persona_path.display()
+            )
+        };
+        let mem_summary = format!(
+            "{} · Driver: {} · Tracks: {} ({} entries) · Weekends: {} ({} entries) · {}",
+            if cfg.race_memory_enabled {
+                "Enabled"
+            } else {
+                "Disabled"
+            },
+            ap.memory_stats.driver_notes,
+            ap.memory_stats.track_files,
+            ap.memory_stats.track_entries,
+            ap.memory_stats.weekend_files,
+            ap.memory_stats.weekend_entries,
+            ap.memory_dir.display()
+        );
+        (pill, file_summary, mem_summary)
+    } else {
+        (
+            json!({ "text": "Default Engineer", "tone": "accent" }),
+            "Default persona".to_string(),
+            "No memory entries yet".to_string(),
+        )
+    };
+
+    let mut persona_buttons = vec![
+        json!({
+            "id": "pick_persona_md",
+            "label": "Import Persona (.md)…",
+            "icon": "upload",
+            "style": "primary",
+            "kind": {
+                "pick": {
+                    "title": "Import Engineer Persona Markdown (.md / .txt)",
+                    "extensions": ["md", "markdown", "txt"],
+                    "folders": false,
+                    "multiple": false
+                }
+            }
+        }),
+        json!({
+            "id": "open_persona_file",
+            "label": "Edit Persona (.md)",
+            "icon": "pencil"
+        }),
+        json!({
+            "id": "open_persona_memory_dir",
+            "label": "Open Memory Folder",
+            "icon": "folder-open"
+        }),
+        json!({
+            "id": "reload_persona_md",
+            "label": "Reload Persona",
+            "icon": "refresh"
+        }),
+        json!({
+            "id": "archive_weekend_memory",
+            "label": "Archive Weekend Log",
+            "icon": "eraser"
+        }),
+    ];
+    if cfg.active_persona_id != crate::memory::DEFAULT_PERSONA_ID {
+        persona_buttons.push(json!({
+            "id": "delete_active_persona",
+            "label": "Delete Persona (Recycle Bin)",
+            "icon": "trash"
+        }));
+    }
+
+    let persona_memory_card = json!({
+        "card": {
+            "title": "Engineer Persona & Dedicated Memory Space",
+            "pill": persona_pill,
+            "blocks": [
+                {
+                    "facts": [
+                        { "label": "Active Persona Card", "value": persona_file_fact },
+                        { "label": "Persona Memory Space", "value": memory_fact }
+                    ]
+                },
+                {
+                    "form": {
+                        "id": "persona_memory_settings_form",
+                        "columns": 2,
+                        "apply": "Save Persona & Memory",
+                        "fields": [
+                            {
+                                "select": {
+                                    "id": "active_persona_id",
+                                    "label": "Active Engineer Persona",
+                                    "value": cfg.active_persona_id,
+                                    "options": persona_options,
+                                    "help": "Each persona has its own persona.md (max 8,000 chars) and isolated memory/ folder. Switching personas resets the active CLI thread."
+                                }
+                            },
+                            {
+                                "toggle": {
+                                    "id": "race_memory_enabled",
+                                    "label": "Enable On-Demand Race Memory",
+                                    "value": cfg.race_memory_enabled,
+                                    "help": "Exposes the `race_memory` tool to both CLI+MCP and API (Function Calling) so the engineer recalls past sessions, setups, and notes on demand."
+                                }
+                            },
+                            {
+                                "toggle": {
+                                    "id": "race_memory_auto_capture",
+                                    "label": "Auto-Record Session Summaries & Radio Logs",
+                                    "value": cfg.race_memory_auto_capture,
+                                    "help": "Automatically appends compact Markdown session summaries (0 LLM cost) and radio/MFD logs into the active persona's memory."
+                                }
+                            }
+                        ]
+                    }
+                },
+                {
+                    "buttons": persona_buttons
+                }
+            ]
+        }
+    });
+
+    let mut cards = vec![folder_card, form, ai_mode_card, persona_memory_card];
 
     // Conditional Card A: CLI Agent Settings (Antigravity / Claude Code / OpenAI Codex / Gemini CLI).
     if cfg.engineer_mode.uses_agy_cli() {
@@ -2063,13 +2285,31 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
         } else {
             cfg.tts_provider.as_str().to_string()
         };
+    let export_dir = cfg.effective_export_dir(&guard.data_dir);
+    let active_persona_loaded = crate::memory::load_active_persona_text(
+        &export_dir,
+        &cfg.active_persona_id,
+        &cfg.engineer_custom_style_prompt,
+    );
+    let active_mem_stats = crate::memory::collect_memory_stats(
+        &crate::memory::persona_memory_dir(&export_dir, &cfg.active_persona_id),
+    );
+    let persona_mem_fact = format!(
+        "{} [{}] · Memory {} ({} entries)",
+        active_persona_loaded.display_name,
+        cfg.active_persona_id,
+        if cfg.race_memory_enabled { "ON" } else { "OFF" },
+        active_mem_stats.total_entries
+    );
+
     let mut status_facts = vec![
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
+        json!({ "label": "Persona / Memory", "value": persona_mem_fact }),
         json!({ "label": "Reply Style / Voice", "value": format!("{} ({}) · rate {:+} · vol {}%", cfg.engineer_style.as_str(), cfg.engineer_language, cfg.tts_rate, cfg.tts_volume_pct) }),
         json!({ "label": "Auto Race Strategy", "value": format!("{auto_strat_summary} · Dmg Debounce {}s", cfg.auto_strategy_damage_debounce_s) }),
         json!({ "label": "STT / TTS", "value": format!("{} / {}", cfg.stt_provider.as_str(), tts_display) }),
         json!({ "label": "SSE Event Stream (Plan A)", "value": sse_url }),
-        json!({ "label": "MCP Radio & MFD Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio" }),
+        json!({ "label": "MCP Radio, MFD & Memory Tools", "value": "execute_mfd_command · get_radio_requests · reply_to_radio · race_memory" }),
     ];
     if cfg.engineer_mode.uses_agy_cli() || agy.conversation_id.is_some() {
         status_facts.push(json!({
@@ -2252,6 +2492,58 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
             }
         }),
     ]
+}
+
+fn apply_persona_memory_settings_submit(
+    state: &Arc<Mutex<AppState>>,
+    values: &Value,
+) -> Result<Value, String> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_persona = guard.config.active_persona_id.clone();
+
+    if let Some(s) = values["active_persona_id"].as_str() {
+        let trimmed = s.trim();
+        if crate::memory::is_valid_persona_id(trimmed) {
+            guard.config.active_persona_id = trimmed.to_string();
+        }
+    }
+    if let Some(b) = values["race_memory_enabled"].as_bool() {
+        guard.config.race_memory_enabled = b;
+    }
+    if let Some(b) = values["race_memory_auto_capture"].as_bool() {
+        guard.config.race_memory_auto_capture = b;
+    }
+
+    guard.config.sanitize();
+    let cfg = guard.config.clone();
+    let data_dir = guard.data_dir.clone();
+    let export_root = cfg.effective_export_dir(&data_dir);
+    let _ = crate::memory::ensure_persona_memory_space(
+        &export_root,
+        &cfg.active_persona_id,
+        cfg.engineer_language == "en",
+    );
+    cfg.save(&data_dir)?;
+
+    let switched = cfg.active_persona_id != prev_persona;
+    if switched {
+        guard.agy_bridge.reset_session(Arc::clone(state));
+    }
+    guard.bump_ui_version();
+
+    let notice = if switched {
+        format!(
+            "Switched active persona to [{}] (dedicated memory space active; CLI session reset).",
+            cfg.active_persona_id
+        )
+    } else {
+        format!(
+            "Saved persona & memory settings (persona={}, memory={}).",
+            cfg.active_persona_id,
+            if cfg.race_memory_enabled { "ON" } else { "OFF" }
+        )
+    };
+    Ok(json!({ "notice": notice }))
 }
 
 fn apply_ai_voice_settings_submit(
@@ -2545,6 +2837,112 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
             std::fs::create_dir_all(&export_dir)
                 .map_err(|e| format!("failed to create {}: {e}", export_dir.display()))?;
             Ok(json!({ "open": export_dir }))
+        }
+        "open_persona_file" => {
+            let (export_dir, persona_id, is_en) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.effective_export_dir(&guard.data_dir),
+                    guard.config.active_persona_id.clone(),
+                    guard.config.engineer_language == "en",
+                )
+            };
+            let path =
+                crate::memory::ensure_persona_file_for_edit(&export_dir, &persona_id, is_en)?;
+            {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.bump_ui_version();
+            }
+            Ok(json!({ "open": path }))
+        }
+        "open_persona_memory_dir" => {
+            let (export_dir, persona_id, is_en) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.effective_export_dir(&guard.data_dir),
+                    guard.config.active_persona_id.clone(),
+                    guard.config.engineer_language == "en",
+                )
+            };
+            let mem_dir =
+                crate::memory::ensure_persona_memory_space(&export_dir, &persona_id, is_en)?;
+            Ok(json!({ "open": mem_dir }))
+        }
+        "reload_persona_md" => {
+            let (export_dir, persona_id, fallback) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.effective_export_dir(&guard.data_dir),
+                    guard.config.active_persona_id.clone(),
+                    guard.config.engineer_custom_style_prompt.clone(),
+                )
+            };
+            let loaded =
+                crate::memory::load_active_persona_text(&export_dir, &persona_id, &fallback);
+            {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.agy_bridge.reset_session(Arc::clone(state));
+                guard.bump_ui_version();
+            }
+            let trunc = if loaded.truncated {
+                format!(
+                    " (truncated from {} to {} chars)",
+                    loaded.raw_char_count,
+                    crate::memory::MAX_CUSTOM_PERSONA_CHARS
+                )
+            } else {
+                format!(" ({} chars)", loaded.raw_char_count)
+            };
+            Ok(json!({
+                "notice": format!(
+                    "Reloaded persona '{}' [{}]{trunc}. CLI session reset so edits apply immediately.",
+                    loaded.display_name, loaded.id
+                )
+            }))
+        }
+        "archive_weekend_memory" => {
+            let (export_dir, persona_id) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.effective_export_dir(&guard.data_dir),
+                    guard.config.active_persona_id.clone(),
+                )
+            };
+            let count = crate::memory::archive_active_weekend(&export_dir, &persona_id, None)?;
+            {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.bump_ui_version();
+            }
+            Ok(json!({
+                "notice": if count > 0 {
+                    format!("Archived {count} weekend log file(s) for persona [{persona_id}] into memory/weekends/archive/.")
+                } else {
+                    format!("No active weekend log files to archive for persona [{persona_id}].")
+                }
+            }))
+        }
+        "delete_active_persona" => {
+            let (export_dir, persona_id) = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.config.effective_export_dir(&guard.data_dir),
+                    guard.config.active_persona_id.clone(),
+                )
+            };
+            crate::memory::delete_persona_to_recycle_bin(&export_dir, &persona_id)?;
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.config.active_persona_id = crate::memory::DEFAULT_PERSONA_ID.to_string();
+                guard.config.sanitize();
+                let cfg = guard.config.clone();
+                let data_dir = guard.data_dir.clone();
+                cfg.save(&data_dir)?;
+                guard.agy_bridge.reset_session(Arc::clone(state));
+                guard.bump_ui_version();
+            }
+            Ok(json!({
+                "notice": format!("Moved persona [{persona_id}] (and its memory folder) to Recycle Bin and switched back to default.")
+            }))
         }
         "clear_session" => {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());

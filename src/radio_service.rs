@@ -1,16 +1,117 @@
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use crate::agy_cli::build_agy_radio_prompt;
+use crate::agy_cli::build_agy_radio_prompt_with_context;
 use crate::command_bridge::{AiCommandRequest, CarSetupPatch, PitStrategyPatch, QueuedAiCommand};
-use crate::llm_client::{query_engineer_llm, query_engineer_llm_with_audio};
-use crate::protocol::types::is_race_session;
+use crate::llm_client::{MemoryQueryContext, query_engineer_llm_with_memory};
+use crate::memory::{
+    HotRadioTurn, MemoryNoteDraft, RadioMemoryEntry, append_durable_note, append_radio_exchange,
+    build_hot_memory_context, fnv1a64, load_active_persona_text,
+};
+use crate::protocol::types::{is_race_session, session_type_name};
 use crate::radio_hub::{
     LiveGameActions, OutboundRadioItem, RadioRequestRecord, RadioRequestStatus,
 };
 use crate::state::AppState;
 use crate::tracker::AutoStrategyTrigger;
 use crate::voice_io::synthesize_radio_wav;
+
+fn collect_recent_hot_turns(guard: &AppState) -> Vec<HotRadioTurn> {
+    guard
+        .radio_hub
+        .requests
+        .iter()
+        .filter(|r| r.status == RadioRequestStatus::Replied)
+        .filter_map(|r| {
+            let reply = r.radio_reply.as_ref()?;
+            if reply.trim().is_empty() {
+                return None;
+            }
+            Some(HotRadioTurn {
+                lap_num: r.lap_number,
+                source: r.source.clone(),
+                driver: r.prompt_text.clone(),
+                engineer: reply.clone(),
+            })
+        })
+        .collect()
+}
+
+fn summarize_live_actions(actions: &LiveGameActions) -> Option<String> {
+    if actions.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if actions.brake_bias_ratio > 0.0 {
+        parts.push(format!("BB={:.0}%", actions.brake_bias_ratio * 100.0));
+    }
+    if actions.diff_on_throttle_ratio > 0.0 {
+        parts.push(format!("DiffOn={:.0}%", actions.diff_on_throttle_ratio * 100.0));
+    }
+    if actions.diff_off_throttle_ratio > 0.0 {
+        parts.push(format!(
+            "DiffOff={:.0}%",
+            actions.diff_off_throttle_ratio * 100.0
+        ));
+    }
+    if !actions.fuel_mix.is_empty() {
+        parts.push(format!("Fuel={}", actions.fuel_mix));
+    }
+    if actions.pit_tyre_pressure_psi.iter().any(|&p| p > 0.0) {
+        parts.push(format!(
+            "PitPSI={:.1}/{:.1}/{:.1}/{:.1}",
+            actions.pit_tyre_pressure_psi[2],
+            actions.pit_tyre_pressure_psi[3],
+            actions.pit_tyre_pressure_psi[0],
+            actions.pit_tyre_pressure_psi[1]
+        ));
+    }
+    if !actions.voice_commands.is_empty() {
+        parts.push(format!("Cmds=[{}]", actions.voice_commands.join(",")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn maybe_persist_llm_memory_note(
+    cfg: &crate::config::AddonConfig,
+    export_root: &std::path::Path,
+    track: Option<&str>,
+    note_opt: Option<&MemoryNoteDraft>,
+) {
+    if !cfg.race_memory_enabled {
+        return;
+    }
+    let Some(note) = note_opt else {
+        return;
+    };
+    if note.text.trim().is_empty() {
+        return;
+    }
+    let target = if note.target.trim().is_empty() {
+        "track"
+    } else {
+        note.target.trim()
+    };
+    let track_name = note
+        .track
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(track);
+    let _ = append_durable_note(
+        export_root,
+        &cfg.active_persona_id,
+        target,
+        track_name,
+        &note.text,
+        &note.tags,
+        cfg.engineer_language == "en",
+    );
+}
 
 /// Submit an automated race-strategy briefing triggered by UDP race events.
 pub fn submit_auto_strategy_briefing(
@@ -185,14 +286,26 @@ pub fn submit_radio_question(
         should_call_agy,
         should_call_llm,
         cfg,
+        export_root,
         cache_dir,
         summary,
         hotlap_csv,
         player_idx,
         voice_cmds,
+        recent_turns,
+        session_track_opt,
+        session_type_str,
+        lap_num,
     ) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let track = guard.tracker.current_track_display();
+        let session_track_opt = guard.tracker.session.as_ref().map(|_| track.clone());
+        let session_type_str = guard
+            .tracker
+            .session
+            .as_ref()
+            .map(|s| session_type_name(s.session_type_id).to_string())
+            .unwrap_or_else(|| "Session".to_string());
         let lap_num = guard
             .tracker
             .latest_lap
@@ -207,6 +320,7 @@ pub fn submit_radio_question(
         } else {
             RadioRequestStatus::PendingMcp
         };
+        let recent_turns = collect_recent_hot_turns(&guard);
         let rec = guard.radio_hub.create_request(
             source,
             prompt_text.clone(),
@@ -215,6 +329,7 @@ pub fn submit_radio_question(
             initial_status,
         );
         let cfg = guard.config.clone();
+        let export_root = cfg.effective_export_dir(&guard.data_dir);
         let cache_dir = guard.cache_dir.clone();
         // Compute fresh P-2..P+2 rival & teammate time deltas right now on radio call.
         guard.tracker.refresh_race_position_now();
@@ -228,25 +343,84 @@ pub fn submit_radio_question(
             will_call_agy,
             will_call_llm,
             cfg,
+            export_root,
             cache_dir,
             summary,
             hotlap_csv,
             player_idx,
             voice_cmds,
+            recent_turns,
+            session_track_opt,
+            session_type_str,
+            lap_num,
         )
     };
 
     let allow_mfd = !source.starts_with("auto_strategy:") || cfg.auto_strategy_allow_mfd_actions;
+    let is_en = cfg.engineer_language == "en";
+    let loaded_persona = load_active_persona_text(
+        &export_root,
+        &cfg.active_persona_id,
+        &cfg.engineer_custom_style_prompt,
+    );
+    let full_style_instruction = cfg.engineer_style_instruction_with_persona(
+        loaded_persona
+            .from_file
+            .then_some(loaded_persona.text.as_str()),
+    );
+    let style_hash = fnv1a64(
+        format!(
+            "{}|{}|{}|{}",
+            cfg.active_persona_id,
+            cfg.engineer_language,
+            cfg.engineer_style.as_str(),
+            full_style_instruction
+        )
+        .as_bytes(),
+    );
+    let hot_memory_context = if cfg.race_memory_enabled {
+        Some(build_hot_memory_context(
+            &export_root,
+            &cfg.active_persona_id,
+            &loaded_persona.display_name,
+            session_track_opt.as_deref(),
+            &recent_turns,
+            is_en,
+        ))
+    } else {
+        None
+    };
 
     if should_call_agy {
-        let agy_prompt =
-            build_agy_radio_prompt(&cfg, &record.id, source, &prompt_text, &summary, allow_mfd);
+        let compact_style = cfg.short_style_continuation_reminder(&loaded_persona.display_name);
+        let full_prompt = build_agy_radio_prompt_with_context(
+            &cfg,
+            &record.id,
+            source,
+            &prompt_text,
+            &summary,
+            allow_mfd,
+            &full_style_instruction,
+            hot_memory_context.as_deref(),
+        );
+        let compact_prompt = build_agy_radio_prompt_with_context(
+            &cfg,
+            &record.id,
+            source,
+            &prompt_text,
+            &summary,
+            allow_mfd,
+            &compact_style,
+            hot_memory_context.as_deref(),
+        );
         let send_res = {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.agy_bridge.send_turn(
+            guard.agy_bridge.send_turn_with_dedup(
                 record.id.clone(),
                 source.to_string(),
-                agy_prompt,
+                full_prompt,
+                compact_prompt,
+                style_hash,
                 cfg,
                 Arc::clone(state),
             )
@@ -263,16 +437,27 @@ pub fn submit_radio_question(
         let st = Arc::clone(state);
         let req_id = record.id.clone();
         let question = prompt_text;
+        let source_owned = source.to_string();
+        let memory_ctx = MemoryQueryContext {
+            export_root: export_root.clone(),
+            persona_id: cfg.active_persona_id.clone(),
+            current_track: session_track_opt.clone(),
+            hot_memory_context,
+            resolved_style_instruction: Some(full_style_instruction),
+            enable_memory_tool: cfg.race_memory_enabled,
+        };
         let _ = thread::Builder::new()
             .name("f1-llm-engineer".to_string())
             .spawn(move || {
-                match query_engineer_llm(
+                match query_engineer_llm_with_memory(
                     &cfg,
                     &question,
                     &summary,
                     hotlap_csv.as_deref(),
                     &voice_cmds,
                     allow_mfd,
+                    None,
+                    Some(&memory_ctx),
                 ) {
                     Ok(reply) => {
                         let audio_wav = synthesize_radio_wav(&cfg, &cache_dir, &reply.radio_reply)
@@ -291,77 +476,114 @@ pub fn submit_radio_question(
                             extra_cmds.push(single);
                         }
 
-                        let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
-                        let dll_connected = guard.radio_hub.is_dll_connected();
-                        let current_setup = guard.tracker.car_setup.clone();
-                        let apply_mode = if allow_mfd {
-                            "next_garage_or_pit"
-                        } else {
-                            "manual"
-                        };
-                        let linked_cmd_id = if reply.car_setup_patch.is_some()
-                            || reply.pit_strategy_patch.is_some()
-                        {
-                            let cmd_req = AiCommandRequest {
-                                schema_version: 1,
-                                command_id: None,
-                                source: format!("llm:{}", cfg.llm_model),
-                                created_at_utc: None,
-                                apply_mode: apply_mode.to_string(),
-                                reason: reply.radio_reply.clone(),
-                                car_setup_patch: reply.car_setup_patch.clone(),
-                                pit_strategy_patch: reply.pit_strategy_patch.clone(),
-                            };
-                            let commands_dir = guard.config.commands_dir(&guard.data_dir);
-                            guard
-                                .command_bridge
-                                .submit_with_bridge_hint(
-                                    cmd_req,
-                                    current_setup.as_ref(),
-                                    &commands_dir,
-                                    dll_connected && allow_mfd,
-                                )
-                                .ok()
-                                .map(|c| c.command_id)
-                        } else {
-                            None
-                        };
+                        let reply_text_for_mem = reply.radio_reply.clone();
+                        let reply_note = reply.memory_note.clone();
 
-                        let is_race = guard
-                            .tracker
-                            .session
-                            .as_ref()
-                            .map(|s| is_race_session(s.session_type_id));
-                        let live_actions = if allow_mfd {
-                            let mut actions = LiveGameActions::from_patches(
-                                linked_cmd_id.as_deref(),
-                                reply.car_setup_patch.as_ref(),
-                                reply.pit_strategy_patch.as_ref(),
-                                current_setup.as_ref(),
-                                &extra_cmds,
-                                true,
-                            );
-                            let _ = actions.filter_for_session(is_race);
-                            actions
-                        } else {
-                            LiveGameActions::default()
-                        };
-
-                        guard.radio_hub.mark_replied(
-                            Some(&req_id),
-                            &format!("llm:{}", cfg.llm_model),
-                            reply.radio_reply,
-                            if reply.detailed_notes.is_empty() {
-                                None
+                        let actions_summary = {
+                            let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+                            let dll_connected = guard.radio_hub.is_dll_connected();
+                            let current_setup = guard.tracker.car_setup.clone();
+                            let apply_mode = if allow_mfd {
+                                "next_garage_or_pit"
                             } else {
-                                Some(reply.detailed_notes)
-                            },
-                            linked_cmd_id,
-                            player_idx,
-                            audio_wav,
-                            live_actions,
+                                "manual"
+                            };
+                            let linked_cmd_id = if reply.car_setup_patch.is_some()
+                                || reply.pit_strategy_patch.is_some()
+                            {
+                                let cmd_req = AiCommandRequest {
+                                    schema_version: 1,
+                                    command_id: None,
+                                    source: format!("llm:{}", cfg.llm_model),
+                                    created_at_utc: None,
+                                    apply_mode: apply_mode.to_string(),
+                                    reason: reply.radio_reply.clone(),
+                                    car_setup_patch: reply.car_setup_patch.clone(),
+                                    pit_strategy_patch: reply.pit_strategy_patch.clone(),
+                                };
+                                let commands_dir = guard.config.commands_dir(&guard.data_dir);
+                                guard
+                                    .command_bridge
+                                    .submit_with_bridge_hint(
+                                        cmd_req,
+                                        current_setup.as_ref(),
+                                        &commands_dir,
+                                        dll_connected && allow_mfd,
+                                    )
+                                    .ok()
+                                    .map(|c| c.command_id)
+                            } else {
+                                None
+                            };
+
+                            let is_race = guard
+                                .tracker
+                                .session
+                                .as_ref()
+                                .map(|s| is_race_session(s.session_type_id));
+                            let live_actions = if allow_mfd {
+                                let mut actions = LiveGameActions::from_patches(
+                                    linked_cmd_id.as_deref(),
+                                    reply.car_setup_patch.as_ref(),
+                                    reply.pit_strategy_patch.as_ref(),
+                                    current_setup.as_ref(),
+                                    &extra_cmds,
+                                    true,
+                                );
+                                let _ = actions.filter_for_session(is_race);
+                                actions
+                            } else {
+                                LiveGameActions::default()
+                            };
+                            let acts_str = summarize_live_actions(&live_actions);
+
+                            guard.radio_hub.mark_replied(
+                                Some(&req_id),
+                                &format!("llm:{}", cfg.llm_model),
+                                reply.radio_reply,
+                                if reply.detailed_notes.is_empty() {
+                                    None
+                                } else {
+                                    Some(reply.detailed_notes)
+                                },
+                                linked_cmd_id,
+                                player_idx,
+                                audio_wav,
+                                live_actions,
+                            );
+                            guard.bump_ui_version();
+                            acts_str
+                        };
+
+                        if cfg.race_memory_enabled && cfg.race_memory_auto_capture {
+                            let tag = if source_owned.starts_with("auto_strategy:") {
+                                source_owned.clone()
+                            } else {
+                                "radio".to_string()
+                            };
+                            let _ = append_radio_exchange(
+                                &export_root,
+                                &cfg.active_persona_id,
+                                &RadioMemoryEntry {
+                                    track_name: session_track_opt
+                                        .clone()
+                                        .unwrap_or_else(|| "Unknown Track".to_string()),
+                                    session_type: session_type_str.clone(),
+                                    lap_num,
+                                    tag,
+                                    driver_prompt: question,
+                                    engineer_reply: reply_text_for_mem,
+                                    actions_summary,
+                                },
+                                is_en,
+                            );
+                        }
+                        maybe_persist_llm_memory_note(
+                            &cfg,
+                            &export_root,
+                            session_track_opt.as_deref(),
+                            reply_note.as_ref(),
                         );
-                        guard.bump_ui_version();
                     }
                     Err(err) => {
                         let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -383,7 +605,20 @@ pub fn submit_radio_audio_question(
     wav_bytes: Vec<u8>,
     capture_summary: String,
 ) -> Result<RadioRequestRecord, String> {
-    let (record, cfg, cache_dir, summary, hotlap_csv, player_idx, voice_cmds) = {
+    let (
+        record,
+        cfg,
+        export_root,
+        cache_dir,
+        summary,
+        hotlap_csv,
+        player_idx,
+        voice_cmds,
+        recent_turns,
+        session_track_opt,
+        session_type_str,
+        lap_num,
+    ) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.config.engineer_mode.uses_llm() {
             return Err(
@@ -398,11 +633,19 @@ pub fn submit_radio_audio_question(
             );
         }
         let track = guard.tracker.current_track_display();
+        let session_track_opt = guard.tracker.session.as_ref().map(|_| track.clone());
+        let session_type_str = guard
+            .tracker
+            .session
+            .as_ref()
+            .map(|s| session_type_name(s.session_type_id).to_string())
+            .unwrap_or_else(|| "Session".to_string());
         let lap_num = guard
             .tracker
             .latest_lap
             .map(|l| l.current_lap_num)
             .unwrap_or(0);
+        let recent_turns = collect_recent_hot_turns(&guard);
         let placeholder = format!("[Audio radio call · {capture_summary}]");
         let rec = guard.radio_hub.create_request(
             source,
@@ -412,6 +655,7 @@ pub fn submit_radio_audio_question(
             RadioRequestStatus::ProcessingLlm,
         );
         let cfg = guard.config.clone();
+        let export_root = cfg.effective_export_dir(&guard.data_dir);
         let cache_dir = guard.cache_dir.clone();
         guard.tracker.refresh_race_position_now();
         let summary = guard.tracker.build_summary(&cfg, None);
@@ -420,18 +664,60 @@ pub fn submit_radio_audio_question(
         let voice_cmds = guard.radio_hub.available_voice_commands().to_vec();
         guard.bump_ui_version();
         (
-            rec, cfg, cache_dir, summary, hotlap_csv, player_idx, voice_cmds,
+            rec,
+            cfg,
+            export_root,
+            cache_dir,
+            summary,
+            hotlap_csv,
+            player_idx,
+            voice_cmds,
+            recent_turns,
+            session_track_opt,
+            session_type_str,
+            lap_num,
         )
     };
 
     let allow_mfd = !source.starts_with("auto_strategy:") || cfg.auto_strategy_allow_mfd_actions;
+    let is_en = cfg.engineer_language == "en";
+    let loaded_persona = load_active_persona_text(
+        &export_root,
+        &cfg.active_persona_id,
+        &cfg.engineer_custom_style_prompt,
+    );
+    let full_style_instruction = cfg.engineer_style_instruction_with_persona(
+        loaded_persona
+            .from_file
+            .then_some(loaded_persona.text.as_str()),
+    );
+    let hot_memory_context = if cfg.race_memory_enabled {
+        Some(build_hot_memory_context(
+            &export_root,
+            &cfg.active_persona_id,
+            &loaded_persona.display_name,
+            session_track_opt.as_deref(),
+            &recent_turns,
+            is_en,
+        ))
+    } else {
+        None
+    };
+    let memory_ctx = MemoryQueryContext {
+        export_root: export_root.clone(),
+        persona_id: cfg.active_persona_id.clone(),
+        current_track: session_track_opt.clone(),
+        hot_memory_context,
+        resolved_style_instruction: Some(full_style_instruction),
+        enable_memory_tool: cfg.race_memory_enabled,
+    };
     let st = Arc::clone(state);
     let req_id = record.id.clone();
 
     let _ = thread::Builder::new()
         .name("f1-llm-audio-engineer".to_string())
         .spawn(move || {
-            match query_engineer_llm_with_audio(
+            match query_engineer_llm_with_memory(
                 &cfg,
                 "",
                 &summary,
@@ -439,6 +725,7 @@ pub fn submit_radio_audio_question(
                 &voice_cmds,
                 allow_mfd,
                 Some(&wav_bytes),
+                Some(&memory_ctx),
             ) {
                 Ok(reply) => {
                     let audio_wav = synthesize_radio_wav(&cfg, &cache_dir, &reply.radio_reply)
@@ -457,83 +744,121 @@ pub fn submit_radio_audio_question(
                         extra_cmds.push(single);
                     }
 
-                    let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
-                    let transcript = reply.heard_transcript.trim();
-                    if !transcript.is_empty() {
-                        guard
-                            .radio_hub
-                            .update_request_prompt(&req_id, transcript.to_string());
-                        guard.radio_hub.last_heard_text = Some(transcript.to_string());
-                    }
-                    let dll_connected = guard.radio_hub.is_dll_connected();
-                    let current_setup = guard.tracker.car_setup.clone();
-                    let apply_mode = if allow_mfd {
-                        "next_garage_or_pit"
-                    } else {
-                        "manual"
-                    };
-                    let linked_cmd_id =
-                        if reply.car_setup_patch.is_some() || reply.pit_strategy_patch.is_some() {
-                            let cmd_req = AiCommandRequest {
-                                schema_version: 1,
-                                command_id: None,
-                                source: format!("llm-audio:{}", cfg.llm_model),
-                                created_at_utc: None,
-                                apply_mode: apply_mode.to_string(),
-                                reason: reply.radio_reply.clone(),
-                                car_setup_patch: reply.car_setup_patch.clone(),
-                                pit_strategy_patch: reply.pit_strategy_patch.clone(),
-                            };
-                            let commands_dir = guard.config.commands_dir(&guard.data_dir);
+                    let reply_text_for_mem = reply.radio_reply.clone();
+                    let transcript_for_mem = reply.heard_transcript.trim().to_string();
+                    let reply_note = reply.memory_note.clone();
+
+                    let actions_summary = {
+                        let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
+                        let transcript = reply.heard_transcript.trim();
+                        if !transcript.is_empty() {
                             guard
-                                .command_bridge
-                                .submit_with_bridge_hint(
-                                    cmd_req,
-                                    current_setup.as_ref(),
-                                    &commands_dir,
-                                    dll_connected && allow_mfd,
-                                )
-                                .ok()
-                                .map(|c| c.command_id)
+                                .radio_hub
+                                .update_request_prompt(&req_id, transcript.to_string());
+                            guard.radio_hub.last_heard_text = Some(transcript.to_string());
+                        }
+                        let dll_connected = guard.radio_hub.is_dll_connected();
+                        let current_setup = guard.tracker.car_setup.clone();
+                        let apply_mode = if allow_mfd {
+                            "next_garage_or_pit"
                         } else {
-                            None
+                            "manual"
                         };
+                        let linked_cmd_id =
+                            if reply.car_setup_patch.is_some() || reply.pit_strategy_patch.is_some()
+                            {
+                                let cmd_req = AiCommandRequest {
+                                    schema_version: 1,
+                                    command_id: None,
+                                    source: format!("llm-audio:{}", cfg.llm_model),
+                                    created_at_utc: None,
+                                    apply_mode: apply_mode.to_string(),
+                                    reason: reply.radio_reply.clone(),
+                                    car_setup_patch: reply.car_setup_patch.clone(),
+                                    pit_strategy_patch: reply.pit_strategy_patch.clone(),
+                                };
+                                let commands_dir = guard.config.commands_dir(&guard.data_dir);
+                                guard
+                                    .command_bridge
+                                    .submit_with_bridge_hint(
+                                        cmd_req,
+                                        current_setup.as_ref(),
+                                        &commands_dir,
+                                        dll_connected && allow_mfd,
+                                    )
+                                    .ok()
+                                    .map(|c| c.command_id)
+                            } else {
+                                None
+                            };
 
-                    let is_race = guard
-                        .tracker
-                        .session
-                        .as_ref()
-                        .map(|s| is_race_session(s.session_type_id));
-                    let live_actions = if allow_mfd {
-                        let mut actions = LiveGameActions::from_patches(
-                            linked_cmd_id.as_deref(),
-                            reply.car_setup_patch.as_ref(),
-                            reply.pit_strategy_patch.as_ref(),
-                            current_setup.as_ref(),
-                            &extra_cmds,
-                            true,
+                        let is_race = guard
+                            .tracker
+                            .session
+                            .as_ref()
+                            .map(|s| is_race_session(s.session_type_id));
+                        let live_actions = if allow_mfd {
+                            let mut actions = LiveGameActions::from_patches(
+                                linked_cmd_id.as_deref(),
+                                reply.car_setup_patch.as_ref(),
+                                reply.pit_strategy_patch.as_ref(),
+                                current_setup.as_ref(),
+                                &extra_cmds,
+                                true,
+                            );
+                            let _ = actions.filter_for_session(is_race);
+                            actions
+                        } else {
+                            LiveGameActions::default()
+                        };
+                        let acts_str = summarize_live_actions(&live_actions);
+
+                        guard.radio_hub.mark_replied(
+                            Some(&req_id),
+                            &format!("llm-audio:{}", cfg.llm_model),
+                            reply.radio_reply,
+                            if reply.detailed_notes.is_empty() {
+                                None
+                            } else {
+                                Some(reply.detailed_notes)
+                            },
+                            linked_cmd_id,
+                            player_idx,
+                            audio_wav,
+                            live_actions,
                         );
-                        let _ = actions.filter_for_session(is_race);
-                        actions
-                    } else {
-                        LiveGameActions::default()
+                        guard.bump_ui_version();
+                        acts_str
                     };
 
-                    guard.radio_hub.mark_replied(
-                        Some(&req_id),
-                        &format!("llm-audio:{}", cfg.llm_model),
-                        reply.radio_reply,
-                        if reply.detailed_notes.is_empty() {
-                            None
-                        } else {
-                            Some(reply.detailed_notes)
-                        },
-                        linked_cmd_id,
-                        player_idx,
-                        audio_wav,
-                        live_actions,
+                    if cfg.race_memory_enabled && cfg.race_memory_auto_capture {
+                        let _ = append_radio_exchange(
+                            &export_root,
+                            &cfg.active_persona_id,
+                            &RadioMemoryEntry {
+                                track_name: session_track_opt
+                                    .clone()
+                                    .unwrap_or_else(|| "Unknown Track".to_string()),
+                                session_type: session_type_str.clone(),
+                                lap_num,
+                                tag: "radio_audio".to_string(),
+                                driver_prompt: if transcript_for_mem.is_empty() {
+                                    "[audio radio call]".to_string()
+                                } else {
+                                    transcript_for_mem
+                                },
+                                engineer_reply: reply_text_for_mem,
+                                actions_summary,
+                            },
+                            is_en,
+                        );
+                    }
+                    maybe_persist_llm_memory_note(
+                        &cfg,
+                        &export_root,
+                        session_track_opt.as_deref(),
+                        reply_note.as_ref(),
                     );
-                    guard.bump_ui_version();
                 }
                 Err(err) => {
                     let mut guard = st.lock().unwrap_or_else(|e| e.into_inner());
@@ -640,6 +965,20 @@ pub fn submit_external_radio_reply(
         actions
     };
 
+    let acts_summary = summarize_live_actions(&live_actions);
+    let reply_for_mem = radio_reply.clone();
+    let matched_req = request_id
+        .and_then(|id| guard.radio_hub.requests.iter().find(|r| r.id == id))
+        .or_else(|| {
+            guard
+                .radio_hub
+                .requests
+                .iter()
+                .rev()
+                .find(|r| r.status != RadioRequestStatus::Replied)
+        })
+        .map(|r| (r.source.clone(), r.prompt_text.clone(), r.lap_number));
+
     let outbound = guard.radio_hub.mark_replied(
         request_id,
         responder,
@@ -650,7 +989,60 @@ pub fn submit_external_radio_reply(
         audio_wav,
         live_actions,
     );
+
+    let mem_task = if guard.config.race_memory_enabled && guard.config.race_memory_auto_capture {
+        let track = guard
+            .tracker
+            .session
+            .as_ref()
+            .map(|_| guard.tracker.current_track_display())
+            .unwrap_or_else(|| "Unknown Track".to_string());
+        let stype = guard
+            .tracker
+            .session
+            .as_ref()
+            .map(|s| session_type_name(s.session_type_id).to_string())
+            .unwrap_or_else(|| "Session".to_string());
+        let (src, drv_prompt, lap) = matched_req.unwrap_or_else(|| {
+            (
+                responder.to_string(),
+                String::new(),
+                guard
+                    .tracker
+                    .latest_lap
+                    .map(|l| l.current_lap_num)
+                    .unwrap_or(0),
+            )
+        });
+        let tag = if src.starts_with("auto_strategy:") {
+            src
+        } else {
+            "radio".to_string()
+        };
+        Some((
+            guard.config.effective_export_dir(&guard.data_dir),
+            guard.config.active_persona_id.clone(),
+            guard.config.engineer_language == "en",
+            RadioMemoryEntry {
+                track_name: track,
+                session_type: stype,
+                lap_num: lap,
+                tag,
+                driver_prompt: drv_prompt,
+                engineer_reply: reply_for_mem,
+                actions_summary: acts_summary,
+            },
+        ))
+    } else {
+        None
+    };
+
     guard.bump_ui_version();
+    drop(guard);
+
+    if let Some((export_root, persona_id, is_en, entry)) = mem_task {
+        let _ = append_radio_exchange(&export_root, &persona_id, &entry, is_en);
+    }
     Ok((outbound, linked_cmd_id))
 }
 
@@ -701,6 +1093,7 @@ pub fn execute_mfd_strategy_command(
     }
     let dll_connected = guard.radio_hub.is_dll_connected();
     let current_setup = guard.tracker.car_setup.clone();
+    let reason_for_mem = reason.clone();
 
     let cmd_record = if pit_strategy_patch.is_some() {
         let cmd_req = AiCommandRequest {
@@ -757,6 +1150,9 @@ pub fn execute_mfd_strategy_command(
         return Err("No executable MFD/pit actions or voice commands were specified.".to_string());
     }
 
+    let acts_summary = summarize_live_actions(&live_actions);
+    let spoken_for_mem = spoken_text.clone().unwrap_or(reason_for_mem);
+
     let outbound = if let Some(text) = spoken_text {
         guard.radio_hub.enqueue_standalone_radio(
             source,
@@ -771,6 +1167,48 @@ pub fn execute_mfd_strategy_command(
             .radio_hub
             .enqueue_live_actions(player_idx, live_actions)
     };
+
+    let mem_task = if guard.config.race_memory_enabled && guard.config.race_memory_auto_capture {
+        let track = guard
+            .tracker
+            .session
+            .as_ref()
+            .map(|_| guard.tracker.current_track_display())
+            .unwrap_or_else(|| "Unknown Track".to_string());
+        let stype = guard
+            .tracker
+            .session
+            .as_ref()
+            .map(|s| session_type_name(s.session_type_id).to_string())
+            .unwrap_or_else(|| "Session".to_string());
+        let lap = guard
+            .tracker
+            .latest_lap
+            .map(|l| l.current_lap_num)
+            .unwrap_or(0);
+        Some((
+            guard.config.effective_export_dir(&guard.data_dir),
+            guard.config.active_persona_id.clone(),
+            guard.config.engineer_language == "en",
+            RadioMemoryEntry {
+                track_name: track,
+                session_type: stype,
+                lap_num: lap,
+                tag: "mfd".to_string(),
+                driver_prompt: String::new(),
+                engineer_reply: spoken_for_mem,
+                actions_summary: acts_summary,
+            },
+        ))
+    } else {
+        None
+    };
+
     guard.bump_ui_version();
+    drop(guard);
+
+    if let Some((export_root, persona_id, is_en, entry)) = mem_task {
+        let _ = append_radio_exchange(&export_root, &persona_id, &entry, is_en);
+    }
     Ok((cmd_record, outbound))
 }

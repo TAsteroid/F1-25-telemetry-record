@@ -33,6 +33,8 @@ enum AgyWorkerMsg {
         request_id: String,
         source: String,
         prompt: String,
+        compact_prompt: Option<String>,
+        style_hash: Option<u64>,
         cfg: Box<AddonConfig>,
         state: Arc<Mutex<AppState>>,
     },
@@ -83,6 +85,35 @@ impl AgyCliBridge {
                 request_id,
                 source,
                 prompt,
+                compact_prompt: None,
+                style_hash: None,
+                cfg: Box::new(cfg),
+                state,
+            })
+            .map_err(|_| "Antigravity CLI worker channel is closed".to_string())
+    }
+
+    /// Dispatch a turn with first-turn / persona-change deduplication: the worker sends
+    /// `full_prompt` on the first turn of a session or whenever `style_hash` changes, and
+    /// `compact_prompt` on subsequent turns in the same warm conversation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_turn_with_dedup(
+        &self,
+        request_id: String,
+        source: String,
+        full_prompt: String,
+        compact_prompt: String,
+        style_hash: u64,
+        cfg: AddonConfig,
+        state: Arc<Mutex<AppState>>,
+    ) -> Result<(), String> {
+        self.tx
+            .send(AgyWorkerMsg::RunTurn {
+                request_id,
+                source,
+                prompt: full_prompt,
+                compact_prompt: Some(compact_prompt),
+                style_hash: Some(style_hash),
                 cfg: Box::new(cfg),
                 state,
             })
@@ -369,6 +400,7 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
     let mut proc_opt: Option<ActiveAgyProcess> = None;
     let mut headless_spec: Option<AgyLaunchSpec> = None;
     let mut headless_session_id: Option<String> = None;
+    let mut last_sent_style_hash: Option<u64> = None;
     let mut pending = VecDeque::new();
 
     while let Some(msg) = select_next_msg(&mut pending, &rx) {
@@ -385,6 +417,7 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                 }
                 headless_spec = None;
                 headless_session_id = None;
+                last_sent_style_hash = None;
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.radio_hub.agy_status.active = false;
                 guard.radio_hub.agy_status.conversation_id = None;
@@ -397,6 +430,8 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                 request_id,
                 source,
                 prompt,
+                compact_prompt,
+                style_hash,
                 cfg,
                 state,
             } => {
@@ -412,6 +447,7 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                         Some(p) => p.spec != desired_spec || !p.is_alive(),
                     };
                     if need_restart {
+                        last_sent_style_hash = None;
                         if let Some(old) = proc_opt.take() {
                             old.shutdown();
                         }
@@ -434,17 +470,31 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                         }
                     }
 
+                    let use_compact = !need_restart
+                        && style_hash.is_some()
+                        && last_sent_style_hash == style_hash
+                        && compact_prompt.is_some();
+                    let active_prompt = if use_compact {
+                        compact_prompt.as_deref().unwrap_or(&prompt)
+                    } else {
+                        &prompt
+                    };
+
                     {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.radio_hub.active_agy_request_source = Some(source.clone());
                     }
 
                     let proc_ref = proc_opt.as_mut().unwrap();
-                    let outcome = execute_stream_turn(proc_ref, &prompt, &state, turn_timeout);
+                    let outcome =
+                        execute_stream_turn(proc_ref, active_prompt, &state, turn_timeout);
 
                     {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.radio_hub.active_agy_request_source = None;
+                    }
+                    if outcome.is_ok() {
+                        last_sent_style_hash = style_hash;
                     }
                     outcome
                 } else {
@@ -456,7 +506,18 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                     if headless_spec.as_ref() != Some(&desired_spec) {
                         headless_spec = Some(desired_spec.clone());
                         headless_session_id = None;
+                        last_sent_style_hash = None;
                     }
+                    let use_compact = headless_session_id.is_some()
+                        && style_hash.is_some()
+                        && last_sent_style_hash == style_hash
+                        && compact_prompt.is_some();
+                    let active_prompt = if use_compact {
+                        compact_prompt.as_deref().unwrap_or(&prompt)
+                    } else {
+                        &prompt
+                    };
+
                     {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.radio_hub.agy_status.active = true;
@@ -468,7 +529,7 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                     let outcome = execute_headless_cli_turn(
                         &desired_spec,
                         headless_session_id.as_deref(),
-                        &prompt,
+                        active_prompt,
                         turn_timeout,
                     );
 
@@ -476,10 +537,13 @@ fn run_worker_loop(rx: mpsc::Receiver<AgyWorkerMsg>, turn_timeout: Duration) {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.radio_hub.active_agy_request_source = None;
                     }
-                    if let Ok(ref turn) = outcome
-                        && let Some(ref cid) = turn.conversation_id
-                    {
-                        headless_session_id = Some(cid.clone());
+                    if let Ok(ref turn) = outcome {
+                        if let Some(ref cid) = turn.conversation_id {
+                            headless_session_id = Some(cid.clone());
+                        }
+                        if headless_session_id.is_some() {
+                            last_sent_style_hash = style_hash;
+                        }
                     }
                     outcome
                 };
@@ -940,7 +1004,32 @@ pub fn build_agy_radio_prompt(
     allow_mfd_actions: bool,
 ) -> String {
     let style_hint = cfg.engineer_style_instruction();
+    build_agy_radio_prompt_with_context(
+        cfg,
+        request_id,
+        source,
+        driver_question,
+        summary,
+        allow_mfd_actions,
+        &style_hint,
+        None,
+    )
+}
 
+/// Build an MCP-aware CLI radio prompt with an explicit persona/style instruction (full persona on
+/// first turn / persona change, or 1-line continuation reminder on subsequent warm turns) and an
+/// optional compact hot memory index.
+#[allow(clippy::too_many_arguments)]
+pub fn build_agy_radio_prompt_with_context(
+    cfg: &AddonConfig,
+    request_id: &str,
+    source: &str,
+    driver_question: &str,
+    summary: &SummaryExport,
+    allow_mfd_actions: bool,
+    style_hint: &str,
+    hot_memory_context: Option<&str>,
+) -> String {
     let pos_line = match &summary.race_position {
         Some(rp) => {
             let fmt_rival = |r: &crate::tracker::RivalGapEntry| -> String {
@@ -1108,13 +1197,23 @@ pub fn build_agy_radio_prompt(
         "2. ADVISORY ONLY: Do NOT call `execute_mfd_command` and do NOT include MFD/pit-execution patches or `run_game_commands` in `reply_to_radio` — state recommendations verbally only."
     };
 
+    let memory_section = match hot_memory_context.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => format!("\n{ctx}\n"),
+        None => String::new(),
+    };
+    let memory_tool_rule = if cfg.race_memory_enabled {
+        " Use `race_memory` (`index`/`search`/`read`/`note`) ONLY when recalling prior sessions/preferences/setup baselines or saving a durable note the driver asked to remember."
+    } else {
+        ""
+    };
+
     format!(
         concat!(
             "[F1 25 In-Game Radio Call | request_id={req_id} | source={source}]\n",
             "Driver says: \"{question}\"\n",
-            "Quick context: {sess_line} | {pos_line}{tyres_line}{tyre_sets_line}{fuel_ers_line}{damage_line}\n\n",
+            "Quick context: {sess_line} | {pos_line}{tyres_line}{tyre_sets_line}{fuel_ers_line}{damage_line}{memory_section}\n",
             "Instructions:\n",
-            "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, live tyres/hot PSI, remaining tyre sets, weather forecast, car damage/PU durability, fuel/ERS trends, and P-2..P+2 rival deltas.\n",
+            "1. Use MCP server `{mcp_srv}` tools (`get_telemetry_summary`, `get_hotlap_csv` if setup/corner diagnosis is needed) to inspect full telemetry, live tyres/hot PSI, remaining tyre sets, weather forecast, car damage/PU durability, fuel/ERS trends, and P-2..P+2 rival deltas.{memory_tool_rule}\n",
             "{action_rule}\n",
             "3. Call `reply_to_radio` with `request_id: \"{req_id}\"` to play your reply over F1 25 team radio. {style_hint}"
         ),
@@ -1127,7 +1226,9 @@ pub fn build_agy_radio_prompt(
         tyre_sets_line = tyre_sets_line,
         fuel_ers_line = fuel_ers_line,
         damage_line = damage_line,
+        memory_section = memory_section,
         mcp_srv = cfg.agy_mcp_server_name,
+        memory_tool_rule = memory_tool_rule,
         action_rule = action_rule,
         style_hint = style_hint,
     )

@@ -366,12 +366,13 @@ fn weather_tier(weather_id: u8) -> WeatherTier {
 }
 
 /// Actions recommended by the tracker after ingesting a UDP packet.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct TrackerTrigger {
     pub export_summary: bool,
     pub export_hotlap: bool,
     pub completed_lap: Option<u8>,
     pub auto_strategy: Option<AutoStrategyTrigger>,
+    pub ended_session: Option<crate::memory::SessionMemorySnapshot>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -488,6 +489,7 @@ pub struct TelemetryTracker {
     last_weather_live_trigger_time_s: Option<f32>,
     last_weather_forecast_trigger_time_s: Option<f32>,
     last_forecast_weather_tier: Option<WeatherTier>,
+    session_summary_flushed: bool,
 }
 
 impl Default for TelemetryTracker {
@@ -552,6 +554,7 @@ impl TelemetryTracker {
             last_weather_live_trigger_time_s: None,
             last_weather_forecast_trigger_time_s: None,
             last_forecast_weather_tier: None,
+            session_summary_flushed: false,
         }
     }
 
@@ -559,6 +562,161 @@ impl TelemetryTracker {
         let packets = self.packets_received;
         *self = Self::new();
         self.packets_received = packets;
+    }
+
+    /// Build a compact session summary snapshot (zero LLM cost) for persisting into persona race memory.
+    pub fn build_session_memory_snapshot(&self) -> Option<crate::memory::SessionMemorySnapshot> {
+        let sess = self.session.as_ref()?;
+        if self.completed_laps.is_empty() && self.setup_and_pit_events.is_empty() {
+            return None;
+        }
+        let track_name = self.current_track_display();
+        let session_type = session_type_name(sess.session_type_id).to_string();
+        let weather = weather_name(sess.weather_id).to_string();
+
+        let best_valid = self
+            .completed_laps
+            .iter()
+            .filter(|l| l.summary.valid && l.summary.lap_time_ms > 0)
+            .min_by_key(|l| l.summary.lap_time_ms);
+
+        #[derive(Default)]
+        struct CompoundAcc {
+            laps: u16,
+            wear_sum: f32,
+            wear_n: u16,
+            temp_sum: f32,
+            temp_n: u16,
+            psi_sum: f32,
+            psi_n: u16,
+        }
+        let mut comp_acc: std::collections::BTreeMap<String, CompoundAcc> =
+            std::collections::BTreeMap::new();
+        let mut fuel_sum = 0.0_f32;
+        let mut fuel_cnt = 0u16;
+        let mut ers_sum = 0.0_f32;
+        let mut ers_cnt = 0u16;
+
+        for lap in &self.completed_laps {
+            let s = &lap.summary;
+            let comp_name = if !s.tyres.visual_compound.is_empty() {
+                s.tyres.visual_compound.clone()
+            } else if !s.tyres.actual_compound.is_empty() {
+                s.tyres.actual_compound.clone()
+            } else {
+                "Unknown".to_string()
+            };
+            let entry = comp_acc.entry(comp_name).or_default();
+            entry.laps += 1;
+
+            let wear_avg = (s.tyres.wear_delta_pct.rl
+                + s.tyres.wear_delta_pct.rr
+                + s.tyres.wear_delta_pct.fl
+                + s.tyres.wear_delta_pct.fr)
+                / 4.0;
+            if wear_avg.is_finite() && wear_avg > 0.0 {
+                entry.wear_sum += wear_avg;
+                entry.wear_n += 1;
+            }
+            let core_avg = (s.tyres.inner_temp_avg_c.rl
+                + s.tyres.inner_temp_avg_c.rr
+                + s.tyres.inner_temp_avg_c.fl
+                + s.tyres.inner_temp_avg_c.fr)
+                / 4.0;
+            if core_avg.is_finite() && core_avg > 10.0 {
+                entry.temp_sum += core_avg;
+                entry.temp_n += 1;
+            }
+            if !lap.trace.is_empty() {
+                let mut psi_sum = 0.0_f32;
+                let mut psi_n = 0usize;
+                for sample in &lap.trace {
+                    let avg_p = (sample.tyre_psi[0]
+                        + sample.tyre_psi[1]
+                        + sample.tyre_psi[2]
+                        + sample.tyre_psi[3])
+                        / 4.0;
+                    if avg_p.is_finite() && avg_p > 10.0 {
+                        psi_sum += avg_p;
+                        psi_n += 1;
+                    }
+                }
+                if psi_n > 0 {
+                    entry.psi_sum += psi_sum / (psi_n as f32);
+                    entry.psi_n += 1;
+                }
+            }
+
+            if s.strategy.fuel_used_kg.is_finite() && s.strategy.fuel_used_kg > 0.05 {
+                fuel_sum += s.strategy.fuel_used_kg;
+                fuel_cnt += 1;
+            }
+            if s.strategy.ers_net_energy_mj.is_finite() {
+                ers_sum += s.strategy.ers_net_energy_mj;
+                ers_cnt += 1;
+            }
+        }
+
+        let compound_stats = comp_acc
+            .into_iter()
+            .map(|(compound, acc)| crate::memory::CompoundSessionStats {
+                compound,
+                laps: acc.laps,
+                avg_wear_pct_per_lap: (acc.wear_n > 0).then(|| acc.wear_sum / f32::from(acc.wear_n)),
+                avg_core_temp_c: (acc.temp_n > 0).then(|| acc.temp_sum / f32::from(acc.temp_n)),
+                avg_hot_psi: (acc.psi_n > 0).then(|| acc.psi_sum / f32::from(acc.psi_n)),
+            })
+            .collect();
+
+        let pit_stops = self
+            .latest_lap
+            .map(|l| l.num_pit_stops)
+            .unwrap_or_else(|| {
+                self.setup_and_pit_events
+                    .iter()
+                    .filter(|e| e.reason.contains("pit"))
+                    .count()
+                    .min(255) as u8
+            });
+        let final_position = self
+            .cached_race_position
+            .as_ref()
+            .map(|rp| rp.current_position)
+            .or_else(|| self.latest_lap.map(|l| l.car_position))
+            .filter(|&p| p > 0);
+        let total_cars = self
+            .cached_race_position
+            .as_ref()
+            .map(|rp| rp.total_active_cars)
+            .or_else(|| {
+                let n = self.latest_participants.len();
+                (n > 0).then_some(n.min(255) as u8)
+            });
+
+        Some(crate::memory::SessionMemorySnapshot {
+            track_name,
+            session_type,
+            weather,
+            track_temp_c: sess.track_temperature_c,
+            completed_laps: self.completed_laps.len().min(u16::MAX as usize) as u16,
+            fastest_valid_lap_ms: best_valid.map(|l| l.summary.lap_time_ms),
+            fastest_s1_ms: best_valid.map(|l| l.summary.sector1_ms),
+            fastest_s2_ms: best_valid.map(|l| l.summary.sector2_ms),
+            fastest_s3_ms: best_valid.map(|l| l.summary.sector3_ms),
+            compound_stats,
+            avg_fuel_kg_per_lap: (fuel_cnt > 0).then(|| fuel_sum / f32::from(fuel_cnt)),
+            avg_ers_net_mj_per_lap: (ers_cnt > 0).then(|| ers_sum / f32::from(ers_cnt)),
+            pit_stops,
+            sc_periods: sess.num_safety_car_periods,
+            vsc_periods: sess.num_virtual_safety_car_periods,
+            red_flag_periods: sess.num_red_flag_periods,
+            final_position,
+            total_cars,
+            raw_archive_hint: self
+                .session_folder_name
+                .as_ref()
+                .map(|f| format!("sessions/{f}/")),
+        })
     }
 
     pub fn current_track_display(&self) -> String {
@@ -609,10 +767,15 @@ impl TelemetryTracker {
             | DecodedPacket::Ignored(h) => *h,
         };
 
-        // Detect new session UID and reset per-session state cleanly.
+        let mut trigger = TrackerTrigger::default();
+
+        // Detect new session UID and reset per-session state cleanly (flushing outgoing summary first).
         if hdr.session_uid != 0 {
             if let Some(prev_uid) = self.session_uid {
                 if prev_uid != hdr.session_uid {
+                    if !self.session_summary_flushed {
+                        trigger.ended_session = self.build_session_memory_snapshot();
+                    }
                     self.reset_for_new_session(hdr.session_uid, hdr.packet_format);
                 }
             } else {
@@ -626,7 +789,6 @@ impl TelemetryTracker {
             self.player_car_index = hdr.player_car_index;
         }
 
-        let mut trigger = TrackerTrigger::default();
         let is_ignored = matches!(packet, DecodedPacket::Ignored(_));
 
         match packet {
@@ -686,7 +848,15 @@ impl TelemetryTracker {
                     self.last_weather_forecast_trigger_time_s = None;
                     self.last_forecast_weather_tier = None;
                 }
-                EventSnapshot::Other(_) => {}
+                EventSnapshot::Other(code) => {
+                    if code == *b"SEND"
+                        && !self.session_summary_flushed
+                        && let Some(snap) = self.build_session_memory_snapshot()
+                    {
+                        trigger.ended_session = Some(snap);
+                        self.session_summary_flushed = true;
+                    }
+                }
             },
             DecodedPacket::Session(_, s) => {
                 let first_session = self.session.is_none();

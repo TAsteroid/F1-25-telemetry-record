@@ -107,7 +107,14 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                 };
 
                 if let Some(decoded) = decode_packet_with_options(&buf[..len], include_lap_grid) {
-                    let (prepared_export, prepare_err, completed_lap, auto_trigger, should_bump) = {
+                    let (
+                        prepared_export,
+                        prepare_err,
+                        completed_lap,
+                        auto_trigger,
+                        ended_session_task,
+                        should_bump,
+                    ) = {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         let mut trigger = {
                             let AppState {
@@ -156,10 +163,26 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                             }
                         }
 
+                        let ended_session_task = if guard.config.race_memory_enabled
+                            && guard.config.race_memory_auto_capture
+                        {
+                            trigger.ended_session.map(|snap| {
+                                (
+                                    guard.config.effective_export_dir(&guard.data_dir),
+                                    guard.config.active_persona_id.clone(),
+                                    snap,
+                                    guard.config.engineer_language == "en",
+                                )
+                            })
+                        } else {
+                            None
+                        };
+
                         let immediate = trigger.export_summary
                             || trigger.export_hotlap
                             || trigger.completed_lap.is_some()
-                            || trigger.auto_strategy.is_some();
+                            || trigger.auto_strategy.is_some()
+                            || ended_session_task.is_some();
                         let bump =
                             immediate || last_ui_bump.elapsed() >= Duration::from_millis(200);
                         if bump && prepared.is_none() && prep_err.is_none() {
@@ -172,12 +195,21 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                             prep_err,
                             trigger.completed_lap,
                             trigger.auto_strategy,
+                            ended_session_task,
                             bump,
                         )
                     };
 
                     // Perform disk I/O outside `AppState` lock to avoid blocking HTTP/UI threads.
                     let export_result = prepared_export.map(write_prepared_export);
+                    if let Some((export_root, persona_id, snap, is_en)) = ended_session_task {
+                        let _ = crate::memory::append_session_summary(
+                            &export_root,
+                            &persona_id,
+                            &snap,
+                            is_en,
+                        );
+                    }
 
                     if export_result.is_some()
                         || prepare_err.is_some()

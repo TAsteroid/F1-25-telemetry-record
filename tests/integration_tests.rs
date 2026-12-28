@@ -1109,7 +1109,7 @@ fn end_to_end_swofty_rpc_live_udp_custom_dir_and_mcp_http_plus_stdio() {
     );
     assert_eq!(code, 200);
     let tools_json: Value = serde_json::from_str(&tools_body).unwrap();
-    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 10);
 
     // 5b. Test In-Game Radio DLL heartbeat (with live MFD capabilities) + spoken radio ask -> MCP get_radio_requests -> MCP reply_to_radio -> DLL outbound poll
     let (code, _) = http_request(
@@ -6077,5 +6077,597 @@ fn test_tts_volume_pct_ui_persistence_and_outbound_audio_gain() {
     assert!(!text_only_view.contains("tts_volume_pct"));
 
     server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_persona_manager_import_switch_8000_limit_and_external_open() {
+    use f1_ai_engineer::config::{AddonConfig, EngineerStyle};
+    use f1_ai_engineer::memory::{
+        DEFAULT_PERSONA_ID, MAX_CUSTOM_PERSONA_CHARS, list_personas, load_active_persona_text,
+    };
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::UiController;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("f1_persona_mgr_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. Verify 8,000-char prompt cap (Chinese chars > 600 preserved, > 8,000 capped cleanly)
+    let mut cfg = AddonConfig {
+        engineer_custom_style_prompt: "赛".repeat(8_250),
+        ..Default::default()
+    };
+    cfg.sanitize();
+    assert_eq!(
+        cfg.engineer_custom_style_prompt.chars().count(),
+        MAX_CUSTOM_PERSONA_CHARS
+    );
+
+    let ui_cfg = AddonConfig {
+        mcp_http_enabled: false,
+        ..Default::default()
+    };
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.join("cache"),
+        ui_cfg,
+    )));
+    let mut ui = UiController {
+        active_tab: "settings".to_string(),
+        ..Default::default()
+    };
+
+    // 2. Clicking Edit Persona (.md) on default creates a starter template and returns {"open": path}
+    let open_default = ui
+        .handle_event(&state, &json!({ "click": { "id": "open_persona_file" } }))
+        .unwrap();
+    let default_md_path = open_default["open"].as_str().expect("open path expected");
+    assert!(std::path::Path::new(default_md_path).exists());
+    assert!(default_md_path.ends_with("persona.md"));
+
+    // 3. Clicking Open Memory Folder creates memory/ + driver_profile.md and returns {"open": dir}
+    let open_mem = ui
+        .handle_event(&state, &json!({ "click": { "id": "open_persona_memory_dir" } }))
+        .unwrap();
+    let mem_dir_str = open_mem["open"].as_str().expect("open memory dir expected");
+    assert!(std::path::Path::new(mem_dir_str).join("driver_profile.md").exists());
+
+    // 4. Import a multi-line Chinese + English persona .md (> 600 chars, < 8,000 chars)
+    let src_md = tmp_dir.join("博诺人设.md");
+    let persona_body = format!(
+        "---\nname: 博诺 Bono\n---\n\n# 博诺赛道工程师\n- 称呼车手为老板。\n- {}\n",
+        "专注轮胎核心温度与进站窗口。".repeat(80)
+    );
+    std::fs::write(&src_md, &persona_body).unwrap();
+
+    let picked_resp = ui
+        .handle_event(
+            &state,
+            &json!({
+                "picked": {
+                    "id": "pick_persona_md",
+                    "paths": [src_md.display().to_string()]
+                }
+            }),
+        )
+        .unwrap();
+    assert!(
+        picked_resp["notice"]
+            .as_str()
+            .unwrap()
+            .contains("博诺 Bono")
+    );
+
+    let (active_id, active_style, export_dir) = {
+        let g = state.lock().unwrap();
+        (
+            g.config.active_persona_id.clone(),
+            g.config.engineer_style,
+            g.config.effective_export_dir(&g.data_dir),
+        )
+    };
+    assert_ne!(active_id, DEFAULT_PERSONA_ID);
+    assert_eq!(active_style, EngineerStyle::Custom);
+
+    let loaded = load_active_persona_text(&export_dir, &active_id, "");
+    assert!(loaded.from_file);
+    assert_eq!(loaded.display_name, "博诺 Bono");
+    assert!(loaded.raw_char_count > 600);
+    assert!(!loaded.truncated);
+    assert!(loaded.text.contains("称呼车手为老板"));
+
+    // Settings view should list both default and imported persona + Delete button
+    let settings_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(settings_view.contains("Engineer Persona & Dedicated Memory Space"));
+    assert!(settings_view.contains("delete_active_persona"));
+
+    // 5. Reload Persona reflects live edits saved in an external editor
+    let active_md = f1_ai_engineer::memory::persona_md_path(&export_dir, &active_id);
+    std::fs::write(
+        &active_md,
+        "---\nname: 博诺 V2\n---\n\n# 更新后的人设\n永远优先报雨战窗口。\n",
+    )
+    .unwrap();
+    let reload_resp = ui
+        .handle_event(&state, &json!({ "click": { "id": "reload_persona_md" } }))
+        .unwrap();
+    assert!(reload_resp["notice"].as_str().unwrap().contains("博诺 V2"));
+
+    // 6. Switch back to default via form, then switch back and delete to trash/recycle bin
+    ui.handle_event(
+        &state,
+        &json!({
+            "submit": {
+                "form": "persona_memory_settings_form",
+                "values": {
+                    "active_persona_id": DEFAULT_PERSONA_ID,
+                    "race_memory_enabled": true,
+                    "race_memory_auto_capture": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().config.active_persona_id,
+        DEFAULT_PERSONA_ID
+    );
+
+    ui.handle_event(
+        &state,
+        &json!({
+            "submit": {
+                "form": "persona_memory_settings_form",
+                "values": {
+                    "active_persona_id": active_id,
+                    "race_memory_enabled": true,
+                    "race_memory_auto_capture": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let del_resp = ui
+        .handle_event(&state, &json!({ "click": { "id": "delete_active_persona" } }))
+        .unwrap();
+    assert!(
+        del_resp["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Recycle Bin")
+    );
+    assert_eq!(
+        state.lock().unwrap().config.active_persona_id,
+        DEFAULT_PERSONA_ID
+    );
+    assert_eq!(list_personas(&export_dir).len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_persona_scoped_race_memory_capture_bm25_search_and_mcp() {
+    use f1_ai_engineer::config::AddonConfig;
+    use f1_ai_engineer::http_server::HttpMcpServer;
+    use f1_ai_engineer::memory::{
+        CompoundSessionStats, SessionMemorySnapshot, append_durable_note, append_session_summary,
+        execute_race_memory_tool, import_persona_markdown,
+    };
+    use f1_ai_engineer::radio_service::submit_external_radio_reply;
+    use f1_ai_engineer::state::AppState;
+    use serde_json::{Value, json};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("f1_race_memory_mcp_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let free_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut cfg = AddonConfig {
+        mcp_http_enabled: true,
+        mcp_http_port: free_port,
+        tts_provider: f1_ai_engineer::config::TtsProvider::TextOnly,
+        ..Default::default()
+    };
+    let export_root = cfg.effective_export_dir(&tmp_dir);
+
+    // Import Persona B ("bono") so we can verify strict isolation against "default".
+    let bono_src = tmp_dir.join("bono.md");
+    std::fs::write(&bono_src, "# Bono\nStay calm and push.").unwrap();
+    let bono = import_persona_markdown(&export_root, &bono_src, true).unwrap();
+
+    // Write session summary + Chinese durable note ONLY into `bono` memory space.
+    append_session_summary(
+        &export_root,
+        &bono.id,
+        &SessionMemorySnapshot {
+            track_name: "Silverstone".to_string(),
+            session_type: "FP2".to_string(),
+            weather: "Light Cloud".to_string(),
+            track_temp_c: 31,
+            completed_laps: 12,
+            fastest_valid_lap_ms: Some(87_412),
+            fastest_s1_ms: Some(28_410),
+            fastest_s2_ms: Some(35_120),
+            fastest_s3_ms: Some(23_882),
+            compound_stats: vec![CompoundSessionStats {
+                compound: "Soft".to_string(),
+                laps: 12,
+                avg_wear_pct_per_lap: Some(4.8),
+                avg_core_temp_c: Some(98.0),
+                avg_hot_psi: Some(23.4),
+            }],
+            avg_fuel_kg_per_lap: Some(1.72),
+            avg_ers_net_mj_per_lap: Some(-0.15),
+            pit_stops: 1,
+            sc_periods: 0,
+            vsc_periods: 0,
+            red_flag_periods: 0,
+            final_position: Some(3),
+            total_cars: Some(20),
+            raw_archive_hint: Some("sessions/2026-12-28_silverstone_FP2/".to_string()),
+        },
+        false,
+    )
+    .unwrap();
+
+    let note1 = append_durable_note(
+        &export_root,
+        &bono.id,
+        "track",
+        Some("Silverstone"),
+        "银石1号弯重刹容易锁死右前胎，正赛建议把刹车平衡往后调1%",
+        &["braking".to_string(), "setup".to_string()],
+        false,
+    )
+    .unwrap();
+    assert!(note1.saved);
+    assert!(!note1.duplicate);
+
+    // Duplicate note should be deduplicated cleanly.
+    let note_dup = append_durable_note(
+        &export_root,
+        &bono.id,
+        "track",
+        Some("Silverstone"),
+        "银石1号弯重刹容易锁死右前胎，正赛建议把刹车平衡往后调1%",
+        &["braking".to_string()],
+        false,
+    )
+    .unwrap();
+    assert!(!note_dup.saved);
+    assert!(note_dup.duplicate);
+
+    // Verify default persona CANNOT see bono's memories (strict isolation).
+    let default_search = execute_race_memory_tool(
+        &export_root,
+        "default",
+        Some("Silverstone"),
+        &json!({ "action": "search", "query": "银石 锁死 Soft" }),
+        false,
+    )
+    .unwrap();
+    assert_eq!(default_search["hits"].as_array().unwrap().len(), 0);
+
+    // Switch runtime state to `bono` and query via live HTTP /mcp endpoint.
+    cfg.active_persona_id = bono.id.clone();
+    let state = Arc::new(Mutex::new(AppState::new(
+        tmp_dir.clone(),
+        tmp_dir.join("cache"),
+        cfg,
+    )));
+    // Also verify auto-capture on external radio reply writes to bono's weekend log.
+    submit_external_radio_reply(
+        &state,
+        None,
+        "mcp:test",
+        "Copy, boxing lap 18 for Mediums.".to_string(),
+        None,
+        None,
+        None,
+        vec![],
+    )
+    .unwrap();
+
+    let server = HttpMcpServer::start(Arc::clone(&state));
+    let mcp_url = format!("http://127.0.0.1:{free_port}/mcp");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let search_resp: Value = loop {
+        match ureq::post(&mcp_url)
+            .set("Content-Type", "application/json")
+            .send_json(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "race_memory",
+                    "arguments": {
+                        "action": "search",
+                        "query": "银石 锁死 刹车平衡",
+                        "track": "Silverstone"
+                    }
+                }
+            })) {
+            Ok(r) => break r.into_json().unwrap(),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => panic!("MCP search request failed: {e}"),
+        }
+    };
+    assert_eq!(search_resp["result"]["isError"], false);
+    let inner_text = search_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let inner_json: Value = serde_json::from_str(inner_text).unwrap();
+    let hits = inner_json["hits"].as_array().unwrap();
+    assert!(!hits.is_empty(), "expected BM25 Chinese hit in bono memory");
+    let hit_id = hits[0]["entry_id"].as_str().unwrap().to_string();
+
+    // Progressive step 3: `read` expands the matched entry_id.
+    let read_resp: Value = ureq::post(&mcp_url)
+        .set("Content-Type", "application/json")
+        .send_json(json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "race_memory",
+                "arguments": {
+                    "action": "read",
+                    "entry_id": hit_id
+                }
+            }
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(
+        read_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("刹车平衡往后调1%")
+    );
+
+    // Also verify `f1://memory/index` MCP resource returns bono's index.
+    let res_resp: Value = ureq::post(&mcp_url)
+        .set("Content-Type", "application/json")
+        .send_json(json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "resources/read",
+            "params": { "uri": "f1://memory/index" }
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    let res_text = res_resp["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(res_text.contains(&bono.id));
+    assert!(res_text.contains("track:silverstone"));
+
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_llm_api_function_calling_race_memory_and_fallback() {
+    use f1_ai_engineer::config::AddonConfig;
+    use f1_ai_engineer::llm_client::{MemoryQueryContext, query_engineer_llm_with_memory};
+    use f1_ai_engineer::memory::append_durable_note;
+    use f1_ai_engineer::tracker::TelemetryTracker;
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("f1_llm_fc_memory_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Pre-seed Silverstone memory note for active persona.
+    append_durable_note(
+        &tmp_dir,
+        "default",
+        "track",
+        Some("Silverstone"),
+        "FP2 soft tyre wear was 4.9% per lap; target pit lap 17.",
+        &["tyre_wear".to_string()],
+        true,
+    )
+    .unwrap();
+
+    // Helper to read one HTTP request body from a raw TcpStream.
+    fn read_http_json(stream: &mut std::net::TcpStream) -> Value {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(hend) = header_end
+                && buf.len() >= hend + content_len
+            {
+                break;
+            }
+        }
+        let hend = header_end.unwrap_or(0);
+        serde_json::from_slice(&buf[hend..hend + content_len]).unwrap_or_else(|_| json!({}))
+    }
+
+    // Scenario A: 2-round Function Calling (round 1 returns tool_call -> round 2 sees tool result & replies).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let round_counter = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&round_counter);
+    let server_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_http_json(&mut stream);
+            let round = counter_clone.fetch_add(1, Ordering::SeqCst);
+            let resp_body = if round == 0 {
+                assert_eq!(req["tools"][0]["function"]["name"], "race_memory");
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_mem_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "race_memory",
+                                    "arguments": "{\"action\":\"search\",\"query\":\"FP2 soft wear\",\"track\":\"Silverstone\"}"
+                                }
+                            }]
+                        }
+                    }]
+                })
+            } else {
+                // Verify the local Rust tool result was appended as role="tool"
+                let msgs = req["messages"].as_array().unwrap();
+                let tool_msg = msgs
+                    .iter()
+                    .find(|m| m["role"] == "tool")
+                    .expect("expected tool result message on round 2");
+                assert!(
+                    tool_msg["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("4.9% per lap")
+                );
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"radio_reply\":\"FP2 soft wear was 4.9% per lap, boxing lap 17.\",\"detailed_notes\":\"Recalled from memory.\",\"memory_note\":{\"target\":\"driver_profile\",\"text\":\"Prefers early undercut at Silverstone\",\"tags\":[\"strategy\"]}}"
+                        }
+                    }]
+                })
+            };
+            let body_str = resp_body.to_string();
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_str.len(),
+                body_str
+            );
+            stream.write_all(http.as_bytes()).unwrap();
+        }
+    });
+
+    let mut cfg = AddonConfig {
+        llm_base_url: format!("http://127.0.0.1:{port}/v1"),
+        llm_api_key: "test-key".to_string(),
+        engineer_language: "en".to_string(),
+        ..Default::default()
+    };
+    let tracker = TelemetryTracker::new();
+    let summary = tracker.build_summary(&cfg, None);
+    let mctx = MemoryQueryContext {
+        export_root: tmp_dir.clone(),
+        persona_id: "default".to_string(),
+        current_track: Some("Silverstone".to_string()),
+        hot_memory_context: Some("Memory Index: track(Silverstone)=1".to_string()),
+        resolved_style_instruction: Some("Speak concisely.".to_string()),
+        enable_memory_tool: true,
+    };
+
+    let reply = query_engineer_llm_with_memory(
+        &cfg,
+        "What was my FP2 soft wear?",
+        &summary,
+        None,
+        &[],
+        false,
+        None,
+        Some(&mctx),
+    )
+    .unwrap();
+    server_thread.join().unwrap();
+    assert_eq!(round_counter.load(Ordering::SeqCst), 2);
+    assert!(reply.radio_reply.contains("4.9% per lap"));
+    assert_eq!(
+        reply.memory_note.as_ref().unwrap().target,
+        "driver_profile"
+    );
+
+    // Scenario B: Provider rejects `tools` with HTTP 400 -> automatic graceful retry without `tools`.
+    let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fb_port = fb_listener.local_addr().unwrap().port();
+    let fb_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = fb_listener.accept().unwrap();
+            let req = read_http_json(&mut stream);
+            let http = if req.get("tools").is_some() {
+                let err = "{\"error\":\"tools not supported\"}";
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    err.len(),
+                    err
+                )
+            } else {
+                let ok = json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "{\"radio_reply\":\"Fallback reply OK.\",\"detailed_notes\":\"\"}"
+                        }
+                    }]
+                })
+                .to_string();
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    ok.len(),
+                    ok
+                )
+            };
+            stream.write_all(http.as_bytes()).unwrap();
+        }
+    });
+
+    cfg.llm_base_url = format!("http://127.0.0.1:{fb_port}/v1");
+    let fb_reply = query_engineer_llm_with_memory(
+        &cfg,
+        "Gap ahead?",
+        &summary,
+        None,
+        &[],
+        false,
+        None,
+        Some(&mctx),
+    )
+    .unwrap();
+    fb_thread.join().unwrap();
+    assert_eq!(fb_reply.radio_reply, "Fallback reply OK.");
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
