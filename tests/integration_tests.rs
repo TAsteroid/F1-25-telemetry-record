@@ -5576,7 +5576,7 @@ fn setup_diffs_dedup_session_wing_filter_and_grouped_commands_ui() {
 
     let mut ui = UiController {
         active_tab: "commands".to_string(),
-        last_rendered_version: 0,
+        ..UiController::default()
     };
     let view = ui.build_view(&state).unwrap();
     let view_str = serde_json::to_string(&view).unwrap();
@@ -5628,7 +5628,7 @@ fn test_mute_stock_engineer_radio_config_ui_and_heartbeat_sync() {
     )));
     let mut ui = UiController {
         active_tab: "settings".to_string(),
-        last_rendered_version: 0,
+        ..UiController::default()
     };
     let view = ui.build_view(&state).unwrap();
     let view_str = serde_json::to_string(&view).unwrap();
@@ -5931,7 +5931,7 @@ fn auto_strategy_weather_live_transitions_forecast_alerts_and_ui() {
 
     let mut ui = UiController {
         active_tab: "settings".to_string(),
-        last_rendered_version: 0,
+        ..UiController::default()
     };
     let settings_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
     assert!(settings_view.contains("auto_strategy_on_weather"));
@@ -6012,7 +6012,7 @@ fn test_tts_volume_pct_ui_persistence_and_outbound_audio_gain() {
     )));
     let mut ui = UiController {
         active_tab: "settings".to_string(),
-        last_rendered_version: 0,
+        ..UiController::default()
     };
     let settings_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
     assert!(settings_view.contains("tts_volume_pct"));
@@ -6742,3 +6742,204 @@ fn test_llm_api_function_calling_race_memory_and_fallback() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn test_swofty_launcher_locale_auto_follow_zh_and_en() {
+    use std::sync::{Arc, Mutex};
+
+    use f1_ai_engineer::config::EngineerMode;
+    use f1_ai_engineer::state::AppState;
+    use f1_ai_engineer::swofty_ui::{
+        UiController, build_profile_summary, detect_swofty_ui_is_zh,
+    };
+
+    let swofty_root = std::env::temp_dir().join(format!(
+        "f1_25_swofty_locale_test_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let addon_data_dir = swofty_root
+        .join("addon-data")
+        .join("tasteroid.ai-engineer-telemetry");
+    let cache_dir = swofty_root.join("cache");
+    std::fs::create_dir_all(&addon_data_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // 1. No Swofty config.json yet -> English default
+    assert!(!detect_swofty_ui_is_zh(&addon_data_dir));
+
+    // 2. Swofty Launcher set to Simplified Chinese ("zh-CN")
+    let launcher_cfg_path = swofty_root.join("config.json");
+    std::fs::write(&launcher_cfg_path, r#"{ "language": "zh-CN" }"#).unwrap();
+    assert!(detect_swofty_ui_is_zh(&addon_data_dir));
+
+    let cfg = AddonConfig {
+        engineer_mode: EngineerMode::Both,
+        persona_cards_enabled: true,
+        ..AddonConfig::default()
+    };
+    let shared = Arc::new(Mutex::new(AppState::new(
+        addon_data_dir.clone(),
+        cache_dir.clone(),
+        cfg,
+    )));
+
+    let mut ui = UiController::default();
+    // Before first render (default last_rendered_zh=false), language change is detected.
+    assert!(ui.check_language_changed(&shared));
+
+    const SWOFTY_ICONS: &[&str] = &[
+        "activity",
+        "arrow-right-left",
+        "chevron-down",
+        "chevron-up",
+        "circle-alert",
+        "circle-check",
+        "copy",
+        "eraser",
+        "folder-open",
+        "gamepad",
+        "layers",
+        "lock",
+        "map",
+        "package",
+        "pencil",
+        "play",
+        "plus",
+        "puzzle",
+        "settings",
+        "shield-check",
+        "trash",
+        "upload",
+        "calendar",
+        "car",
+        "clock",
+        "cloud-rain",
+        "flag",
+        "gauge",
+        "history",
+        "info",
+        "refresh",
+        "save",
+        "search",
+        "timer",
+        "trending-down",
+        "trending-up",
+        "triangle-alert",
+        "trophy",
+        "undo",
+        "user",
+        "users",
+        "wallet",
+        "wrench",
+        "zap",
+    ];
+    fn assert_icons_valid(val: &serde_json::Value, ctx: &str) {
+        match val {
+            serde_json::Value::Object(map) => {
+                if let Some(icon) = map.get("icon").and_then(|v| v.as_str()) {
+                    assert!(
+                        SWOFTY_ICONS.contains(&icon),
+                        "{ctx} emitted unsupported Swofty icon '{icon}'"
+                    );
+                }
+                for child in map.values() {
+                    assert_icons_valid(child, ctx);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for child in arr {
+                    assert_icons_valid(child, ctx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Verify all 5 tabs render Simplified Chinese & valid icons
+    let expected_zh = [
+        ("live", "实时轮胎磨损、胎温与热胎压"),
+        ("laps", "尚无已完成圈速"),
+        ("radio", "游戏内语音电台与 AI 工程师"),
+        ("commands", "AI 赛道工程师 MCP 与实时 MFD 桥接"),
+        ("settings", "工程师角色卡与赛事记忆"),
+    ];
+    for (tab, needle) in expected_zh {
+        ui.active_tab = tab.to_string();
+        let view = ui.build_view(&shared).unwrap();
+        assert_icons_valid(&view, &format!("zh/{tab}"));
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(
+            text.contains(needle),
+            "zh/{tab} missing expected localized text '{needle}'"
+        );
+        assert!(text.contains("实时遥测"));
+        assert!(text.contains("设置"));
+    }
+    assert!(!ui.check_language_changed(&shared));
+
+    // Verify profile summary & action notice in Chinese
+    let summary_zh = build_profile_summary(&shared);
+    assert_eq!(summary_zh["label"], "AI 赛道工程师");
+    let notice_zh = ui
+        .handle_event(
+            &shared,
+            &serde_json::json!({
+                "submit": {
+                    "form": "settings_form",
+                    "values": { "udp_port": 20777 }
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(notice_zh["notice"], "设置已保存。");
+
+    // 3. Switch Swofty Launcher language to a non-Chinese locale ("de") -> auto-switch to English
+    std::fs::write(&launcher_cfg_path, r#"{ "language": "de" }"#).unwrap();
+    assert!(!detect_swofty_ui_is_zh(&addon_data_dir));
+    assert!(ui.check_language_changed(&shared));
+
+    let expected_en = [
+        ("live", "Live Tyre Wear, Temps & Hot Pressure"),
+        ("laps", "No completed laps yet"),
+        ("radio", "In-Game Voice Radio & AI Engineer"),
+        ("commands", "AI Race Engineer MCP & Live MFD Bridge"),
+        ("settings", "Engineer Persona Cards & Race Memory"),
+    ];
+    for (tab, needle) in expected_en {
+        ui.active_tab = tab.to_string();
+        let view = ui.build_view(&shared).unwrap();
+        assert_icons_valid(&view, &format!("en/{tab}"));
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(
+            text.contains(needle),
+            "en/{tab} missing expected English text '{needle}'"
+        );
+    }
+    assert!(!ui.check_language_changed(&shared));
+
+    let summary_en = build_profile_summary(&shared);
+    assert_eq!(summary_en["label"], "AI ENGINEER");
+    let notice_en = ui
+        .handle_event(
+            &shared,
+            &serde_json::json!({
+                "submit": {
+                    "form": "settings_form",
+                    "values": { "udp_port": 20777 }
+                }
+            }),
+        )
+        .unwrap();
+    assert_eq!(notice_en["notice"], "Settings saved.");
+
+    // 4. Switch to "zh-TW" -> also detected as Chinese
+    std::fs::write(&launcher_cfg_path, r#"{ "language": "zh-TW" }"#).unwrap();
+    assert!(detect_swofty_ui_is_zh(&addon_data_dir));
+    assert!(ui.check_language_changed(&shared));
+
+    let _ = std::fs::remove_dir_all(&swofty_root);
+}
+

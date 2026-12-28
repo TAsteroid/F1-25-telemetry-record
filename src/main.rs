@@ -138,7 +138,7 @@ fn run_swofty_launcher_plugin() {
                         .lock()
                         .map(|g| g.ui_version_value())
                         .unwrap_or(ui.last_rendered_version);
-                    if current_ver != ui.last_rendered_version {
+                    if current_ver != ui.last_rendered_version || ui.check_language_changed(st) {
                         let section = params["section"].as_str().unwrap_or("telemetry");
                         host.invalidate(section);
                     }
