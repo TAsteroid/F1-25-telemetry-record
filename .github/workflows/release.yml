@@ -131,19 +131,28 @@ jobs:
           gh release create "$TAG_NAME" \
             tasteroid.ai-engineer-telemetry.swoftyaddon \
             SHA256SUMS.txt \
-            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (In-Game Radio Voice Volume / Gain Control)" \
+            --title "$TAG_NAME — F1 25 AI Engineer Telemetry (Persona Cards, Race Memory, Bilingual UI & 24kHz TTS)" \
             --notes "## 安装方式（Windows + Swofty Launcher）
           1. 下载下方附件 \`tasteroid.ai-engineer-telemetry.swoftyaddon\`。
           2. 打开 **Swofty Launcher** → **Addons** 页面安装该文件并在单人离线 Profile 中启用（含游戏内原生电台/MFD DLL，联机请切回原版 Profile）。
-          3. 在侧边栏打开 **AI Engineer → Settings → Voice Input (STT) & Radio Playback (TTS)**，按需调节 **Radio Voice Volume (Gain)**（默认 \`100%\`，支持 \`20%\`–\`400%\` 软限幅防破音，保存后下一句 AI 语音立即生效，无需重启游戏）。
+          3. 插件界面现已自动跟随 **Swofty Launcher 语言设置**（中文/英文免重启实时切换）；在 **设置（Settings）** 页可按需配置 CLI Agent / API、语音识别与 24 kHz 本地 TTS 播报，以及开启工程师角色卡与赛事记忆。
           4. 在 F1 25 开启 UDP 遥测（\`127.0.0.1:20777\`，支持 \`2025\` 与 \`2026\` 格式），并开启游戏内语音识别以启用方向盘电台通话键接管。
 
-          ## 本次更新（v0.5.4）
-          - **游戏内 AI 电台音量 / 增益独立调节（20%–400%）**：
-            - 在 Settings 的 **Voice Input (STT) & Radio Playback (TTS)** 卡片新增 **Radio Voice Volume (Gain)** 配置项（\`tts_volume_pct\`，默认 \`100%\`，步进 \`10%\`，纯文字模式自动隐藏），并在 **Radio & AI** 状态摘要中实时展示 \`vol xxx%\`；
-            - \`GET /api/v1/radio/outbound\` 下发 \`audio_gain\`（\`0.2\`–\`4.0\`）：在 Swofty Core v2 下直接透传原生软限幅 \`rd::Message::gain\`（零重编码、零双重放大），在旧版 Core v1 下自动启用 16-bit PCM WAV \`tanh\` 软限幅增益兜底，同时覆盖 Windows SAPI/OneCore 与云端 TTS。
+          ## 本次更新（v0.6.0）
+          - **插件全界面中英双语（自动跟随 Swofty Launcher 语言）**：
+            - 自动读取 Swofty Launcher 的语言设置：启动器设为中文时全部 5 个标签页（实时遥测、圈速与最快圈、电台与 AI、AI 指令、设置）、顶部状态栏、操作通知与侧栏摘要均显示简体中文，设为其他语言时自动显示英文，切换语言无需重启启动器即可实时刷新。
+          - **工程师角色卡管理（\`.md\`，最高 8,000 字符）+ 默认关闭总开关**：
+            - 新增 \`persona_cards_enabled\` 开关（默认关闭，完全保留原有的经典回复风格 + 单行提示词体验，单行提示词上限已从 600 字符扩容至 **8,000 字符**）；
+            - 开启后支持导入/切换多个 \`.md\` 角色卡、一键调用外部编辑器编辑角色卡或打开专属记忆目录、热重载角色卡，并支持通过 Windows 原生回收站（\`SHFileOperationW\`）安全删除角色卡；CLI 温会话自动哈希去重，避免重复消耗 Token。
+          - **角色专属按需本地赛事记忆系统（纯 Rust，零新依赖）**：
+            - 每个角色卡拥有完全隔离的本地 Markdown 记忆目录（\`driver_profile.md\` / \`tracks/<赛道>.md\` / \`weekends/<日期>_<赛道>.md\`），支持记事本 / VS Code / Obsidian 直接查阅编辑；
+            - 赛段结束（\`SEND\`）或切换节次时自动生成 10–15 行精简赛段总结（零额外 LLM 消耗），并自动记录关键电台与 MFD 操作；
+            - 内置中英双语 BM25 渐进式检索，通过 MCP 第 10 个工具 \`race_memory\`（与 \`f1://memory/index\` 资源）及 API 模式 OpenAI Function Calling（最多 2 轮工具调用，第三方网关不支持 \`tools\` 时自动静默降级）按需回忆历史数据与车手偏好。
+          - **Windows 本地 SAPI TTS 24 kHz 音质升级**：
+            - 将 Windows SAPI 输出采样率从 \`16 kHz\` 提升至 **\`24 kHz\` 16-bit 单声道 PCM**，与 \`NaturalVoiceSAPIAdapter\`（Edge / Azure 在线自然语音）原生 24 kHz 采样率完美对齐，告别二次降采样音质损失。
 
-          ### 近期延续特性（v0.4.0 – v0.5.3）
+          ### 近期延续特性（v0.4.0 – v0.5.4）
+          - **v0.5.4**：游戏内 AI 电台音量 / 增益独立调节（\`20%\`–\`400%\` 软限幅防破音，免重启立即生效）。
           - **v0.5.3**：天气变化与降雨/转干预报提前预警自动策略（\`AutoStrategyTrigger::WeatherChange\`）+ 新增 \`docs/cli-adapter-guide.md\`。
           - **v0.5.2**：AI 电台避让原版语音排队 + 被抢占自动重播，以及可选一键静音原版工程师电台开关。
           - **v0.5.1**：明确区分赛道实时 MFD 与车库手动调校边界、非正赛自动过滤 \`wing:*\` 语音指令、AI Commands 详情去重并分组展示。
