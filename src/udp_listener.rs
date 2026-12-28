@@ -169,7 +169,7 @@ fn run_udp_loop(state: Arc<Mutex<AppState>>, stop: Arc<AtomicBool>) {
                             trigger.ended_session.map(|snap| {
                                 (
                                     guard.config.effective_export_dir(&guard.data_dir),
-                                    guard.config.active_persona_id.clone(),
+                                    guard.config.effective_persona_id().to_string(),
                                     snap,
                                     guard.config.engineer_language == "en",
                                 )

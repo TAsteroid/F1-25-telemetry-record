@@ -6121,6 +6121,36 @@ fn test_persona_manager_import_switch_8000_limit_and_external_open() {
         ..Default::default()
     };
 
+    // 1b. Verify persona cards default to OFF (classic style mode hides persona card controls)
+    assert!(!state.lock().unwrap().config.persona_cards_enabled);
+    assert_eq!(
+        state.lock().unwrap().config.effective_persona_id(),
+        DEFAULT_PERSONA_ID
+    );
+    let classic_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(classic_view.contains("persona_cards_enabled"));
+    assert!(classic_view.contains("Classic Style"));
+    assert!(!classic_view.contains("pick_persona_md"));
+    assert!(!classic_view.contains("active_persona_id"));
+    assert!(!classic_view.contains("open_persona_file"));
+
+    // Enable Persona Cards via settings toggle
+    ui.handle_event(
+        &state,
+        &json!({
+            "submit": {
+                "form": "persona_memory_settings_form",
+                "values": {
+                    "persona_cards_enabled": true,
+                    "race_memory_enabled": true,
+                    "race_memory_auto_capture": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert!(state.lock().unwrap().config.persona_cards_enabled);
+
     // 2. Clicking Edit Persona (.md) on default creates a starter template and returns {"open": path}
     let open_default = ui
         .handle_event(&state, &json!({ "click": { "id": "open_persona_file" } }))
@@ -6182,8 +6212,48 @@ fn test_persona_manager_import_switch_8000_limit_and_external_open() {
 
     // Settings view should list both default and imported persona + Delete button
     let settings_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
-    assert!(settings_view.contains("Engineer Persona & Dedicated Memory Space"));
+    assert!(settings_view.contains("Engineer Persona Cards & Race Memory"));
     assert!(settings_view.contains("delete_active_persona"));
+
+    // Turning Persona Cards back OFF hides persona controls & routes effective_persona_id back to default
+    ui.handle_event(
+        &state,
+        &json!({
+            "submit": {
+                "form": "persona_memory_settings_form",
+                "values": {
+                    "persona_cards_enabled": false,
+                    "race_memory_enabled": true,
+                    "race_memory_auto_capture": true
+                }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        state.lock().unwrap().config.effective_persona_id(),
+        DEFAULT_PERSONA_ID
+    );
+    let reverted_view = serde_json::to_string(&ui.build_view(&state).unwrap()).unwrap();
+    assert!(!reverted_view.contains("delete_active_persona"));
+    assert!(!reverted_view.contains("pick_persona_md"));
+
+    // Re-enable to finish reload + switch + delete assertions
+    ui.handle_event(
+        &state,
+        &json!({
+            "submit": {
+                "form": "persona_memory_settings_form",
+                "values": {
+                    "persona_cards_enabled": true,
+                    "active_persona_id": active_id,
+                    "race_memory_enabled": true,
+                    "race_memory_auto_capture": true
+                }
+            }
+        }),
+    )
+    .unwrap();
 
     // 5. Reload Persona reflects live edits saved in an external editor
     let active_md = f1_ai_engineer::memory::persona_md_path(&export_dir, &active_id);
@@ -6360,7 +6430,8 @@ fn test_persona_scoped_race_memory_capture_bm25_search_and_mcp() {
     .unwrap();
     assert_eq!(default_search["hits"].as_array().unwrap().len(), 0);
 
-    // Switch runtime state to `bono` and query via live HTTP /mcp endpoint.
+    // Switch runtime state to `bono` (with persona cards enabled) and query via live HTTP /mcp endpoint.
+    cfg.persona_cards_enabled = true;
     cfg.active_persona_id = bono.id.clone();
     let state = Arc::new(Mutex::new(AppState::new(
         tmp_dir.clone(),

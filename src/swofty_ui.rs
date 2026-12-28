@@ -277,6 +277,7 @@ impl UiController {
                         is_en,
                     )?;
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.config.persona_cards_enabled = true;
                     guard.config.active_persona_id = imported.id.clone();
                     guard.config.engineer_style = EngineerStyle::Custom;
                     guard.config.sanitize();
@@ -1333,9 +1334,10 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
     });
 
     let personas = crate::memory::list_personas(&effective_dir);
+    let effective_pid = cfg.effective_persona_id();
     let active_persona = personas
         .iter()
-        .find(|p| p.id == cfg.active_persona_id)
+        .find(|p| p.id == effective_pid)
         .or_else(|| personas.first());
     let persona_options: Vec<Value> = personas
         .iter()
@@ -1353,7 +1355,16 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         .collect();
 
     let (persona_pill, persona_file_fact, memory_fact) = if let Some(ap) = active_persona {
-        let pill = if ap.truncated {
+        let pill = if !cfg.persona_cards_enabled {
+            json!({
+                "text": if cfg.race_memory_enabled {
+                    "Classic Style · Memory ON"
+                } else {
+                    "Classic Style Mode"
+                },
+                "tone": "accent"
+            })
+        } else if ap.truncated {
             json!({
                 "text": format!("Truncated · {}/{} chars", ap.effective_char_count, crate::memory::MAX_CUSTOM_PERSONA_CHARS),
                 "tone": "warn",
@@ -1406,14 +1417,57 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
         (pill, file_summary, mem_summary)
     } else {
         (
-            json!({ "text": "Default Engineer", "tone": "accent" }),
+            json!({ "text": "Classic Style Mode", "tone": "accent" }),
             "Default persona".to_string(),
             "No memory entries yet".to_string(),
         )
     };
 
-    let mut persona_buttons = vec![
-        json!({
+    let mut persona_facts = Vec::new();
+    if cfg.persona_cards_enabled {
+        persona_facts.push(json!({ "label": "Active Persona Card", "value": persona_file_fact }));
+    }
+    persona_facts.push(json!({ "label": "Race Memory Space", "value": memory_fact }));
+
+    let mut persona_form_fields = vec![json!({
+        "toggle": {
+            "id": "persona_cards_enabled",
+            "label": "Enable Engineer Persona Cards (.md)",
+            "value": cfg.persona_cards_enabled,
+            "help": "OFF (default): uses classic Reply Style + inline prompt above. ON: enables multi-persona .md character cards (max 8,000 chars) with isolated per-persona memory spaces."
+        }
+    })];
+    if cfg.persona_cards_enabled {
+        persona_form_fields.push(json!({
+            "select": {
+                "id": "active_persona_id",
+                "label": "Active Engineer Persona",
+                "value": cfg.active_persona_id,
+                "options": persona_options,
+                "help": "Each persona has its own persona.md (max 8,000 chars) and isolated memory/ folder. Switching personas resets the active CLI thread."
+            }
+        }));
+    }
+    persona_form_fields.push(json!({
+        "toggle": {
+            "id": "race_memory_enabled",
+            "label": "Enable On-Demand Race Memory",
+            "value": cfg.race_memory_enabled,
+            "help": "Exposes the `race_memory` tool to both CLI+MCP and API (Function Calling) so the engineer recalls past sessions, setups, and notes on demand."
+        }
+    }));
+    persona_form_fields.push(json!({
+        "toggle": {
+            "id": "race_memory_auto_capture",
+            "label": "Auto-Record Session Summaries & Radio Logs",
+            "value": cfg.race_memory_auto_capture,
+            "help": "Automatically appends compact Markdown session summaries (0 LLM cost) and radio/MFD logs into memory."
+        }
+    }));
+
+    let mut persona_buttons = Vec::new();
+    if cfg.persona_cards_enabled {
+        persona_buttons.push(json!({
             "id": "pick_persona_md",
             "label": "Import Persona (.md)…",
             "icon": "upload",
@@ -1426,29 +1480,31 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
                     "multiple": false
                 }
             }
-        }),
-        json!({
+        }));
+        persona_buttons.push(json!({
             "id": "open_persona_file",
             "label": "Edit Persona (.md)",
             "icon": "pencil"
-        }),
-        json!({
-            "id": "open_persona_memory_dir",
-            "label": "Open Memory Folder",
-            "icon": "folder-open"
-        }),
-        json!({
+        }));
+    }
+    persona_buttons.push(json!({
+        "id": "open_persona_memory_dir",
+        "label": "Open Memory Folder",
+        "icon": "folder-open"
+    }));
+    if cfg.persona_cards_enabled {
+        persona_buttons.push(json!({
             "id": "reload_persona_md",
             "label": "Reload Persona",
             "icon": "refresh"
-        }),
-        json!({
-            "id": "archive_weekend_memory",
-            "label": "Archive Weekend Log",
-            "icon": "eraser"
-        }),
-    ];
-    if cfg.active_persona_id != crate::memory::DEFAULT_PERSONA_ID {
+        }));
+    }
+    persona_buttons.push(json!({
+        "id": "archive_weekend_memory",
+        "label": "Archive Weekend Log",
+        "icon": "eraser"
+    }));
+    if cfg.persona_cards_enabled && cfg.active_persona_id != crate::memory::DEFAULT_PERSONA_ID {
         persona_buttons.push(json!({
             "id": "delete_active_persona",
             "label": "Delete Persona (Recycle Bin)",
@@ -1458,47 +1514,18 @@ fn build_settings_tab(guard: &AppState) -> Vec<Value> {
 
     let persona_memory_card = json!({
         "card": {
-            "title": "Engineer Persona & Dedicated Memory Space",
+            "title": "Engineer Persona Cards & Race Memory",
             "pill": persona_pill,
             "blocks": [
                 {
-                    "facts": [
-                        { "label": "Active Persona Card", "value": persona_file_fact },
-                        { "label": "Persona Memory Space", "value": memory_fact }
-                    ]
+                    "facts": persona_facts
                 },
                 {
                     "form": {
                         "id": "persona_memory_settings_form",
                         "columns": 2,
                         "apply": "Save Persona & Memory",
-                        "fields": [
-                            {
-                                "select": {
-                                    "id": "active_persona_id",
-                                    "label": "Active Engineer Persona",
-                                    "value": cfg.active_persona_id,
-                                    "options": persona_options,
-                                    "help": "Each persona has its own persona.md (max 8,000 chars) and isolated memory/ folder. Switching personas resets the active CLI thread."
-                                }
-                            },
-                            {
-                                "toggle": {
-                                    "id": "race_memory_enabled",
-                                    "label": "Enable On-Demand Race Memory",
-                                    "value": cfg.race_memory_enabled,
-                                    "help": "Exposes the `race_memory` tool to both CLI+MCP and API (Function Calling) so the engineer recalls past sessions, setups, and notes on demand."
-                                }
-                            },
-                            {
-                                "toggle": {
-                                    "id": "race_memory_auto_capture",
-                                    "label": "Auto-Record Session Summaries & Radio Logs",
-                                    "value": cfg.race_memory_auto_capture,
-                                    "help": "Automatically appends compact Markdown session summaries (0 LLM cost) and radio/MFD logs into the active persona's memory."
-                                }
-                            }
-                        ]
+                        "fields": persona_form_fields
                     }
                 },
                 {
@@ -2286,21 +2313,30 @@ fn build_radio_tab(guard: &AppState) -> Vec<Value> {
             cfg.tts_provider.as_str().to_string()
         };
     let export_dir = cfg.effective_export_dir(&guard.data_dir);
-    let active_persona_loaded = crate::memory::load_active_persona_text(
-        &export_dir,
-        &cfg.active_persona_id,
-        &cfg.engineer_custom_style_prompt,
-    );
+    let effective_pid = cfg.effective_persona_id();
     let active_mem_stats = crate::memory::collect_memory_stats(
-        &crate::memory::persona_memory_dir(&export_dir, &cfg.active_persona_id),
+        &crate::memory::persona_memory_dir(&export_dir, effective_pid),
     );
-    let persona_mem_fact = format!(
-        "{} [{}] · Memory {} ({} entries)",
-        active_persona_loaded.display_name,
-        cfg.active_persona_id,
-        if cfg.race_memory_enabled { "ON" } else { "OFF" },
-        active_mem_stats.total_entries
-    );
+    let persona_mem_fact = if cfg.persona_cards_enabled {
+        let active_persona_loaded = crate::memory::load_active_persona_text(
+            &export_dir,
+            effective_pid,
+            &cfg.engineer_custom_style_prompt,
+        );
+        format!(
+            "{} [{}] · Memory {} ({} entries)",
+            active_persona_loaded.display_name,
+            effective_pid,
+            if cfg.race_memory_enabled { "ON" } else { "OFF" },
+            active_mem_stats.total_entries
+        )
+    } else {
+        format!(
+            "Classic Style (default) · Memory {} ({} entries)",
+            if cfg.race_memory_enabled { "ON" } else { "OFF" },
+            active_mem_stats.total_entries
+        )
+    };
 
     let mut status_facts = vec![
         json!({ "label": "Engineer Mode", "value": cfg.engineer_mode.label() }),
@@ -2499,8 +2535,12 @@ fn apply_persona_memory_settings_submit(
     values: &Value,
 ) -> Result<Value, String> {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_cards_enabled = guard.config.persona_cards_enabled;
     let prev_persona = guard.config.active_persona_id.clone();
 
+    if let Some(b) = values["persona_cards_enabled"].as_bool() {
+        guard.config.persona_cards_enabled = b;
+    }
     if let Some(s) = values["active_persona_id"].as_str() {
         let trimmed = s.trim();
         if crate::memory::is_valid_persona_id(trimmed) {
@@ -2518,28 +2558,40 @@ fn apply_persona_memory_settings_submit(
     let cfg = guard.config.clone();
     let data_dir = guard.data_dir.clone();
     let export_root = cfg.effective_export_dir(&data_dir);
+    let effective_pid = cfg.effective_persona_id().to_string();
     let _ = crate::memory::ensure_persona_memory_space(
         &export_root,
-        &cfg.active_persona_id,
+        &effective_pid,
         cfg.engineer_language == "en",
     );
     cfg.save(&data_dir)?;
 
-    let switched = cfg.active_persona_id != prev_persona;
-    if switched {
+    let toggled_mode = cfg.persona_cards_enabled != prev_cards_enabled;
+    let switched = cfg.persona_cards_enabled && cfg.active_persona_id != prev_persona;
+    if toggled_mode || switched {
         guard.agy_bridge.reset_session(Arc::clone(state));
     }
     guard.bump_ui_version();
 
-    let notice = if switched {
+    let notice = if toggled_mode {
+        if cfg.persona_cards_enabled {
+            format!(
+                "Enabled Engineer Persona Cards (active: [{}]); CLI session reset.",
+                cfg.active_persona_id
+            )
+        } else {
+            "Disabled Engineer Persona Cards — reverted to classic Reply Style & inline prompt (default memory space active; CLI session reset).".to_string()
+        }
+    } else if switched {
         format!(
             "Switched active persona to [{}] (dedicated memory space active; CLI session reset).",
             cfg.active_persona_id
         )
     } else {
         format!(
-            "Saved persona & memory settings (persona={}, memory={}).",
-            cfg.active_persona_id,
+            "Saved persona & memory settings (cards={}, persona={}, memory={}).",
+            if cfg.persona_cards_enabled { "ON" } else { "OFF" },
+            effective_pid,
             if cfg.race_memory_enabled { "ON" } else { "OFF" }
         )
     };
@@ -2860,7 +2912,7 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     guard.config.effective_export_dir(&guard.data_dir),
-                    guard.config.active_persona_id.clone(),
+                    guard.config.effective_persona_id().to_string(),
                     guard.config.engineer_language == "en",
                 )
             };
@@ -2905,7 +2957,7 @@ fn handle_click(state: &Arc<Mutex<AppState>>, click_id: &str) -> Result<Value, S
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 (
                     guard.config.effective_export_dir(&guard.data_dir),
-                    guard.config.active_persona_id.clone(),
+                    guard.config.effective_persona_id().to_string(),
                 )
             };
             let count = crate::memory::archive_active_weekend(&export_dir, &persona_id, None)?;

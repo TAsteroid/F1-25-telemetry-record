@@ -104,13 +104,37 @@ fn maybe_persist_llm_memory_note(
         .or(track);
     let _ = append_durable_note(
         export_root,
-        &cfg.active_persona_id,
+        cfg.effective_persona_id(),
         target,
         track_name,
         &note.text,
         &note.tags,
         cfg.engineer_language == "en",
     );
+}
+
+fn resolve_persona_prompt_context(
+    cfg: &crate::config::AddonConfig,
+    export_root: &std::path::Path,
+) -> (String, String, String) {
+    let effective_pid = cfg.effective_persona_id().to_string();
+    if cfg.persona_cards_enabled {
+        let loaded = load_active_persona_text(
+            export_root,
+            &effective_pid,
+            &cfg.engineer_custom_style_prompt,
+        );
+        let full_style = cfg.engineer_style_instruction_with_persona(
+            loaded.from_file.then_some(loaded.text.as_str()),
+        );
+        (effective_pid, loaded.display_name, full_style)
+    } else {
+        (
+            effective_pid,
+            "Default Engineer".to_string(),
+            cfg.engineer_style_instruction(),
+        )
+    }
 }
 
 /// Submit an automated race-strategy briefing triggered by UDP race events.
@@ -358,20 +382,13 @@ pub fn submit_radio_question(
 
     let allow_mfd = !source.starts_with("auto_strategy:") || cfg.auto_strategy_allow_mfd_actions;
     let is_en = cfg.engineer_language == "en";
-    let loaded_persona = load_active_persona_text(
-        &export_root,
-        &cfg.active_persona_id,
-        &cfg.engineer_custom_style_prompt,
-    );
-    let full_style_instruction = cfg.engineer_style_instruction_with_persona(
-        loaded_persona
-            .from_file
-            .then_some(loaded_persona.text.as_str()),
-    );
+    let (effective_pid, persona_display_name, full_style_instruction) =
+        resolve_persona_prompt_context(&cfg, &export_root);
     let style_hash = fnv1a64(
         format!(
-            "{}|{}|{}|{}",
-            cfg.active_persona_id,
+            "{}|{}|{}|{}|{}",
+            cfg.persona_cards_enabled,
+            effective_pid,
             cfg.engineer_language,
             cfg.engineer_style.as_str(),
             full_style_instruction
@@ -381,8 +398,8 @@ pub fn submit_radio_question(
     let hot_memory_context = if cfg.race_memory_enabled {
         Some(build_hot_memory_context(
             &export_root,
-            &cfg.active_persona_id,
-            &loaded_persona.display_name,
+            &effective_pid,
+            &persona_display_name,
             session_track_opt.as_deref(),
             &recent_turns,
             is_en,
@@ -392,7 +409,7 @@ pub fn submit_radio_question(
     };
 
     if should_call_agy {
-        let compact_style = cfg.short_style_continuation_reminder(&loaded_persona.display_name);
+        let compact_style = cfg.short_style_continuation_reminder(&persona_display_name);
         let full_prompt = build_agy_radio_prompt_with_context(
             &cfg,
             &record.id,
@@ -440,7 +457,7 @@ pub fn submit_radio_question(
         let source_owned = source.to_string();
         let memory_ctx = MemoryQueryContext {
             export_root: export_root.clone(),
-            persona_id: cfg.active_persona_id.clone(),
+            persona_id: effective_pid.clone(),
             current_track: session_track_opt.clone(),
             hot_memory_context,
             resolved_style_instruction: Some(full_style_instruction),
@@ -563,7 +580,7 @@ pub fn submit_radio_question(
                             };
                             let _ = append_radio_exchange(
                                 &export_root,
-                                &cfg.active_persona_id,
+                                cfg.effective_persona_id(),
                                 &RadioMemoryEntry {
                                     track_name: session_track_opt
                                         .clone()
@@ -681,21 +698,13 @@ pub fn submit_radio_audio_question(
 
     let allow_mfd = !source.starts_with("auto_strategy:") || cfg.auto_strategy_allow_mfd_actions;
     let is_en = cfg.engineer_language == "en";
-    let loaded_persona = load_active_persona_text(
-        &export_root,
-        &cfg.active_persona_id,
-        &cfg.engineer_custom_style_prompt,
-    );
-    let full_style_instruction = cfg.engineer_style_instruction_with_persona(
-        loaded_persona
-            .from_file
-            .then_some(loaded_persona.text.as_str()),
-    );
+    let (effective_pid, persona_display_name, full_style_instruction) =
+        resolve_persona_prompt_context(&cfg, &export_root);
     let hot_memory_context = if cfg.race_memory_enabled {
         Some(build_hot_memory_context(
             &export_root,
-            &cfg.active_persona_id,
-            &loaded_persona.display_name,
+            &effective_pid,
+            &persona_display_name,
             session_track_opt.as_deref(),
             &recent_turns,
             is_en,
@@ -705,7 +714,7 @@ pub fn submit_radio_audio_question(
     };
     let memory_ctx = MemoryQueryContext {
         export_root: export_root.clone(),
-        persona_id: cfg.active_persona_id.clone(),
+        persona_id: effective_pid,
         current_track: session_track_opt.clone(),
         hot_memory_context,
         resolved_style_instruction: Some(full_style_instruction),
@@ -834,7 +843,7 @@ pub fn submit_radio_audio_question(
                     if cfg.race_memory_enabled && cfg.race_memory_auto_capture {
                         let _ = append_radio_exchange(
                             &export_root,
-                            &cfg.active_persona_id,
+                            cfg.effective_persona_id(),
                             &RadioMemoryEntry {
                                 track_name: session_track_opt
                                     .clone()
@@ -1021,7 +1030,7 @@ pub fn submit_external_radio_reply(
         };
         Some((
             guard.config.effective_export_dir(&guard.data_dir),
-            guard.config.active_persona_id.clone(),
+            guard.config.effective_persona_id().to_string(),
             guard.config.engineer_language == "en",
             RadioMemoryEntry {
                 track_name: track,
@@ -1188,7 +1197,7 @@ pub fn execute_mfd_strategy_command(
             .unwrap_or(0);
         Some((
             guard.config.effective_export_dir(&guard.data_dir),
-            guard.config.active_persona_id.clone(),
+            guard.config.effective_persona_id().to_string(),
             guard.config.engineer_language == "en",
             RadioMemoryEntry {
                 track_name: track,

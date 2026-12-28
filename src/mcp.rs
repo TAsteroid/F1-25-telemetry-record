@@ -651,21 +651,33 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 .filter(|r| !only_pending || r.status == RadioRequestStatus::PendingMcp)
                 .collect();
             let export_root = guard.config.effective_export_dir(&guard.data_dir);
-            let loaded_persona = crate::memory::load_active_persona_text(
-                &export_root,
-                &guard.config.active_persona_id,
-                &guard.config.engineer_custom_style_prompt,
-            );
-            let style_instruction = guard
-                .config
-                .engineer_style_instruction_with_persona(loaded_persona.from_file.then_some(loaded_persona.text.as_str()));
+            let effective_pid = guard.config.effective_persona_id().to_string();
+            let (persona_display_name, style_instruction) = if guard.config.persona_cards_enabled {
+                let loaded_persona = crate::memory::load_active_persona_text(
+                    &export_root,
+                    &effective_pid,
+                    &guard.config.engineer_custom_style_prompt,
+                );
+                let instr = guard.config.engineer_style_instruction_with_persona(
+                    loaded_persona
+                        .from_file
+                        .then_some(loaded_persona.text.as_str()),
+                );
+                (loaded_persona.display_name, instr)
+            } else {
+                (
+                    "Default Engineer".to_string(),
+                    guard.config.engineer_style_instruction(),
+                )
+            };
             let text = serde_json::to_string_pretty(&json!({
                 "radio_dll_connected": guard.radio_hub.is_dll_connected(),
                 "engineer_mode": guard.config.engineer_mode.as_str(),
                 "engineer_language": guard.config.engineer_language,
                 "engineer_style": guard.config.engineer_style.as_str(),
-                "active_persona_id": guard.config.active_persona_id,
-                "active_persona_name": loaded_persona.display_name,
+                "persona_cards_enabled": guard.config.persona_cards_enabled,
+                "active_persona_id": effective_pid,
+                "active_persona_name": persona_display_name,
                 "engineer_custom_style_prompt": guard.config.engineer_custom_style_prompt,
                 "style_instruction": style_instruction,
                 "race_memory_enabled": guard.config.race_memory_enabled,
@@ -764,7 +776,7 @@ fn handle_tool_call(params: &Value, state: &Arc<Mutex<AppState>>) -> Result<Valu
                 (
                     guard.config.race_memory_enabled,
                     guard.config.effective_export_dir(&guard.data_dir),
-                    guard.config.active_persona_id.clone(),
+                    guard.config.effective_persona_id().to_string(),
                     track,
                     guard.config.engineer_language == "en",
                 )
@@ -920,7 +932,7 @@ fn handle_resource_read(
         }
         "f1://memory/index" => {
             let export_root = guard.config.effective_export_dir(&guard.data_dir);
-            let persona_id = guard.config.active_persona_id.clone();
+            let persona_id = guard.config.effective_persona_id().to_string();
             let track = guard
                 .tracker
                 .session

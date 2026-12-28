@@ -440,6 +440,8 @@ pub struct AddonConfig {
     pub auto_strategy_allow_mfd_actions: bool,
 
     // --- v0.6.0 Engineer Persona Manager & Persona-Scoped Race Memory ---
+    /// Master toggle for Markdown Persona Cards (`false` = classic Reply Style + inline prompt only, default `false`).
+    pub persona_cards_enabled: bool,
     /// Active engineer persona directory slug under `<export_dir>/personas/<id>/` (default: `"default"`).
     pub active_persona_id: String,
     /// Enable persona-scoped local Markdown race memory and on-demand `race_memory` retrieval.
@@ -506,6 +508,7 @@ impl Default for AddonConfig {
             auto_strategy_weather_lead_min: 10,
             auto_strategy_allow_mfd_actions: false,
 
+            persona_cards_enabled: false,
             active_persona_id: crate::memory::DEFAULT_PERSONA_ID.to_string(),
             race_memory_enabled: true,
             race_memory_auto_capture: true,
@@ -716,5 +719,14 @@ impl AddonConfig {
     /// Directory containing engineer personas and per-persona isolated memory spaces (`<export_dir>/personas/`).
     pub fn personas_dir(&self, data_dir: &Path) -> PathBuf {
         crate::memory::personas_root(&self.effective_export_dir(data_dir))
+    }
+
+    /// Effective persona ID used for memory isolation (`"default"` when persona cards are disabled).
+    pub fn effective_persona_id(&self) -> &str {
+        if self.persona_cards_enabled {
+            &self.active_persona_id
+        } else {
+            crate::memory::DEFAULT_PERSONA_ID
+        }
     }
 }
