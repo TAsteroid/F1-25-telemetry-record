@@ -662,22 +662,20 @@ impl TelemetryTracker {
             .map(|(compound, acc)| crate::memory::CompoundSessionStats {
                 compound,
                 laps: acc.laps,
-                avg_wear_pct_per_lap: (acc.wear_n > 0).then(|| acc.wear_sum / f32::from(acc.wear_n)),
+                avg_wear_pct_per_lap: (acc.wear_n > 0)
+                    .then(|| acc.wear_sum / f32::from(acc.wear_n)),
                 avg_core_temp_c: (acc.temp_n > 0).then(|| acc.temp_sum / f32::from(acc.temp_n)),
                 avg_hot_psi: (acc.psi_n > 0).then(|| acc.psi_sum / f32::from(acc.psi_n)),
             })
             .collect();
 
-        let pit_stops = self
-            .latest_lap
-            .map(|l| l.num_pit_stops)
-            .unwrap_or_else(|| {
-                self.setup_and_pit_events
-                    .iter()
-                    .filter(|e| e.reason.contains("pit"))
-                    .count()
-                    .min(255) as u8
-            });
+        let pit_stops = self.latest_lap.map(|l| l.num_pit_stops).unwrap_or_else(|| {
+            self.setup_and_pit_events
+                .iter()
+                .filter(|e| e.reason.contains("pit"))
+                .count()
+                .min(255) as u8
+        });
         let final_position = self
             .cached_race_position
             .as_ref()

@@ -6091,8 +6091,7 @@ fn test_persona_manager_import_switch_8000_limit_and_external_open() {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    let tmp_dir =
-        std::env::temp_dir().join(format!("f1_persona_mgr_test_{}", std::process::id()));
+    let tmp_dir = std::env::temp_dir().join(format!("f1_persona_mgr_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
@@ -6161,10 +6160,17 @@ fn test_persona_manager_import_switch_8000_limit_and_external_open() {
 
     // 3. Clicking Open Memory Folder creates memory/ + driver_profile.md and returns {"open": dir}
     let open_mem = ui
-        .handle_event(&state, &json!({ "click": { "id": "open_persona_memory_dir" } }))
+        .handle_event(
+            &state,
+            &json!({ "click": { "id": "open_persona_memory_dir" } }),
+        )
         .unwrap();
     let mem_dir_str = open_mem["open"].as_str().expect("open memory dir expected");
-    assert!(std::path::Path::new(mem_dir_str).join("driver_profile.md").exists());
+    assert!(
+        std::path::Path::new(mem_dir_str)
+            .join("driver_profile.md")
+            .exists()
+    );
 
     // 4. Import a multi-line Chinese + English persona .md (> 600 chars, < 8,000 chars)
     let src_md = tmp_dir.join("博诺人设.md");
@@ -6302,14 +6308,12 @@ fn test_persona_manager_import_switch_8000_limit_and_external_open() {
     )
     .unwrap();
     let del_resp = ui
-        .handle_event(&state, &json!({ "click": { "id": "delete_active_persona" } }))
+        .handle_event(
+            &state,
+            &json!({ "click": { "id": "delete_active_persona" } }),
+        )
         .unwrap();
-    assert!(
-        del_resp["notice"]
-            .as_str()
-            .unwrap()
-            .contains("Recycle Bin")
-    );
+    assert!(del_resp["notice"].as_str().unwrap().contains("Recycle Bin"));
     assert_eq!(
         state.lock().unwrap().config.active_persona_id,
         DEFAULT_PERSONA_ID
@@ -6478,7 +6482,9 @@ fn test_persona_scoped_race_memory_capture_bm25_search_and_mcp() {
         }
     };
     assert_eq!(search_resp["result"]["isError"], false);
-    let inner_text = search_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let inner_text = search_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
     let inner_json: Value = serde_json::from_str(inner_text).unwrap();
     let hits = inner_json["hits"].as_array().unwrap();
     assert!(!hits.is_empty(), "expected BM25 Chinese hit in bono memory");
@@ -6686,10 +6692,7 @@ fn test_llm_api_function_calling_race_memory_and_fallback() {
     server_thread.join().unwrap();
     assert_eq!(round_counter.load(Ordering::SeqCst), 2);
     assert!(reply.radio_reply.contains("4.9% per lap"));
-    assert_eq!(
-        reply.memory_note.as_ref().unwrap().target,
-        "driver_profile"
-    );
+    assert_eq!(reply.memory_note.as_ref().unwrap().target, "driver_profile");
 
     // Scenario B: Provider rejects `tools` with HTTP 400 -> automatic graceful retry without `tools`.
     let fb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6749,9 +6752,7 @@ fn test_swofty_launcher_locale_auto_follow_zh_and_en() {
 
     use f1_ai_engineer::config::EngineerMode;
     use f1_ai_engineer::state::AppState;
-    use f1_ai_engineer::swofty_ui::{
-        UiController, build_profile_summary, detect_swofty_ui_is_zh,
-    };
+    use f1_ai_engineer::swofty_ui::{UiController, build_profile_summary, detect_swofty_ui_is_zh};
 
     let swofty_root = std::env::temp_dir().join(format!(
         "f1_25_swofty_locale_test_{}",
@@ -6942,4 +6943,3 @@ fn test_swofty_launcher_locale_auto_follow_zh_and_en() {
 
     let _ = std::fs::remove_dir_all(&swofty_root);
 }
-

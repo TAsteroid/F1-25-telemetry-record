@@ -294,9 +294,7 @@ pub fn query_engineer_llm_with_memory(
 
     let mut val = match post_chat_completion(&endpoint, &config.llm_api_key, &body) {
         Ok(v) => v,
-        Err((Some(code), _))
-            if (code == 400 || code == 422) && body.get("tools").is_some() =>
-        {
+        Err((Some(code), _)) if (code == 400 || code == 422) && body.get("tools").is_some() => {
             // Graceful fallback for OpenAI-compatible gateways/models that reject `tools`.
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("tools");
@@ -348,7 +346,9 @@ pub fn query_engineer_llm_with_memory(
                             &parsed_args,
                             is_en,
                         ) {
-                            Ok(res) => serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string()),
+                            Ok(res) => {
+                                serde_json::to_string(&res).unwrap_or_else(|_| "{}".to_string())
+                            }
                             Err(err) => json!({ "error": err }).to_string(),
                         }
                     } else {
@@ -371,8 +371,8 @@ pub fn query_engineer_llm_with_memory(
                 obj.remove("tool_choice");
             }
 
-            val = post_chat_completion(&endpoint, &config.llm_api_key, &body)
-                .map_err(|(_, e)| e)?;
+            val =
+                post_chat_completion(&endpoint, &config.llm_api_key, &body).map_err(|(_, e)| e)?;
         }
     }
 

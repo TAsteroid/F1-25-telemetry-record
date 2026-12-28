@@ -199,11 +199,7 @@ pub fn is_valid_persona_id(id: &str) -> bool {
         return false;
     }
     trimmed.chars().all(|c| {
-        !c.is_control()
-            && !matches!(
-                c,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            )
+        !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
     })
 }
 
@@ -647,8 +643,7 @@ fn send_path_to_recycle_bin(_export_root: &Path, path: &Path) -> Result<(), Stri
 #[cfg(not(windows))]
 fn send_path_to_recycle_bin(export_root: &Path, path: &Path) -> Result<(), String> {
     let trash_dir = export_root.join(".trash");
-    fs::create_dir_all(&trash_dir)
-        .map_err(|e| format!("failed to create trash directory: {e}"))?;
+    fs::create_dir_all(&trash_dir).map_err(|e| format!("failed to create trash directory: {e}"))?;
     let base = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -684,10 +679,7 @@ pub fn archive_active_weekend(
                 continue;
             }
             if let Some(ref slug) = target_slug {
-                let fname = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default();
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or_default();
                 if !fname.contains(slug) {
                     continue;
                 }
@@ -697,8 +689,7 @@ pub fn archive_active_weekend(
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("weekend");
             let ts = Utc::now().format("%H%M%S");
             let dest = archive_dir.join(format!("{stem}_{ts}.md"));
-            fs::rename(&p, &dest)
-                .map_err(|e| format!("failed to archive {}: {e}", p.display()))?;
+            fs::rename(&p, &dest).map_err(|e| format!("failed to archive {}: {e}", p.display()))?;
             moved += 1;
         }
     }
@@ -1036,7 +1027,12 @@ pub fn append_durable_note(
                 Some(track),
                 &format!("Race Weekend Log — {track}"),
             )?;
-            (p, format!("weekend:{stem}"), "weekend", Some(track.to_string()))
+            (
+                p,
+                format!("weekend:{stem}"),
+                "weekend",
+                Some(track.to_string()),
+            )
         }
         _ => {
             let track = track_opt
@@ -1136,7 +1132,9 @@ struct MemorySection {
 fn strip_frontmatter(raw: &str) -> (HashMap<String, String>, &str) {
     let mut meta = HashMap::new();
     let trimmed = raw.trim_start_matches('\u{feff}');
-    if let Some(rest) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n"))
+    if let Some(rest) = trimmed
+        .strip_prefix("---\n")
+        .or_else(|| trimmed.strip_prefix("---\r\n"))
         && let Some(end_idx) = rest.find("\n---")
     {
         let fm = &rest[..end_idx];
@@ -1743,8 +1741,8 @@ pub fn execute_race_memory_tool(
                     .collect();
 
                 let n_docs = doc_tokens.len() as f64;
-                let avg_dl = (doc_tokens.iter().map(Vec::len).sum::<usize>() as f64 / n_docs)
-                    .max(1.0);
+                let avg_dl =
+                    (doc_tokens.iter().map(Vec::len).sum::<usize>() as f64 / n_docs).max(1.0);
                 let mut df: HashMap<&str, usize> = HashMap::new();
                 for toks in &doc_tokens {
                     let unique: BTreeSet<&str> = toks.iter().map(String::as_str).collect();
@@ -1874,7 +1872,9 @@ pub fn execute_race_memory_tool(
                 }));
             }
 
-            Err(format!("Memory entry or file_ref `{target_ref}` not found."))
+            Err(format!(
+                "Memory entry or file_ref `{target_ref}` not found."
+            ))
         }
         "note" => {
             let note_target = args["note_target"].as_str().unwrap_or("track");

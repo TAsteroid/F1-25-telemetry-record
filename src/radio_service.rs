@@ -46,7 +46,10 @@ fn summarize_live_actions(actions: &LiveGameActions) -> Option<String> {
         parts.push(format!("BB={:.0}%", actions.brake_bias_ratio * 100.0));
     }
     if actions.diff_on_throttle_ratio > 0.0 {
-        parts.push(format!("DiffOn={:.0}%", actions.diff_on_throttle_ratio * 100.0));
+        parts.push(format!(
+            "DiffOn={:.0}%",
+            actions.diff_on_throttle_ratio * 100.0
+        ));
     }
     if actions.diff_off_throttle_ratio > 0.0 {
         parts.push(format!(
@@ -773,33 +776,33 @@ pub fn submit_radio_audio_question(
                         } else {
                             "manual"
                         };
-                        let linked_cmd_id =
-                            if reply.car_setup_patch.is_some() || reply.pit_strategy_patch.is_some()
-                            {
-                                let cmd_req = AiCommandRequest {
-                                    schema_version: 1,
-                                    command_id: None,
-                                    source: format!("llm-audio:{}", cfg.llm_model),
-                                    created_at_utc: None,
-                                    apply_mode: apply_mode.to_string(),
-                                    reason: reply.radio_reply.clone(),
-                                    car_setup_patch: reply.car_setup_patch.clone(),
-                                    pit_strategy_patch: reply.pit_strategy_patch.clone(),
-                                };
-                                let commands_dir = guard.config.commands_dir(&guard.data_dir);
-                                guard
-                                    .command_bridge
-                                    .submit_with_bridge_hint(
-                                        cmd_req,
-                                        current_setup.as_ref(),
-                                        &commands_dir,
-                                        dll_connected && allow_mfd,
-                                    )
-                                    .ok()
-                                    .map(|c| c.command_id)
-                            } else {
-                                None
+                        let linked_cmd_id = if reply.car_setup_patch.is_some()
+                            || reply.pit_strategy_patch.is_some()
+                        {
+                            let cmd_req = AiCommandRequest {
+                                schema_version: 1,
+                                command_id: None,
+                                source: format!("llm-audio:{}", cfg.llm_model),
+                                created_at_utc: None,
+                                apply_mode: apply_mode.to_string(),
+                                reason: reply.radio_reply.clone(),
+                                car_setup_patch: reply.car_setup_patch.clone(),
+                                pit_strategy_patch: reply.pit_strategy_patch.clone(),
                             };
+                            let commands_dir = guard.config.commands_dir(&guard.data_dir);
+                            guard
+                                .command_bridge
+                                .submit_with_bridge_hint(
+                                    cmd_req,
+                                    current_setup.as_ref(),
+                                    &commands_dir,
+                                    dll_connected && allow_mfd,
+                                )
+                                .ok()
+                                .map(|c| c.command_id)
+                        } else {
+                            None
+                        };
 
                         let is_race = guard
                             .tracker

@@ -521,7 +521,9 @@ impl UiController {
 
         if let Some(submit) = event.get("submit") {
             match submit["form"].as_str() {
-                Some("settings_form") => return apply_settings_submit(state, &submit["values"], zh),
+                Some("settings_form") => {
+                    return apply_settings_submit(state, &submit["values"], zh);
+                }
                 Some("persona_memory_settings_form") => {
                     return apply_persona_memory_settings_submit(state, &submit["values"], zh);
                 }
@@ -614,9 +616,7 @@ fn build_live_tab(guard: &AppState, zh: bool) -> Vec<Value> {
                 )
             }
         })
-        .unwrap_or_else(|| {
-            tr(zh, "Waiting for car on track", "等待赛车驶上赛道").to_string()
-        });
+        .unwrap_or_else(|| tr(zh, "Waiting for car on track", "等待赛车驶上赛道").to_string());
 
     let (compound_str, age_hint) = match guard.tracker.latest_status {
         Some(st) => (
@@ -1916,7 +1916,9 @@ fn build_settings_tab(guard: &AppState, zh: bool) -> Vec<Value> {
     if cfg.persona_cards_enabled {
         persona_facts.push(json!({ "label": tr(zh, "Active Persona Card", "当前角色卡"), "value": persona_file_fact }));
     }
-    persona_facts.push(json!({ "label": tr(zh, "Race Memory Space", "赛事记忆空间"), "value": memory_fact }));
+    persona_facts.push(
+        json!({ "label": tr(zh, "Race Memory Space", "赛事记忆空间"), "value": memory_fact }),
+    );
 
     let mut persona_form_fields = vec![json!({
         "toggle": {
@@ -2076,7 +2078,9 @@ fn build_settings_tab(guard: &AppState, zh: bool) -> Vec<Value> {
         let mut cli_facts: Vec<Value> = Vec::new();
         if let Some(probe) = &guard.cli_probe {
             cli_facts.push(json!({ "label": tr(zh, "Detected Executable", "检测到的可执行文件"), "value": probe.executable_path }));
-            cli_facts.push(json!({ "label": tr(zh, "CLI Version", "CLI 版本"), "value": probe.version }));
+            cli_facts.push(
+                json!({ "label": tr(zh, "CLI Version", "CLI 版本"), "value": probe.version }),
+            );
         }
         if let Some(mcp_st) = &guard.cli_mcp_status {
             cli_facts.push(json!({
@@ -2444,19 +2448,19 @@ fn build_settings_tab(guard: &AppState, zh: bool) -> Vec<Value> {
                 tr(
                     zh,
                     "Warning: Current Engineer Mode is not an LLM API mode. Switch Engineer Mode to DeepSeek / OpenAI-Compatible API (or Both) to use Native Multimodal Audio.",
-                    "警告：当前工程师接入模式不是 LLM API 模式。请将接入模式切换为 DeepSeek / OpenAI 兼容 API（或双模式）才能使用原生多模态音频直传。"
+                    "警告：当前工程师接入模式不是 LLM API 模式。请将接入模式切换为 DeepSeek / OpenAI 兼容 API（或双模式）才能使用原生多模态音频直传。",
                 )
             } else if cfg.llm_model.to_ascii_lowercase().contains("deepseek") {
                 tr(
                     zh,
                     "Note: DeepSeek text models do not accept input_audio. Point LLM API Base URL + Model to an audio-capable OpenAI-compatible model (e.g. Gemini 2.5 Flash, GPT-4o Audio, Qwen-Omni).",
-                    "提示：DeepSeek 纯文本模型不支持 input_audio。请将 LLM API Base URL 与模型切换为支持音频输入的 OpenAI 兼容模型（如 Gemini 2.5 Flash、GPT-4o Audio、Qwen-Omni）。"
+                    "提示：DeepSeek 纯文本模型不支持 input_audio。请将 LLM API Base URL 与模型切换为支持音频输入的 OpenAI 兼容模型（如 Gemini 2.5 Flash、GPT-4o Audio、Qwen-Omni）。",
                 )
             } else {
                 tr(
                     zh,
                     "Skips STT: sends 16 kHz WAV directly via OpenAI-compatible input_audio after local silence/energy filtering, and asks the model to return heard_transcript.",
-                    "跳过 STT：本地静音/能量门限过滤后，直接通过 OpenAI 兼容 input_audio 发送 16 kHz WAV 音频，并由模型返回 heard_transcript。"
+                    "跳过 STT：本地静音/能量门限过滤后，直接通过 OpenAI 兼容 input_audio 发送 16 kHz WAV 音频，并由模型返回 heard_transcript。",
                 )
             };
             voice_blocks.push(json!({
@@ -2863,12 +2867,28 @@ fn build_radio_tab(guard: &AppState, zh: bool) -> Vec<Value> {
             format!(
                 "开启 · 每 {} 圈 · 安全车:{} · 红旗:{} · 天气:{} · 车损:{} (≥{}%) · 尾声:{} ({}圈) · MFD:{}",
                 cfg.auto_strategy_lap_interval,
-                if cfg.auto_strategy_on_safety_car { on_txt } else { off_txt },
-                if cfg.auto_strategy_on_red_flag { on_txt } else { off_txt },
+                if cfg.auto_strategy_on_safety_car {
+                    on_txt
+                } else {
+                    off_txt
+                },
+                if cfg.auto_strategy_on_red_flag {
+                    on_txt
+                } else {
+                    off_txt
+                },
                 wx_part,
-                if cfg.auto_strategy_on_damage { on_txt } else { off_txt },
+                if cfg.auto_strategy_on_damage {
+                    on_txt
+                } else {
+                    off_txt
+                },
                 cfg.auto_strategy_damage_threshold_pct,
-                if cfg.auto_strategy_on_final_laps { on_txt } else { off_txt },
+                if cfg.auto_strategy_on_final_laps {
+                    on_txt
+                } else {
+                    off_txt
+                },
                 cfg.auto_strategy_final_laps_count,
                 if cfg.auto_strategy_allow_mfd_actions {
                     "自动执行"
@@ -2880,12 +2900,28 @@ fn build_radio_tab(guard: &AppState, zh: bool) -> Vec<Value> {
             format!(
                 "ON · Every {}L · SC:{} · RF:{} · Wx:{} · Dmg:{} (≥{}%) · Final:{} ({}L) · MFD:{}",
                 cfg.auto_strategy_lap_interval,
-                if cfg.auto_strategy_on_safety_car { on_txt } else { off_txt },
-                if cfg.auto_strategy_on_red_flag { on_txt } else { off_txt },
+                if cfg.auto_strategy_on_safety_car {
+                    on_txt
+                } else {
+                    off_txt
+                },
+                if cfg.auto_strategy_on_red_flag {
+                    on_txt
+                } else {
+                    off_txt
+                },
                 wx_part,
-                if cfg.auto_strategy_on_damage { on_txt } else { off_txt },
+                if cfg.auto_strategy_on_damage {
+                    on_txt
+                } else {
+                    off_txt
+                },
                 cfg.auto_strategy_damage_threshold_pct,
-                if cfg.auto_strategy_on_final_laps { on_txt } else { off_txt },
+                if cfg.auto_strategy_on_final_laps {
+                    on_txt
+                } else {
+                    off_txt
+                },
                 cfg.auto_strategy_final_laps_count,
                 if cfg.auto_strategy_allow_mfd_actions {
                     "AUTO"
@@ -2906,9 +2942,10 @@ fn build_radio_tab(guard: &AppState, zh: bool) -> Vec<Value> {
         };
     let export_dir = cfg.effective_export_dir(&guard.data_dir);
     let effective_pid = cfg.effective_persona_id();
-    let active_mem_stats = crate::memory::collect_memory_stats(
-        &crate::memory::persona_memory_dir(&export_dir, effective_pid),
-    );
+    let active_mem_stats = crate::memory::collect_memory_stats(&crate::memory::persona_memory_dir(
+        &export_dir,
+        effective_pid,
+    ));
     let persona_mem_fact = if cfg.persona_cards_enabled {
         let active_persona_loaded = crate::memory::load_active_persona_text(
             &export_dir,
@@ -2920,7 +2957,11 @@ fn build_radio_tab(guard: &AppState, zh: bool) -> Vec<Value> {
                 "{} [{}] · 记忆{}（{} 条）",
                 active_persona_loaded.display_name,
                 effective_pid,
-                if cfg.race_memory_enabled { "开启" } else { "关闭" },
+                if cfg.race_memory_enabled {
+                    "开启"
+                } else {
+                    "关闭"
+                },
                 active_mem_stats.total_entries
             )
         } else {
@@ -2935,7 +2976,11 @@ fn build_radio_tab(guard: &AppState, zh: bool) -> Vec<Value> {
     } else if zh {
         format!(
             "经典风格（默认）· 记忆{}（{} 条）",
-            if cfg.race_memory_enabled { "开启" } else { "关闭" },
+            if cfg.race_memory_enabled {
+                "开启"
+            } else {
+                "关闭"
+            },
             active_mem_stats.total_entries
         )
     } else {
@@ -3034,7 +3079,9 @@ fn build_radio_tab(guard: &AppState, zh: bool) -> Vec<Value> {
     if let Some(mic_status) = &guard.radio_hub.last_mic_status
         && !mic_status.is_empty()
     {
-        status_facts.push(json!({ "label": tr(zh, "Last Mic Capture", "最近麦克风录音"), "value": mic_status }));
+        status_facts.push(
+            json!({ "label": tr(zh, "Last Mic Capture", "最近麦克风录音"), "value": mic_status }),
+        );
     }
     if let Some(heard) = &guard.radio_hub.last_heard_text
         && !heard.is_empty()
@@ -3282,14 +3329,26 @@ fn apply_persona_memory_settings_submit(
     } else if zh {
         format!(
             "已保存角色与记忆设置（角色卡={}，当前={}，记忆={}）。",
-            if cfg.persona_cards_enabled { "开启" } else { "关闭" },
+            if cfg.persona_cards_enabled {
+                "开启"
+            } else {
+                "关闭"
+            },
             effective_pid,
-            if cfg.race_memory_enabled { "开启" } else { "关闭" }
+            if cfg.race_memory_enabled {
+                "开启"
+            } else {
+                "关闭"
+            }
         )
     } else {
         format!(
             "Saved persona & memory settings (cards={}, persona={}, memory={}).",
-            if cfg.persona_cards_enabled { "ON" } else { "OFF" },
+            if cfg.persona_cards_enabled {
+                "ON"
+            } else {
+                "OFF"
+            },
             effective_pid,
             if cfg.race_memory_enabled { "ON" } else { "OFF" }
         )
